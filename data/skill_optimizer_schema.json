@@ -1,0 +1,66 @@
+{
+  "upstream_repo": "https://github.com/mioX-9527/uma-skill-optimizer",
+  "verified_against": "examples/input.example.json",
+  "tactic_enum": [
+    "nige",
+    "senko",
+    "sashi",
+    "oikomi"
+  ],
+  "motivation_enum": {
+    "1": "awful",
+    "2": "bad",
+    "3": "normal",
+    "4": "good",
+    "5": "great"
+  },
+  "ground_condition_enum": {
+    "firm": 0,
+    "good": 1,
+    "soft": 2,
+    "heavy": 3
+  },
+  "weather_enum": {
+    "sunny": 1,
+    "cloudy": 2,
+    "rainy": 3,
+    "snowy": 4
+  },
+  "season_enum": {
+    "spring": 1,
+    "summer": 2,
+    "autumn": 3,
+    "winter": 4
+  },
+  "example_payload": {
+    "course": "东京 草 2400m",
+    "budget": 1800,
+    "runner": {
+      "stats": {
+        "speed": 1660,
+        "stamina": 1120,
+        "power": 1240,
+        "guts": 1150,
+        "wisdom": 1210
+      },
+      "tactic": "sashi",
+      "distanceAptitude": "A",
+      "surfaceAptitude": "A",
+      "motivation": "great",
+      "groundCondition": 0,
+      "weather": 1,
+      "season": 1
+    },
+    "skills": [
+      {
+        "name": "弧线大师",
+        "pt": 162
+      }
+    ],
+    "baseSkills": [
+      {
+        "id": "100011"
+      }
+    ]
+  }
+}

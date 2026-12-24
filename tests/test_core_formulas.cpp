@@ -1,0 +1,2718 @@
+#include "test_framework.hpp"
+
+#include "uma/core/calibrator.hpp"
+#include "uma/core/core_rules.hpp"
+#include "uma/core/database.hpp"
+#include "uma/core/rng.hpp"
+#include "uma/core/scenario_concept.hpp"
+#include "uma/core/support_card_effect.hpp"
+#include "uma/nn/evaluator.hpp"
+#include "uma/nn/larc_features.hpp"
+#include "uma/nn/selfplay.hpp"
+#include "uma/nn/uaf_features.hpp"
+#include "uma/scenarios/larc/larc_scenario.hpp"
+#include "uma/scenarios/uaf/uaf_scenario.hpp"
+#include "uma/scenarios/ura/ura_scenario.hpp"
+#include "uma/search/heuristic.hpp"
+#include "uma/search/mcts.hpp"
+#include "uma/server/http_server.hpp"
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+using namespace uma;
+
+namespace {
+
+const GameDatabase& get_db() {
+    static GameDatabase db = []() {
+        GameDatabase d;
+        std::string err;
+        if (!d.load_from_dir("data", true, &err)) {
+            std::cerr << "Failed to load data/: " << err << "\n";
+            std::abort();
+        }
+        return d;
+    }();
+    return db;
+}
+
+PersonState make_test_card_person(const GameDatabase& db, int card_id, int lb, int bond) {
+    const SupportCardData* cd = db.find_card(card_id);
+    PersonState p{};
+    if (!cd) return p;
+    p.kind = (cd->card_type == CARD_FRIEND) ? PERSON_SCENARIO_FRIEND
+           : (cd->card_type == CARD_GROUP)  ? PERSON_GROUP_CARD
+                                            : PERSON_SUPPORT_CARD;
+    p.bond = static_cast<int8_t>(bond);
+    p.card.card_id = cd->card_id;
+    p.card.chara_id = cd->chara_id;
+    p.card.card_type = cd->card_type;
+    p.card.lb = lb;
+    p.card.card_level = 30 + lb * 5;
+    p.card.unique_unlock_level = cd->unique_unlock_level;
+    p.card.unique_effect_type = cd->unique_effect_type;
+    p.card.unique_effect_params = cd->unique_effect_params;
+    p.card.unique_param_count = cd->unique_param_count;
+    p.card.unique_effect_extra_params = cd->unique_effect_extra_params;
+    p.card.unique_extra_param_count = cd->unique_extra_param_count;
+    p.card.vals = cd->lb_values[lb];
+    return p;
+}
+
+}  // namespace
+
+// 1. DatabaseLoad
+UMA_TEST(DatabaseLoad) {
+    const auto& db = get_db();
+    EXPECT_EQ(db.support_cards.size(), static_cast<std::size_t>(234));
+    EXPECT_EQ(db.umas.size(), static_cast<std::size_t>(198));
+    EXPECT_GE(db.races.size(), static_cast<std::size_t>(349));
+    EXPECT_EQ(db.events.size(), static_cast<std::size_t>(6639));
+    EXPECT_EQ(db.constants.stat_rating_table.size(), static_cast<std::size_t>(2801));
+
+    // URA 3rd-anniv training table checks
+    EXPECT_EQ(db.ura.training_basic_values[0][0][0], 11);   // speed Lv1 spd
+    EXPECT_EQ(db.ura.training_basic_values[0][0][2], 6);    // speed Lv1 pow
+    EXPECT_EQ(db.ura.training_basic_values[0][0][5], 4);    // speed Lv1 pt
+    EXPECT_EQ(db.ura.training_basic_values[0][0][6], -21);  // speed Lv1 energy
+
+    EXPECT_EQ(db.ura.training_basic_values[4][0][0], 2);    // wit Lv1 spd
+    EXPECT_EQ(db.ura.training_basic_values[4][0][4], 10);   // wit Lv1 wit
+    EXPECT_EQ(db.ura.training_basic_values[4][0][5], 5);    // wit Lv1 pt
+    EXPECT_EQ(db.ura.training_basic_values[4][0][6], 5);    // wit Lv1 energy
+
+    // card_type enum convention: 5=friend, 6=group
+    const auto* tazuna = db.find_card(30021);
+    const auto* ancestors = db.find_card(30137);
+    EXPECT_TRUE(tazuna != nullptr && tazuna->card_type == CARD_FRIEND);
+    EXPECT_TRUE(ancestors != nullptr && ancestors->card_type == CARD_GROUP);
+}
+
+// 2. StatSoftcapAndRating
+UMA_TEST(StatSoftcapAndRating) {
+    const auto& db = get_db();
+    EXPECT_EQ(raw_to_internal_stat(1200), 1200);
+    EXPECT_EQ(raw_to_internal_stat(1400), 1600);
+    EXPECT_EQ(internal_to_raw_stat(1200), 1200);
+    EXPECT_EQ(internal_to_raw_stat(1600), 1400);
+
+    EXPECT_EQ(db.constants.stat_rating_table[1200], 3841);
+    EXPECT_EQ(db.constants.stat_rating_table[1600], 5665);
+
+    BaseState s;
+    s.stats[0] = 1200;
+    s.stat_caps[0] = 1600;
+    EXPECT_EQ(calculate_real_status_gain(s, 0, 1), 2);
+    EXPECT_EQ(calculate_real_status_gain(s, 0, 11), 10);
+
+    add_stat(s, 0, 11);
+    EXPECT_EQ(s.stats[0], 1210);  // Even parity above 1200
+    add_stat(s, 0, 1000);
+    EXPECT_EQ(s.stats[0], 1600);  // Clamped at cap
+}
+
+// 3. TrainingMultiplierFormula
+UMA_TEST(TrainingMultiplierFormula) {
+    const auto& db = get_db();
+    BaseState s;
+    s.mood = 5;  // +20% mood base
+    s.growth_rates = {20, 0, 0, 0, 0};
+    s.energy = 80;
+    s.max_energy = 100;
+    for (auto& row : s.distribution) row.fill(-1);
+
+    // Put 2 identical custom speed cards with shining on speed (Lv1)
+    for (int i = 0; i < 2; ++i) {
+        PersonState p{};
+        p.kind = PERSON_SUPPORT_CARD;
+        p.bond = 85;
+        p.card.card_type = CARD_SPD;
+        p.card.card_level = 50;
+        p.card.unique_unlock_level = 30;
+        p.card.vals.friendship_bonus = 25.0;
+        p.card.vals.training_bonus = 10.0;
+        p.card.vals.mood_bonus = 50.0;
+        p.card.vals.stat_bonus = {1.0, 0, 0, 0, 0, 1.0};
+        p.card.vals.energy_cost_down = 10.0;
+        s.persons[i] = p;
+        s.distribution[STAT_SPD][i] = static_cast<int8_t>(i);
+    }
+
+    // Also put 1 Wit card with wit_energy_bonus = 5 on Wit
+    PersonState wp{};
+    wp.kind = PERSON_SUPPORT_CARD;
+    wp.bond = 85;
+    wp.card.card_type = CARD_WIT;
+    wp.card.card_level = 50;
+    wp.card.unique_unlock_level = 30;
+    wp.card.vals.wit_energy_bonus = 5;
+    s.persons[2] = wp;
+    s.distribution[STAT_WIT][0] = 2;
+
+    const std::array<int, 5> lv = {0, 0, 0, 0, 0};
+    calculate_standard_training(
+        s, db.ura.training_basic_values, db.ura.fail_rate_basic, lv, true, db);
+
+    // Speed Lv1 base = [11, 0, 6, 0, 0, 4, -21]
+    // stat_bonus applied only where base > 0: spd = 11+2 = 13, sta = 0 (not +2!), pow = 6, pt = 4+2 = 6
+    // partner = 1 + 0.05*2 = 1.10
+    // training = 1 + 0.20 = 1.20
+    // mood = 1 + 0.2 * (1 + 1.00) = 1.40
+    // friendship = 1.25 * 1.25 = 1.5625
+    // card_mult = 1.10 * 1.20 * 1.40 * 1.5625 = 2.8875
+    // spd = min(int(13 * 2.8875 * 1.20), 100) = min(int(45.045), 100) = 45
+    // pow = min(int(6 * 2.8875 * 1.0), 100) = min(int(17.325), 100) = 17
+    // pt  = min(int(6 * 2.8875 * 1.0), 100) = min(int(17.325), 100) = 17
+    // energy = -int(21 * 0.9 * 0.9) = -int(17.01) = -17
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_SPD], 45);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_STA], 0);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_POW], 17);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_PT], 17);
+    EXPECT_EQ(s.train_energy[STAT_SPD], -17);
+
+    // Wit Lv1 base energy = +5 + wit_energy_bonus(5) = +10
+    EXPECT_EQ(s.train_energy[STAT_WIT], 10);
+}
+
+// 4. FailureRateCurve
+UMA_TEST(FailureRateCurve) {
+    const auto& db = get_db();
+    const CoreConstants& c = db.constants;
+    BaseState s;
+    s.energy = 60;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 0);
+
+    // energy=30, x0=52.0 => dif=22 => 0.025*484 + 1.25*22 = 12.1 + 27.5 = 39.6 => 40
+    s.energy = 30;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 40);
+
+    // Wit Lv1 x0=32.0, energy=30 => dif=2 => 0.025*4 + 2.5 = 2.6 => 3
+    EXPECT_EQ(calculate_failure_rate(s, 320, 1.0, c), 3);
+
+    // fail_rate_down = 25% -> 39.6 * 0.75 = 29.7 -> 30
+    EXPECT_EQ(calculate_failure_rate(s, 520, 0.75, c), 30);
+
+    // PracticePerfect (-2) and PracticePoor (+2)
+    s.statuses = STATUS_PRACTICE_PERFECT;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 38);
+    s.statuses = STATUS_PRACTICE_POOR;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 42);
+
+    // Clamp at 99 without status, 100 with PracticePoor
+    s.energy = 0;
+    s.statuses = STATUS_NONE;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 99);
+    s.statuses = STATUS_PRACTICE_POOR;
+    EXPECT_EQ(calculate_failure_rate(s, 520, 1.0, c), 100);
+}
+
+// 5. SupportCardUniqueEffects
+UMA_TEST(SupportCardUniqueEffects) {
+    const auto& db = get_db();
+    BaseState s;
+    s.fans = 150000;
+    s.energy = 50;
+    s.max_energy = 120;
+
+    // Lv40 unlock gating: 30087 [耐]目白光明 (unlock_level=40, type=1, bond>=80 -> stat_bonus[1]+=2)
+    {
+        PersonState p_lb0 = make_test_card_person(db, 30087, 0, 85);  // lv30 < 40
+        PersonState p_lb2 = make_test_card_person(db, 30087, 2, 85);  // lv40 >= 40
+        const auto e0 = compute_card_effect(p_lb0, s, STAT_STA, true, 1, 1, 0, 5);
+        const auto e2 = compute_card_effect(p_lb2, s, STAT_STA, true, 1, 1, 0, 5);
+        EXPECT_NEAR(e2.stat_bonus[STAT_STA] - e0.stat_bonus[STAT_STA], 2.0, 0.5);
+    }
+
+    // 30137 神团 dual-slot unique effect (bond >= 100 -> friendship +10, mood +15, pt +1)
+    {
+        PersonState p90 = make_test_card_person(db, 30137, 4, 90);
+        PersonState p100 = make_test_card_person(db, 30137, 4, 100);
+        const auto e90 = compute_card_effect(p90, s, STAT_SPD, false, 1, 0, 0, 5);
+        const auto e100 = compute_card_effect(p100, s, STAT_SPD, false, 1, 0, 0, 5);
+        EXPECT_GT(e100.friendship_bonus, e90.friendship_bonus);
+        EXPECT_NEAR(e100.mood_bonus - e90.mood_bonus, 15.0, 1e-6);
+        EXPECT_NEAR(e100.stat_bonus[STAT_PT] - e90.stat_bonus[STAT_PT], 1.0, 1e-6);
+    }
+
+    // Type 3 (off-specialty): 30083 樱花进王 (guts card on speed -> +20 training_bonus)
+    {
+        PersonState p = make_test_card_person(db, 30083, 4, 85);
+        const auto e_on = compute_card_effect(p, s, STAT_GUT, true, 1, 1, 0, 5);
+        const auto e_off = compute_card_effect(p, s, STAT_SPD, false, 1, 0, 0, 5);
+        EXPECT_NEAR(e_off.training_bonus - e_on.training_bonus, 20.0, 1e-6);
+    }
+
+    // Type 4 (fan scaling): 30086 成田路 (150k / 10k = +15 training_bonus)
+    {
+        PersonState p = make_test_card_person(db, 30086, 4, 80);
+        const auto e = compute_card_effect(p, s, STAT_SPD, true, 1, 1, 0, 5);
+        EXPECT_NEAR(e.training_bonus - p.card.vals.training_bonus, 15.0, 1e-6);
+    }
+
+    // Type 9 (total bond): 30099 生野狄杜斯
+    {
+        for (int i = 0; i < 6; ++i) s.persons[i].bond = 100;
+        PersonState p = make_test_card_person(db, 30099, 4, 100);
+        const auto e = compute_card_effect(p, s, STAT_STA, true, 1, 1, 0, 5);
+        EXPECT_NEAR(e.training_bonus - p.card.vals.training_bonus, 30.0, 1e-6);
+    }
+
+    // Type 10 (card count): 30102 神鹰
+    {
+        PersonState p = make_test_card_person(db, 30102, 4, 80);
+        const auto e1 = compute_card_effect(p, s, STAT_GUT, true, 1, 1, 0, 5);
+        const auto e4 = compute_card_effect(p, s, STAT_GUT, true, 4, 1, 0, 5);
+        EXPECT_NEAR(e4.training_bonus - e1.training_bonus, 15.0, 1e-6);
+    }
+
+    // Type 11 (facility level): 30107 水司机
+    {
+        PersonState p = make_test_card_person(db, 30107, 4, 80);
+        const auto e_lv1 = compute_card_effect(p, s, STAT_SPD, true, 1, 1, 0, 5);
+        const auto e_lv5 = compute_card_effect(p, s, STAT_SPD, true, 1, 1, 4, 25);
+        EXPECT_NEAR(e_lv5.training_bonus - e_lv1.training_bonus, 20.0, 1e-6);
+    }
+
+    // Type 13 (on shining): 30052
+    {
+        PersonState p = make_test_card_person(db, 30052, 4, 80);
+        const auto e0 = compute_card_effect(p, s, STAT_SPD, false, 1, 0, 0, 5);
+        const auto e1 = compute_card_effect(p, s, STAT_SPD, false, 2, 1, 0, 5);
+        EXPECT_GT(e1.energy_cost_down, e0.energy_cost_down);
+    }
+
+    // Type 20 (deck types stat bonus): 30187 黄金巨匠 & Type 21: 30085 爱丽数码
+    {
+        s.persons[0].card.card_type = CARD_SPD;
+        s.persons[1].card.card_type = CARD_STA;
+        s.persons[2].card.card_type = CARD_POW;
+        s.persons[3].card.card_type = CARD_GUT;
+        s.persons[4].card.card_type = CARD_WIT;
+        s.persons[5].card.card_type = CARD_FRIEND;
+        PersonState p20 = make_test_card_person(db, 30187, 4, 85);
+        const auto e20 = compute_card_effect(p20, s, STAT_GUT, true, 1, 1, 0, 5);
+        EXPECT_NEAR(e20.stat_bonus[STAT_SPD] - p20.card.vals.stat_bonus[STAT_SPD], 1.0, 1e-6);
+        EXPECT_NEAR(e20.stat_bonus[STAT_PT] - p20.card.vals.stat_bonus[STAT_PT], 1.0, 1e-6);
+
+        PersonState p21 = make_test_card_person(db, 30085, 4, 85);
+        const auto e21 = compute_card_effect(p21, s, STAT_POW, true, 1, 1, 0, 5);
+        EXPECT_NEAR(e21.training_bonus - p21.card.vals.training_bonus, 15.0, 1e-6);
+    }
+}
+
+// 6. StatusEffectsAndInfirmary
+UMA_TEST(StatusEffectsAndInfirmary) {
+    const auto& db = get_db();
+    const CoreConstants& c = db.constants;
+    BaseState s;
+    s.persons[0].kind = PERSON_SUPPORT_CARD;
+    s.persons[6].kind = PERSON_DIRECTOR;
+    s.persons[0].bond = 0;
+    s.persons[6].bond = 0;
+
+    s.statuses = STATUS_CHARMING | STATUS_HOT_TOPIC;
+    add_bond(s, 0, 7, c);
+    add_bond(s, 6, 7, c);
+    EXPECT_EQ(s.persons[0].bond, 9);
+    EXPECT_EQ(s.persons[6].bond, 9);
+
+    // PositiveThinking absorbs one mood drop
+    s.mood = 4;
+    s.statuses = STATUS_POSITIVE_THINKING;
+    add_mood(s, -1);
+    EXPECT_EQ(s.mood, 4);
+    EXPECT_EQ(s.statuses & STATUS_POSITIVE_THINKING, 0);
+
+    // Migraine blocks mood up
+    s.statuses = STATUS_MIGRAINE;
+    add_mood(s, 1);
+    EXPECT_EQ(s.mood, 4);
+
+    // SlowMetabolism blocks positive speed gain
+    s.stats[STAT_SPD] = 500;
+    s.statuses = STATUS_SLOW_METABOLISM;
+    add_stat(s, STAT_SPD, 20);
+    EXPECT_EQ(s.stats[STAT_SPD], 500);
+
+    // Infirmary cures all negative statuses and restores +20 energy
+    s.statuses = STATUS_NIGHT_OWL | STATUS_SLACKER | STATUS_CHARMING;
+    s.energy = 50;
+    apply_infirmary(s, c);
+    EXPECT_TRUE(!has_negative_status(s.statuses));
+    EXPECT_TRUE((s.statuses & STATUS_CHARMING) != 0);
+    EXPECT_EQ(s.energy, 70);
+}
+
+// 7. RaceBonusAndFans
+UMA_TEST(RaceBonusAndFans) {
+    BaseState s;
+    s.stats = {500, 500, 500, 500, 500};
+    s.skill_pt = 100;
+    s.fans = 1000;
+    s.race_bonus_sum = 50.0;  // +50%
+    s.fan_bonus_sum = 40.0;   // +40%
+
+    // Verify BOTH all_stats AND skill_pt scale by 1.5x (UmaAi bug fix check)
+    apply_race_reward(s, 10, 40, 10000);
+    EXPECT_EQ(s.stats[STAT_SPD], 515);
+    EXPECT_EQ(s.stats[STAT_WIT], 515);
+    EXPECT_EQ(s.skill_pt, 160);  // 100 + floor(1.5 * 40) = 160
+    EXPECT_EQ(s.fans, 15000);    // 1000 + floor(1.4 * 10000) = 15000
+}
+
+// 8. UraFacilityAndTazuna
+UMA_TEST(UraFacilityAndTazuna) {
+    const auto& db = get_db();
+    BaseState s;
+    UraExtraState extra;
+    Rng rng(123);
+    const std::array<int, 6> deck = {30028, 30107, 30021, 30016, 30024, 30010};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_ura_game(s, extra, db, rng, 100101, 3, deck, lbs));
+    EXPECT_EQ(extra.tazuna_card_idx, 2);
+
+    // Facility level thresholds [0,4,8,12,16] and summer camp Lv5 override
+    s.facility_train_counts[STAT_SPD] = 4;
+    s.facility_levels[STAT_SPD] = 1;
+    s.turn = 36;  // summer camp
+    UraScenario::calculate_training(s, extra, db);
+    // Underlying facility level remains 1 while summer camp calculations use Lv5
+    EXPECT_EQ(s.facility_levels[STAT_SPD], 1);
+
+    // Tazuna outing stages 2 & 4 (0-indexed 1 & 3) cure negative statuses
+    s.turn = 20;
+    s.energy = 40;
+    s.max_energy = 104;
+    s.persons[extra.tazuna_card_idx].friend_stage = 2;
+    s.friend_outing_used = 1;  // Stage 2 (1-indexed)
+    s.statuses = STATUS_NIGHT_OWL;
+    UraScenario::step(s, extra, Action{ACT_OUTING, 0}, db, rng);
+    EXPECT_TRUE(!has_negative_status(s.statuses));
+    EXPECT_EQ(s.friend_outing_used, 2);
+}
+
+// 9. DualModeGoalScoring
+UMA_TEST(DualModeGoalScoring) {
+    const auto& db = get_db();
+    BaseState s1, s2, s3;
+    s1.stats = {1000, 1000, 1000, 1000, 1000};
+    s2.stats = {1100, 1000, 1000, 1000, 1000};  // +100 below target
+    s3.stats = {1300, 1000, 1000, 1000, 1000};  // +100 above target (1200->1300 raw => 1200->1400 internal)
+    s3.stats[0] = static_cast<int16_t>(raw_to_internal_stat(1300));
+
+    GoalConfig mode_a;
+    mode_a.mode = GoalMode::Rating;
+    EXPECT_GT(evaluate_final_score(s2, mode_a, db), evaluate_final_score(s1, mode_a, db));
+
+    GoalConfig mode_b;
+    mode_b.mode = GoalMode::CustomWeights;
+    mode_b.stat_targets = {1200, 1000, 1000, 1000, 1000};
+    mode_b.weights_below_target = {1.0, 1.0, 1.0, 1.0, 1.0};
+    mode_b.weights_above_target = {0.2, 0.2, 0.2, 0.2, 0.2};
+
+    BaseState s_at_target = s1;
+    s_at_target.stats[0] = 1200;
+    const double gain_below = evaluate_final_score(s_at_target, mode_b, db) - evaluate_final_score(s2, mode_b, db);
+    const double gain_above = evaluate_final_score(s3, mode_b, db) - evaluate_final_score(s_at_target, mode_b, db);
+    EXPECT_NEAR(gain_below, 100.0, 1e-6);
+    EXPECT_NEAR(gain_above, 20.0, 1e-6);
+}
+
+// 10. ScenarioConceptAndRegistry
+UMA_TEST(ScenarioConceptAndRegistry) {
+    static_assert(ScenarioConcept<UraScenario>);
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    EXPECT_TRUE(reg.has("ura"));
+    auto engine = reg.create("ura");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(engine->scenario_key(), std::string_view("ura"));
+}
+
+// 11. FullUraRolloutStability
+UMA_TEST(FullUraRolloutStability) {
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30028, 30107, 30021, 30016, 30024, 30010};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    for (int g = 0; g < 200; ++g) {
+        Rng rng(1000ULL + static_cast<uint64_t>(g));
+        BaseState s;
+        UraExtraState extra;
+        EXPECT_TRUE(init_ura_game(s, extra, db, rng, 100101, 3, deck, lbs));
+        const RolloutResult res = HeuristicPolicy<UraScenario>::rollout_to_end(s, extra, goal, db, rng);
+        EXPECT_TRUE(std::isfinite(res.score));
+        EXPECT_GT(res.score, 5000.0);
+        EXPECT_GE(res.final_skill_pt, 0);
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_GE(res.final_raw_stats[i], 1);
+            EXPECT_LE(res.final_raw_stats[i], 1600);
+        }
+    }
+}
+
+// 12. MctsAndEventEvaluation
+UMA_TEST(MctsAndEventEvaluation) {
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30028, 30107, 30021, 30016, 30024, 30010};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    Rng rng(777);
+    BaseState s;
+    UraExtraState extra;
+    EXPECT_TRUE(init_ura_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    SearchConfig cfg;
+    cfg.time_budget_ms = 0;
+    cfg.max_simulations = 256;
+    cfg.num_threads = 4;
+    cfg.max_depth = 4;
+    cfg.seed = 999;
+
+    const SearchResult sr = StochasticMcts<UraScenario>::search(s, extra, goal, cfg, db);
+    EXPECT_GT(sr.simulations_run, 0);
+    EXPECT_TRUE(!sr.candidates.empty());
+    EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+    EXPECT_TRUE(std::isfinite(sr.candidates.front().score_std));
+
+    // Event evaluation: strictly superior option 0 vs inferior option 1
+    EventContext evt;
+    evt.event_id = "unit_test_evt";
+    evt.options.push_back(EventOption{
+        0, "good",
+        {EventOutcome{1.0, {30, 0, 15, 0, 0}, 20, 0, 1, 30, 5, 0, 0, 0, false, false}}
+    });
+    evt.options.push_back(EventOption{
+        1, "bad",
+        {EventOutcome{1.0, {-10, 0, 0, 0, 0}, -20, 0, -1, 0, 0, 0, 0, 0, false, false}}
+    });
+
+    const EventEvalResult evr = StochasticMcts<UraScenario>::evaluate_event(s, extra, evt, goal, cfg, db);
+    EXPECT_EQ(evr.best_option_index, 0);
+    EXPECT_GT(evr.options[0].score_mean, evr.options[1].score_mean);
+}
+
+// 13. UafDatabaseAndInit
+UMA_TEST(UafDatabaseAndInit) {
+    const auto& db = get_db();
+    EXPECT_EQ(db.uaf.fail_rate_basic, 504);
+    EXPECT_EQ(db.uaf.stat_caps_raw[0], 1700);
+    EXPECT_EQ(db.uaf.stat_caps_internal[0], 2200);
+    EXPECT_EQ(db.uaf.sport_level_thresholds[2], 30);
+    EXPECT_EQ(db.uaf.sport_level_thresholds[4], 50);
+    EXPECT_EQ(db.uaf.training_basic_values[UAF_BLUE][STAT_SPD][0][0], 12);
+    EXPECT_EQ(db.uaf.training_basic_values[UAF_RED][STAT_SPD][0][5], 10);
+    EXPECT_EQ(db.uaf.training_basic_values[UAF_YELLOW][STAT_SPD][0][0], 14);
+    EXPECT_TRUE(db.uaf.is_link_chara(9044));
+    EXPECT_TRUE(db.uaf.is_link_chara(103501));
+
+    // With Ryoka SSR (30188)
+    Rng rng(101);
+    BaseState s;
+    UafExtraState extra;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+    EXPECT_EQ(extra.ryoka_card_idx, 5);
+    EXPECT_EQ(s.persons[8].kind, PERSON_NONE);
+    EXPECT_EQ(s.stat_caps[0], 2200 + static_cast<int>(9 * db.constants.inheritance_init_cap_per_blue_internal));
+    EXPECT_EQ(extra.consultations_left, 3);
+    EXPECT_TRUE((extra.link_card_mask & (1u << 2)) != 0);
+    EXPECT_TRUE((extra.link_card_mask & (1u << 5)) != 0);
+    for (int c = 0; c < 3; ++c) {
+        for (int t = 0; t < 5; ++t) EXPECT_EQ(extra.sport_levels[c][t], 1);
+    }
+
+    // Without Ryoka SSR -> non-card Ryoka in slot 8
+    BaseState s_no_ry;
+    UafExtraState e_no_ry;
+    const std::array<int, 6> deck_no_ry = {30161, 30186, 30183, 30187, 30172, 30010};
+    EXPECT_TRUE(init_uaf_game(s_no_ry, e_no_ry, db, rng, 100101, 3, deck_no_ry, lbs));
+    EXPECT_EQ(e_no_ry.ryoka_card_idx, -1);
+    EXPECT_EQ(s_no_ry.persons[8].kind, PERSON_NONCARD_FRIEND);
+}
+
+// 14. UafTrainingFormulaAndBuffs
+UMA_TEST(UafTrainingFormulaAndBuffs) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(202);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    // Clear distribution & cards to create an exact controlled board on Blue Speed Lv1 + Blue Stamina Lv1
+    for (auto& row : s.distribution) row.fill(-1);
+    s.turn = 1;
+    s.mood = 3;
+    s.energy = 80;
+    s.max_energy = 100;
+    s.growth_rates = {0, 0, 0, 0, 0};
+    extra.turn_colors = {UAF_BLUE, UAF_BLUE, UAF_RED, UAF_RED, UAF_YELLOW};
+    extra.sport_levels[UAF_BLUE][STAT_SPD] = 1;
+    extra.sport_levels[UAF_BLUE][STAT_STA] = 35;  // Lv3 (>=30 -> +2 link bonus on STA)
+    extra.heat_buff_charges = {0, 0, 0};
+    extra.last_turn_not_train = false;
+
+    UafScenario::calculate_training(s, extra, db);
+    // Blue Speed Lv1 base=[12,0,1,0,0,6,-15], color_num=2 => link_num_bonus[2]=+10%, energy=-(15+1)=-16
+    // link_basic_bonus[blue]: spd+=1, sta+=2, pt=1
+    // spd: lower=12, total=12*1.10=13.2 -> 13; sta: lower=0, total=2 -> 2; pow: 1; pt: (6+1)=7
+    EXPECT_EQ(s.train_energy[STAT_SPD], -16);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_SPD], 13);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_STA], 2);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_POW], 1);
+    EXPECT_EQ(s.train_value[STAT_SPD][STAT_PT], 7);
+
+    // Wit in UAF never recovers energy (clamped <= 0) even with high wit_energy_bonus
+    PersonState wp{};
+    wp.kind = PERSON_SUPPORT_CARD;
+    wp.bond = 100;
+    wp.card.card_type = CARD_WIT;
+    wp.card.card_level = 50;
+    wp.card.unique_unlock_level = 30;
+    wp.card.vals.wit_energy_bonus = 30;
+    s.persons[4] = wp;
+    s.distribution[STAT_WIT][0] = 4;
+    UafScenario::calculate_training(s, extra, db);
+    EXPECT_EQ(s.train_energy[STAT_WIT], 0);
+
+    // Blue & Red heat buffs increase gains
+    const int spd_no_buff = s.train_value[STAT_SPD][STAT_SPD];
+    const int pt_no_buff = s.train_value[STAT_SPD][STAT_PT];
+    extra.heat_buff_charges[UAF_RED] = 1;
+    extra.heat_buff_charges[UAF_BLUE] = 1;
+    UafScenario::calculate_training(s, extra, db);
+    EXPECT_GT(s.train_value[STAT_SPD][STAT_SPD], spd_no_buff);
+    EXPECT_GE(s.train_value[STAT_SPD][STAT_PT], pt_no_buff + db.uaf.blue_buff_pt_bonus);
+}
+
+// 15. UafConsultationAndLegality
+UMA_TEST(UafConsultationAndLegality) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(303);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    s.turn = 1;
+    extra.turn_colors = {UAF_BLUE, UAF_RED, UAF_RED, UAF_YELLOW, UAF_BLUE};
+    extra.consultations_left = 2;
+
+    EXPECT_TRUE(uaf_is_consult_legal(extra, UAF_XT_RB));
+    EXPECT_TRUE(uaf_is_consult_legal(extra, UAF_XT_ALL_B));
+    extra.consultations_left = 1;
+    EXPECT_TRUE(!uaf_is_consult_legal(extra, UAF_XT_ALL_B));  // Costs 2
+
+    // Action string round-trip for consultation
+    const Action ca{ACT_TRAIN_SPD, UAF_XT_RB};
+    const std::string cname = action_to_string(ca);
+    EXPECT_EQ(cname, std::string("uaf_consult_red_to_blue_train_speed"));
+    Action parsed{};
+    EXPECT_TRUE(string_to_action(cname, parsed));
+    EXPECT_TRUE(parsed == ca);
+
+    // Legal actions prune meaningless single-color consults on unrelated training
+    UafScenario::ActionList acts;
+    UafScenario::legal_actions(s, extra, db, acts);
+    bool found_meaningless = false;
+    for (const auto& a : acts) {
+        if (a.kind == ACT_TRAIN_GUT && a.param == UAF_XT_RB) {  // guts is yellow, neither red nor blue
+            found_meaningless = true;
+        }
+    }
+    EXPECT_TRUE(!found_meaningless);
+
+    uaf_apply_consult(s, extra, UAF_XT_RB, db);
+    EXPECT_EQ(extra.consultations_left, 0);
+    EXPECT_EQ(extra.turn_colors[1], UAF_BLUE);
+    EXPECT_EQ(extra.turn_colors[2], UAF_BLUE);
+    EXPECT_EQ(extra.turn_colors[3], UAF_YELLOW);
+}
+
+// 16. UafHeatBuffActivationAndYellowHint
+UMA_TEST(UafHeatBuffActivationAndYellowHint) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(404);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    s.turn = 20;
+    s.energy = 90;
+    for (auto& row : s.distribution) row.fill(-1);
+    s.distribution[STAT_SPD][0] = 0;  // 30161 on Speed
+    s.persons[0].is_hint = true;
+    extra.turn_colors = {UAF_YELLOW, UAF_RED, UAF_RED, UAF_BLUE, UAF_BLUE};
+    extra.sport_levels[UAF_YELLOW] = {47, 1, 1, 1, 1};  // sum = 51 (>= 50 -> triggers buff after turn)
+    extra.heat_buff_activated = {0, 0, 0};
+    extra.heat_buff_charges = {0, 0, 1};  // Yellow buff active -> 2x hint bonus & decrements after train
+
+    UafScenario::calculate_training(s, extra, db);
+    const int pt_before = s.skill_pt;
+    const int expected_train_pt = s.train_value[STAT_SPD][STAT_PT];
+    const int expected_hint_pt = s.persons[0].card.vals.hint_bonus[STAT_PT] * 2;
+
+    UafScenario::step(s, extra, Action{ACT_TRAIN_SPD, 0}, db, rng);
+    EXPECT_GE(s.skill_pt, pt_before + expected_train_pt + expected_hint_pt);
+    // Yellow buff charge decremented from 1->0, then +2 newly triggered from crossing 50 yellow total!
+    EXPECT_EQ(extra.heat_buff_activated[UAF_YELLOW], 1);
+    EXPECT_EQ(extra.heat_buff_charges[UAF_YELLOW], 2);
+}
+
+// 17. UafCompetitionsAndFinale
+UMA_TEST(UafCompetitionsAndFinale) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(505);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 102701, 3, deck, lbs));  // 102701 Mejiro Ryan is Link Uma
+    EXPECT_TRUE(extra.is_link_uma);
+
+    // Pre-set all 15 sports >= 10 at turn 23, with low energy so year-end gives +20 energy
+    s.turn = 23;
+    s.energy = 50;
+    s.max_energy = 100;
+    s.mood = 3;
+    s.mandatory_race_mask = {0, 0};
+    extra.consultations_left = 0;
+    for (int c = 0; c < 3; ++c) extra.sport_levels[c].fill(10);
+
+    const int spd_before = s.stats[STAT_SPD];
+    UafScenario::step(s, extra, Action{ACT_REST, 0}, db, rng);
+    // Competition 0: 15/15 wins => +5 base + 3 link = +8 all stats, +1 mood, +15 energy, consultations reset to 3
+    EXPECT_EQ(extra.consultations_left, 3);
+    EXPECT_EQ(extra.win_history_mask[0], static_cast<uint16_t>((1u << 15) - 1u));
+    EXPECT_GE(s.stats[STAT_SPD], spd_before + 8);
+    EXPECT_GE(s.mood, 4);
+
+    // Finale check at turn 77 with all 15 wins across all 5 comps & total level >= 1200
+    s.turn = 77;
+    s.is_mandatory_race_turn = true;
+    for (int comp = 0; comp < 5; ++comp) {
+        extra.win_history_mask[comp] = static_cast<uint16_t>((1u << 15) - 1u);
+    }
+    for (int c = 0; c < 3; ++c) extra.sport_levels[c].fill(85);  // sum = 1275 >= 1200
+    const int pt_before_finale = s.skill_pt;
+    UafScenario::step(s, extra, Action{ACT_REST, 0}, db, rng);
+    EXPECT_TRUE(UafScenario::is_terminal(s, extra));
+    // Finale: 80*race_mult + reporter >=5 + 180 (all15) + 60 (total_lv>=1200) + 30 (epilogue)
+    EXPECT_GE(s.skill_pt, pt_before_finale + 80 + 5 + 180 + 60 + 30);
+}
+
+// 18. UafRyokaUniqueAndOuting
+UMA_TEST(UafRyokaUniqueAndOuting) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(606);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    // Ryoka unique activates at bond >= 60, halving absent weight of all 6 deck cards
+    const uint16_t absent_before = static_cast<uint16_t>(s.persons[0].dist_cum[5] - s.persons[0].dist_cum[4]);
+    s.persons[extra.ryoka_card_idx].bond = 60;
+    uaf_check_ryoka_unique(s, extra, db);
+    EXPECT_TRUE(extra.ryoka_unique_active);
+    const uint16_t absent_after = static_cast<uint16_t>(s.persons[0].dist_cum[5] - s.persons[0].dist_cum[4]);
+    EXPECT_EQ(absent_after, absent_before / 2);
+
+    // Ryoka outing raises all 15 sport levels by +1
+    s.turn = 20;
+    s.energy = 40;
+    s.persons[extra.ryoka_card_idx].friend_stage = 2;
+    s.friend_outing_used = 0;
+    for (int c = 0; c < 3; ++c) extra.sport_levels[c].fill(10);
+    UafScenario::step(s, extra, Action{ACT_OUTING, 0}, db, rng);
+    EXPECT_EQ(s.friend_outing_used, 1);
+    for (int c = 0; c < 3; ++c) {
+        for (int t = 0; t < 5; ++t) EXPECT_GE(extra.sport_levels[c][t], 11);
+    }
+}
+
+// 19. UafScenarioConceptJsonAndRegistry
+UMA_TEST(UafScenarioConceptJsonAndRegistry) {
+    static_assert(ScenarioConcept<UafScenario>);
+    const auto& db = get_db();
+
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+    EXPECT_TRUE(reg.has("uaf"));
+    auto engine = reg.create("uaf");
+    EXPECT_TRUE(engine != nullptr);
+    EXPECT_EQ(engine->scenario_key(), std::string_view("uaf"));
+
+    // JSON round-trip for UafExtraState
+    UafExtraState e1;
+    e1.turn_colors = {UAF_BLUE, UAF_RED, UAF_YELLOW, UAF_BLUE, UAF_RED};
+    e1.sport_levels[UAF_RED][2] = 42;
+    e1.consultations_left = 2;
+    e1.heat_buff_charges = {1, 2, 0};
+    const nlohmann::json ej = UafScenario::extra_to_json(e1);
+    UafExtraState e2;
+    EXPECT_TRUE(UafScenario::extra_from_json(ej, e2));
+    EXPECT_EQ(e2.turn_colors[2], UAF_YELLOW);
+    EXPECT_EQ(e2.sport_levels[UAF_RED][2], 42);
+    EXPECT_EQ(e2.consultations_left, 2);
+    EXPECT_EQ(e2.heat_buff_charges[UAF_RED], 2);
+
+    // Engine infer_turn & infer_event integration
+    const nlohmann::json turn_req = {
+        {"protocol_version", "2.1"},
+        {"scenario", "uaf"},
+        {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 128}, {"num_threads", 2}}},
+        {"goal", {
+            {"mode", "custom_weights"},
+            {"stat_targets", {1650, 1100, 1250, 1150, 1200}},
+            {"weights_below_target", {1.0, 1.2, 1.0, 0.85, 0.9}},
+            {"weights_above_target", {0.25, 0.15, 0.2, 0.15, 0.15}},
+            {"skill_pt_weight", 0.45}
+        }},
+        {"uma", {{"uma_id", 100101}, {"uma_stars", 3}}},
+        {"state", {
+            {"turn", 34},
+            {"stats", {820, 560, 640, 510, 610}},
+            {"skill_pt", 1120},
+            {"energy", 58},
+            {"max_energy", 104},
+            {"mood", 4},
+            {"fans", 42000},
+            {"deck", {
+                {{"card_id", 30161}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30186}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30183}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30187}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30172}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30188}, {"lb", 4}, {"bond", 85}}
+            }},
+            {"scenario_extra", ej}
+        }}
+    };
+    const nlohmann::json turn_resp = engine->infer_turn(turn_req, db);
+    EXPECT_TRUE(turn_resp.contains("best_action"));
+    EXPECT_TRUE(turn_resp.contains("candidates") && !turn_resp["candidates"].empty());
+
+    nlohmann::json evt_req = turn_req;
+    evt_req["event_context"] = {
+        {"event_id", "uaf_test_evt"},
+        {"options", {
+            {{"index", 0}, {"label", "good"}, {"outcomes", {{{"prob", 1.0}, {"stats", {30, 0, 15, 0, 0}}, {"energy", 20}, {"mood", 1}, {"skill_pt", 30}}}}},
+            {{"index", 1}, {"label", "bad"}, {"outcomes", {{{"prob", 1.0}, {"stats", {-10, 0, 0, 0, 0}}, {"energy", -20}, {"mood", -1}, {"skill_pt", 0}}}}}
+        }}
+    };
+    const nlohmann::json evt_resp = engine->infer_event(evt_req, db);
+    EXPECT_EQ(evt_resp.value("best_option_index", -1), 0);
+}
+
+// 20. UafFullRolloutAndMcts
+UMA_TEST(UafFullRolloutAndMcts) {
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    for (int g = 0; g < 50; ++g) {
+        Rng rng(2000ULL + static_cast<uint64_t>(g));
+        BaseState s;
+        UafExtraState extra;
+        EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+        const RolloutResult res = HeuristicPolicy<UafScenario>::rollout_to_end(s, extra, goal, db, rng);
+        EXPECT_TRUE(std::isfinite(res.score));
+        EXPECT_GT(res.score, 10000.0);
+        EXPECT_GE(res.final_skill_pt, 0);
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_GE(res.final_raw_stats[i], 1);
+            EXPECT_LE(res.final_raw_stats[i], 1900);
+        }
+    }
+
+    Rng rng(888);
+    BaseState s;
+    UafExtraState extra;
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+    SearchConfig cfg;
+    cfg.time_budget_ms = 0;
+    cfg.max_simulations = 256;
+    cfg.num_threads = 4;
+    cfg.max_depth = 4;
+    cfg.seed = 999;
+
+    const SearchResult sr = StochasticMcts<UafScenario>::search(s, extra, goal, cfg, db);
+    EXPECT_GT(sr.simulations_run, 0);
+    EXPECT_TRUE(!sr.candidates.empty());
+    EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+    EXPECT_TRUE(std::isfinite(sr.candidates.front().score_std));
+}
+
+namespace {
+
+#ifdef _WIN32
+using TestSock = SOCKET;
+constexpr TestSock kTestInvalidSock = INVALID_SOCKET;
+void test_close_sock(TestSock s) { if (s != INVALID_SOCKET) ::closesocket(s); }
+#else
+using TestSock = int;
+constexpr TestSock kTestInvalidSock = -1;
+void test_close_sock(TestSock s) { if (s >= 0) ::close(s); }
+#endif
+
+TestSock connect_loopback(uint16_t port) {
+    TestSock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kTestInvalidSock) return kTestInvalidSock;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        test_close_sock(s);
+        return kTestInvalidSock;
+    }
+    return s;
+}
+
+bool send_raw(TestSock s, const void* data, std::size_t len) {
+    const auto* p = static_cast<const char*>(data);
+    std::size_t off = 0;
+    while (off < len) {
+        const int n = ::send(s, p + off, static_cast<int>(len - off), 0);
+        if (n <= 0) return false;
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string recv_until_eof(TestSock s) {
+    std::string out;
+    char buf[4096];
+    while (true) {
+        const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) break;
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    return out;
+}
+
+bool recv_ws_next_frame(TestSock s, std::string& rx_buf, WsFrame& out_frame) {
+    while (true) {
+        std::size_t consumed = 0;
+        const WsParseStatus st = decode_websocket_frame(
+            reinterpret_cast<const uint8_t*>(rx_buf.data()),
+            rx_buf.size(),
+            out_frame,
+            consumed);
+        if (st == WsParseStatus::Ok) {
+            rx_buf.erase(0, consumed);
+            return true;
+        }
+        if (st == WsParseStatus::Error) return false;
+        char buf[4096];
+        const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) return false;
+        rx_buf.append(buf, static_cast<std::size_t>(n));
+    }
+}
+
+nlohmann::json make_sample_uaf_turn_req() {
+    return {
+        {"protocol_version", "2.1"},
+        {"scenario", "uaf"},
+        {"search_config", {{"performance_profile", "balanced"}, {"time_budget_ms", 0}, {"max_simulations", 64}}},
+        {"goal", {
+            {"mode", "custom_weights"},
+            {"stat_targets", {1650, 1100, 1250, 1150, 1200}},
+            {"weights_below_target", {1.0, 1.2, 1.0, 0.85, 0.9}},
+            {"weights_above_target", {0.25, 0.15, 0.2, 0.15, 0.15}},
+            {"skill_pt_weight", 0.45}
+        }},
+        {"uma", {{"uma_id", 100101}, {"uma_stars", 3}}},
+        {"state", {
+            {"turn", 34},
+            {"stats", {820, 560, 640, 510, 610}},
+            {"skill_pt", 1120},
+            {"energy", 58},
+            {"max_energy", 104},
+            {"mood", 4},
+            {"fans", 42000},
+            {"deck", {
+                {{"card_id", 30161}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30186}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30183}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30187}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30172}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30188}, {"lb", 4}, {"bond", 85}}
+            }},
+            {"scenario_extra", {
+                {"turn_facility_colors", {"blue", "red", "yellow", "blue", "red"}},
+                {"uaf_levels", {
+                    {"blue",   {22, 18, 25, 19, 20}},
+                    {"red",    {24, 21, 18, 20, 22}},
+                    {"yellow", {20, 19, 21, 23, 18}}
+                }},
+                {"consultations_left", 2},
+                {"heat_counters", {{"blue", 2}, {"red", 3}, {"yellow", 1}}}
+            }}
+        }}
+    };
+}
+
+nlohmann::json make_sample_ura_turn_req() {
+    return {
+        {"protocol_version", "2.1"},
+        {"scenario", "ura"},
+        {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 64}}},
+        {"goal", {{"mode", "rating"}}},
+        {"uma", {{"uma_id", 100101}, {"uma_stars", 3}}},
+        {"state", {
+            {"turn", 28},
+            {"stats", {620, 480, 540, 410, 510}},
+            {"skill_pt", 680},
+            {"energy", 62},
+            {"max_energy", 104},
+            {"mood", 4},
+            {"fans", 45000}
+        }}
+    };
+}
+
+}  // namespace
+
+// 21. WebSocketAcceptAndFrameCodec
+UMA_TEST(WebSocketAcceptAndFrameCodec) {
+    // RFC 6455 §1.3 test vector
+    EXPECT_EQ(
+        compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        std::string("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    EXPECT_EQ(
+        compute_websocket_accept("  dGhlIHNhbXBsZSBub25jZQ== \t"),
+        std::string("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+    // Masked client text frame round-trip
+    const std::string msg_short = R"({"type":"health","request_id":"1"})";
+    const auto encoded_masked = encode_websocket_frame(0x1u, msg_short, true, 0xCAFEBABEu);
+    WsFrame decoded{};
+    std::size_t consumed = 0;
+    EXPECT_EQ(
+        decode_websocket_frame(encoded_masked.data(), encoded_masked.size(), decoded, consumed),
+        WsParseStatus::Ok);
+    EXPECT_EQ(consumed, encoded_masked.size());
+    EXPECT_TRUE(decoded.fin);
+    EXPECT_EQ(decoded.opcode, static_cast<uint8_t>(0x1u));
+    EXPECT_TRUE(decoded.masked);
+    EXPECT_EQ(decoded.payload, msg_short);
+
+    // Partial frame returns Incomplete
+    WsFrame partial{};
+    std::size_t partial_consumed = 999;
+    EXPECT_EQ(
+        decode_websocket_frame(encoded_masked.data(), encoded_masked.size() - 1, partial, partial_consumed),
+        WsParseStatus::Incomplete);
+
+    // Extended 126-length unmasked server frame round-trip (300 bytes)
+    const std::string msg_med(300, 'A');
+    const auto encoded_med = encode_websocket_frame(0x1u, msg_med, false);
+    EXPECT_EQ(
+        decode_websocket_frame(encoded_med.data(), encoded_med.size(), decoded, consumed),
+        WsParseStatus::Ok);
+    EXPECT_EQ(consumed, encoded_med.size());
+    EXPECT_TRUE(!decoded.masked);
+    EXPECT_EQ(decoded.payload, msg_med);
+
+    // Ping/Pong/Close opcodes
+    const auto ping = encode_websocket_frame(0x9u, "ping-data", true, 0x11223344u);
+    EXPECT_EQ(decode_websocket_frame(ping.data(), ping.size(), decoded, consumed), WsParseStatus::Ok);
+    EXPECT_EQ(decoded.opcode, static_cast<uint8_t>(0x9u));
+    EXPECT_EQ(decoded.payload, std::string("ping-data"));
+}
+
+// 22. HttpRouterEndpointsAndErrors
+UMA_TEST(HttpRouterEndpointsAndErrors) {
+    const auto& db = get_db();
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+
+    HttpServerConfig cfg;
+    cfg.port = 0;
+    cfg.profile = "balanced";
+    HttpServer server(db, reg, cfg);
+
+    // GET /api/v1/health
+    {
+        HttpRequest req{"GET", "/api/v1/health", "/api/v1/health", {}, ""};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 200);
+        const auto j = nlohmann::json::parse(resp.body);
+        EXPECT_EQ(j.value("status", std::string{}), std::string("ok"));
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("none (pure_mcts)"));
+        EXPECT_EQ(j["scenarios"].size(), static_cast<std::size_t>(2));
+        EXPECT_EQ(j["db"]["events"].get<std::size_t>(), static_cast<std::size_t>(6639));
+    }
+
+    // OPTIONS CORS preflight
+    {
+        HttpRequest req{"OPTIONS", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, ""};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 204);
+        EXPECT_EQ(resp.headers.at("Access-Control-Allow-Origin"), std::string("*"));
+    }
+
+    // POST /api/v1/infer/turn (UAF & URA)
+    {
+        HttpRequest req{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, make_sample_uaf_turn_req().dump()};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 200);
+        const auto j = nlohmann::json::parse(resp.body);
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+        EXPECT_TRUE(j.contains("best_action") && !j["best_action"].get<std::string>().empty());
+        EXPECT_TRUE(j.contains("candidates") && !j["candidates"].empty());
+    }
+    {
+        HttpRequest req{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, make_sample_ura_turn_req().dump()};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 200);
+        const auto j = nlohmann::json::parse(resp.body);
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+        EXPECT_TRUE(j.contains("best_action"));
+    }
+
+    // POST /api/v1/infer/event (inline options & db event_id lookup)
+    {
+        nlohmann::json evt_inline = make_sample_uaf_turn_req();
+        evt_inline["event_context"] = {
+            {"event_id", "test_inline"},
+            {"options", {
+                {{"index", 0}, {"label", "A"}, {"outcomes", {{{"prob", 1.0}, {"stats", {25, 0, 15, 0, 0}}, {"energy", 15}, {"skill_pt", 20}}}}},
+                {{"index", 1}, {"label", "B"}, {"outcomes", {{{"prob", 1.0}, {"stats", {0, 0, 0, 5, 0}}, {"energy", -15}, {"skill_pt", 0}}}}}
+            }}
+        };
+        HttpRequest req{"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, evt_inline.dump()};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 200);
+        const auto j = nlohmann::json::parse(resp.body);
+        EXPECT_EQ(j.value("best_option_index", -1), 0);
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+    }
+    {
+        nlohmann::json evt_db = make_sample_ura_turn_req();
+        evt_db["event_context"] = {{"event_id", "evt_501037101"}};
+        HttpRequest req{"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, evt_db.dump()};
+        const HttpResponse resp = server.handle_http_request(req);
+        EXPECT_EQ(resp.status_code, 200);
+        const auto j = nlohmann::json::parse(resp.body);
+        EXPECT_EQ(j["options"].size(), static_cast<std::size_t>(3));
+        EXPECT_GE(j.value("best_option_index", -1), 0);
+    }
+
+    // Error paths: 400 / 404 / 405 / 413
+    {
+        HttpRequest bad_json{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, "{not_json"};
+        EXPECT_EQ(server.handle_http_request(bad_json).status_code, 400);
+
+        nlohmann::json bad_scen_j = make_sample_uaf_turn_req();
+        bad_scen_j["scenario"] = "mant";
+        HttpRequest bad_scen{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, bad_scen_j.dump()};
+        EXPECT_EQ(server.handle_http_request(bad_scen).status_code, 400);
+
+        HttpRequest not_found{"GET", "/api/v1/unknown", "/api/v1/unknown", {}, ""};
+        EXPECT_EQ(server.handle_http_request(not_found).status_code, 404);
+
+        HttpRequest wrong_method{"GET", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, ""};
+        EXPECT_EQ(server.handle_http_request(wrong_method).status_code, 405);
+
+        HttpRequest too_large{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, std::string(2 * 1024 * 1024 + 1, ' ')};
+        EXPECT_EQ(server.handle_http_request(too_large).status_code, 413);
+    }
+}
+
+// 23. LiveLoopbackHttpAndWebSocket
+UMA_TEST(LiveLoopbackHttpAndWebSocket) {
+    const auto& db = get_db();
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+
+    HttpServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;  // ephemeral port
+    cfg.profile = "auto";
+
+    HttpServer server(db, reg, cfg);
+    std::string err;
+    EXPECT_TRUE(server.start(&err));
+    const uint16_t port = server.bound_port();
+    EXPECT_GT(static_cast<int>(port), 0);
+
+    // 1. Live HTTP GET /api/v1/health
+    {
+        TestSock s = connect_loopback(port);
+        EXPECT_NE(s, kTestInvalidSock);
+        if (s != kTestInvalidSock) {
+            const std::string req =
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            EXPECT_TRUE(send_raw(s, req.data(), req.size()));
+            const std::string raw = recv_until_eof(s);
+            test_close_sock(s);
+            const std::size_t sep = raw.find("\r\n\r\n");
+            EXPECT_NE(sep, std::string::npos);
+            EXPECT_TRUE(raw.rfind("HTTP/1.1 200", 0) == 0);
+            if (sep != std::string::npos) {
+                const auto j = nlohmann::json::parse(raw.substr(sep + 4));
+                EXPECT_EQ(j.value("status", std::string{}), std::string("ok"));
+                EXPECT_EQ(j["db"]["events"].get<std::size_t>(), static_cast<std::size_t>(6639));
+            }
+        }
+    }
+
+    // 2. Live HTTP POST /api/v1/infer/turn
+    {
+        TestSock s = connect_loopback(port);
+        EXPECT_NE(s, kTestInvalidSock);
+        if (s != kTestInvalidSock) {
+            const std::string body = make_sample_uaf_turn_req().dump();
+            const std::string req =
+                "POST /api/v1/infer/turn HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            EXPECT_TRUE(send_raw(s, req.data(), req.size()));
+            const std::string raw = recv_until_eof(s);
+            test_close_sock(s);
+            const std::size_t sep = raw.find("\r\n\r\n");
+            EXPECT_NE(sep, std::string::npos);
+            EXPECT_TRUE(raw.rfind("HTTP/1.1 200", 0) == 0);
+            if (sep != std::string::npos) {
+                const auto j = nlohmann::json::parse(raw.substr(sep + 4));
+                EXPECT_TRUE(j.contains("best_action"));
+                EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+            }
+        }
+    }
+
+    // 3. Live WebSocket /ws handshake + Ping/Pong + health + infer_turn + infer_event (endpoint form) + Close
+    {
+        TestSock s = connect_loopback(port);
+        EXPECT_NE(s, kTestInvalidSock);
+        if (s != kTestInvalidSock) {
+            const std::string hs_req =
+                "GET /ws HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n";
+            EXPECT_TRUE(send_raw(s, hs_req.data(), hs_req.size()));
+
+            std::string rx_buf;
+            while (rx_buf.find("\r\n\r\n") == std::string::npos) {
+                char buf[2048];
+                const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+                EXPECT_GT(n, 0);
+                if (n <= 0) break;
+                rx_buf.append(buf, static_cast<std::size_t>(n));
+            }
+            const std::size_t hdr_end = rx_buf.find("\r\n\r\n");
+            EXPECT_NE(hdr_end, std::string::npos);
+            if (hdr_end != std::string::npos) {
+                const std::string hdrs = rx_buf.substr(0, hdr_end);
+                rx_buf.erase(0, hdr_end + 4);
+                EXPECT_TRUE(hdrs.rfind("HTTP/1.1 101", 0) == 0);
+                EXPECT_NE(hdrs.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), std::string::npos);
+
+                // Ping -> Pong
+                const auto ping_bytes = encode_websocket_frame(0x9u, "hi", true, 0xABCDEF01u);
+                EXPECT_TRUE(send_raw(s, ping_bytes.data(), ping_bytes.size()));
+                WsFrame f{};
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                EXPECT_EQ(f.opcode, static_cast<uint8_t>(0xAu));
+                EXPECT_EQ(f.payload, std::string("hi"));
+
+                // health
+                const auto h_bytes = encode_websocket_frame(0x1u, R"({"type":"health","request_id":"h1"})", true, 0x01020304u);
+                EXPECT_TRUE(send_raw(s, h_bytes.data(), h_bytes.size()));
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                EXPECT_EQ(f.opcode, static_cast<uint8_t>(0x1u));
+                {
+                    const auto hj = nlohmann::json::parse(f.payload);
+                    EXPECT_EQ(hj.value("type", std::string{}), std::string("result"));
+                    EXPECT_EQ(hj.value("request_id", std::string{}), std::string("h1"));
+                    EXPECT_EQ(hj["data"].value("status", std::string{}), std::string("ok"));
+                }
+
+                // infer_turn -> progress + result
+                const nlohmann::json ws_infer = {
+                    {"type", "infer_turn"},
+                    {"request_id", "t1"},
+                    {"payload", make_sample_uaf_turn_req()}
+                };
+                const auto t_bytes = encode_websocket_frame(0x1u, ws_infer.dump(), true, 0x11223344u);
+                EXPECT_TRUE(send_raw(s, t_bytes.data(), t_bytes.size()));
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                {
+                    const auto pj = nlohmann::json::parse(f.payload);
+                    EXPECT_EQ(pj.value("type", std::string{}), std::string("progress"));
+                    EXPECT_EQ(pj.value("request_id", std::string{}), std::string("t1"));
+                }
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                {
+                    const auto rj = nlohmann::json::parse(f.payload);
+                    EXPECT_EQ(rj.value("type", std::string{}), std::string("result"));
+                    EXPECT_EQ(rj.value("request_id", std::string{}), std::string("t1"));
+                    EXPECT_TRUE(rj["data"].contains("best_action"));
+                }
+
+                // raw payload with "endpoint": "/api/v1/infer/event" -> progress + result
+                nlohmann::json ws_evt = make_sample_ura_turn_req();
+                ws_evt["endpoint"] = "/api/v1/infer/event";
+                ws_evt["request_id"] = "e1";
+                ws_evt["event_context"] = {{"event_id", "evt_501037101"}};
+                const auto e_bytes = encode_websocket_frame(0x1u, ws_evt.dump(), true, 0x22334455u);
+                EXPECT_TRUE(send_raw(s, e_bytes.data(), e_bytes.size()));
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                {
+                    const auto pj = nlohmann::json::parse(f.payload);
+                    EXPECT_EQ(pj.value("type", std::string{}), std::string("progress"));
+                    EXPECT_EQ(pj.value("request_id", std::string{}), std::string("e1"));
+                }
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                {
+                    const auto rj = nlohmann::json::parse(f.payload);
+                    EXPECT_EQ(rj.value("type", std::string{}), std::string("result"));
+                    EXPECT_EQ(rj.value("request_id", std::string{}), std::string("e1"));
+                    EXPECT_GE(rj["data"].value("best_option_index", -1), 0);
+                }
+
+                // Close handshake
+                const auto c_bytes = encode_websocket_frame(0x8u, std::string("\x03\xE8", 2), true, 0x55667788u);
+                EXPECT_TRUE(send_raw(s, c_bytes.data(), c_bytes.size()));
+                EXPECT_TRUE(recv_ws_next_frame(s, rx_buf, f));
+                EXPECT_EQ(f.opcode, static_cast<uint8_t>(0x8u));
+            }
+            test_close_sock(s);
+        }
+    }
+
+    server.stop();
+    EXPECT_TRUE(!server.is_running());
+}
+
+// 24. CalibratorPassAndFailDetection
+UMA_TEST(CalibratorPassAndFailDetection) {
+    const auto& db = get_db();
+
+    // Compute exact expected ground-truth values from URA and UAF rules (including 1200+ raw gain)
+    BaseState s_uaf;
+    UafExtraState e_uaf;
+    Rng r1(12345);
+    const std::array<int, 6> uaf_deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s_uaf, e_uaf, db, r1, 100101, 3, uaf_deck, lbs));
+    s_uaf.turn = 45;
+    s_uaf.stats = {
+        static_cast<int16_t>(raw_to_internal_stat(1250)),
+        800, 900, 700, 750
+    };
+    s_uaf.energy = 70;
+    s_uaf.max_energy = 104;
+    s_uaf.mood = 5;
+    s_uaf.growth_rates = {20, 0, 10, 0, 0};
+    for (int i = 0; i < 6; ++i) s_uaf.persons[i].bond = 85;
+    for (auto& row : s_uaf.distribution) row.fill(-1);
+    s_uaf.distribution[STAT_SPD][0] = 0;
+    s_uaf.distribution[STAT_SPD][1] = 1;
+    s_uaf.distribution[STAT_WIT][0] = 4;
+    e_uaf.turn_colors = {UAF_BLUE, UAF_BLUE, UAF_RED, UAF_YELLOW, UAF_BLUE};
+    e_uaf.sport_levels[UAF_BLUE] = {35, 30, 20, 20, 35};
+    e_uaf.heat_buff_charges = {1, 1, 0};
+    UafScenario::calculate_training(s_uaf, e_uaf, db);
+
+    auto raw_delta = [](const BaseState& s, int t, int idx) {
+        return internal_to_raw_stat(std::min<int>(s.stat_caps[idx], s.stats[idx] + s.train_value[t][idx])) -
+               internal_to_raw_stat(std::min<int>(s.stat_caps[idx], s.stats[idx]));
+    };
+
+    const std::array<int, 5> uaf_spd_stats = {
+        raw_delta(s_uaf, STAT_SPD, 0), raw_delta(s_uaf, STAT_SPD, 1),
+        raw_delta(s_uaf, STAT_SPD, 2), raw_delta(s_uaf, STAT_SPD, 3),
+        raw_delta(s_uaf, STAT_SPD, 4)
+    };
+    // Verify 1200+ raw delta is strictly less than doubled internal train_value[STAT_SPD][STAT_SPD]
+    EXPECT_GT(static_cast<int>(s_uaf.train_value[STAT_SPD][STAT_SPD]), uaf_spd_stats[0]);
+
+    BaseState s_ura;
+    UraExtraState e_ura;
+    Rng r2(12345);
+    const std::array<int, 6> ura_deck = {30028, 30107, 30021, 30016, 30024, 30010};
+    EXPECT_TRUE(init_ura_game(s_ura, e_ura, db, r2, 100101, 3, ura_deck, lbs));
+    s_ura.turn = 37;  // summer camp (Lv5)
+    s_ura.stats = {
+        static_cast<int16_t>(raw_to_internal_stat(1250)),
+        700, 800, 600, 700
+    };
+    s_ura.energy = 35;
+    s_ura.max_energy = 104;
+    s_ura.mood = 5;
+    s_ura.growth_rates = {20, 0, 10, 0, 0};
+    for (int i = 0; i < 6; ++i) s_ura.persons[i].bond = 85;
+    for (auto& row : s_ura.distribution) row.fill(-1);
+    s_ura.distribution[STAT_SPD][0] = 0;
+    s_ura.distribution[STAT_SPD][1] = 1;
+    s_ura.facility_levels = {2, 1, 2, 1, 2};
+    UraScenario::calculate_training(s_ura, e_ura, db);
+
+    const std::array<int, 5> ura_spd_stats = {
+        raw_delta(s_ura, STAT_SPD, 0), raw_delta(s_ura, STAT_SPD, 1),
+        raw_delta(s_ura, STAT_SPD, 2), raw_delta(s_ura, STAT_SPD, 3),
+        raw_delta(s_ura, STAT_SPD, 4)
+    };
+
+    const nlohmann::json doc = {
+        {"schema_version", "1.0"},
+        {"tolerance_stat", 1},
+        {"tolerance_pt", 1},
+        {"tolerance_energy", 1},
+        {"tolerance_fail_rate", 2},
+        {"samples", {
+            {
+                {"sample_id", "uaf_smoke"},
+                {"scenario", "uaf"},
+                {"uma", {{"uma_id", 100101}, {"uma_stars", 3}, {"growth_rates", {20, 0, 10, 0, 0}}}},
+                {"state", {
+                    {"turn", 45},
+                    {"stats", {1250, 800, 900, 700, 750}},
+                    {"skill_pt", 1200},
+                    {"energy", 70},
+                    {"max_energy", 104},
+                    {"mood", 5},
+                    {"fans", 85000},
+                    {"deck", {
+                        {{"card_id", 30161}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30186}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30183}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30187}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30172}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30188}, {"lb", 4}, {"bond", 85}}
+                    }},
+                    {"training_distribution", {
+                        {"speed",   {{"cards", {0, 1}}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"power",   {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"guts",    {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"wit",     {{"cards", {4}},    {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+                    }},
+                    {"scenario_extra", {
+                        {"turn_facility_colors", {"blue", "blue", "red", "yellow", "blue"}},
+                        {"uaf_levels", {
+                            {"blue",   {35, 30, 20, 20, 35}},
+                            {"red",    {1, 1, 1, 1, 1}},
+                            {"yellow", {1, 1, 1, 1, 1}}
+                        }},
+                        {"heat_counters", {{"blue", 1}, {"red", 1}, {"yellow", 0}}}
+                    }}
+                }},
+                {"expected_trainings", nlohmann::json::array({
+                    {
+                        {"train", "speed"},
+                        {"stats", uaf_spd_stats},
+                        {"skill_pt", static_cast<int>(s_uaf.train_value[STAT_SPD][STAT_PT])},
+                        {"energy", static_cast<int>(s_uaf.train_energy[STAT_SPD])},
+                        {"fail_rate", static_cast<int>(s_uaf.train_fail_rate[STAT_SPD])}
+                    }
+                })}
+            },
+            {
+                {"sample_id", "ura_smoke"},
+                {"scenario", "ura"},
+                {"uma", {{"uma_id", 100101}, {"uma_stars", 3}, {"growth_rates", {20, 0, 10, 0, 0}}}},
+                {"state", {
+                    {"turn", 37},
+                    {"stats", {1250, 700, 800, 600, 700}},
+                    {"skill_pt", 900},
+                    {"energy", 35},
+                    {"max_energy", 104},
+                    {"mood", 5},
+                    {"fans", 60000},
+                    {"facility_levels", {3, 2, 3, 2, 3}},
+                    {"deck", {
+                        {{"card_id", 30028}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30107}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30021}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30016}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30024}, {"lb", 4}, {"bond", 85}},
+                        {{"card_id", 30010}, {"lb", 4}, {"bond", 85}}
+                    }},
+                    {"training_distribution", {
+                        {"speed",   {{"cards", {0, 1}}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"power",   {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"guts",    {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                        {"wit",     {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+                    }}
+                }},
+                {"expected_trainings", nlohmann::json::array({
+                    {
+                        {"train", "speed"},
+                        {"stats", ura_spd_stats},
+                        {"skill_pt", static_cast<int>(s_ura.train_value[STAT_SPD][STAT_PT])},
+                        {"energy", static_cast<int>(s_ura.train_energy[STAT_SPD])},
+                        {"fail_rate", static_cast<int>(s_ura.train_fail_rate[STAT_SPD])}
+                    }
+                })}
+            }
+        }}
+    };
+
+    CalibrationReport rep_ok;
+    std::string err;
+    EXPECT_TRUE(Calibrator::run_from_json(doc, db, rep_ok, &err));
+    EXPECT_TRUE(rep_ok.passed());
+    EXPECT_EQ(rep_ok.total_samples, 2);
+    EXPECT_EQ(rep_ok.total_trainings, 2);
+    EXPECT_EQ(rep_ok.total_checks, 16);
+    EXPECT_EQ(rep_ok.failed_checks, 0);
+    EXPECT_EQ(rep_ok.max_abs_stat_err, 0);
+    EXPECT_TRUE(!Calibrator::format_report_text(rep_ok).empty());
+    EXPECT_TRUE(Calibrator::report_to_json(rep_ok).value("passed", false));
+
+    // Inject +3 error on UAF speed stat -> must fail with exact mismatch
+    nlohmann::json bad_doc = doc;
+    bad_doc["samples"][0]["expected_trainings"][0]["stats"][0] = uaf_spd_stats[0] + 3;
+    CalibrationReport rep_bad;
+    EXPECT_TRUE(Calibrator::run_from_json(bad_doc, db, rep_bad, &err));
+    EXPECT_TRUE(!rep_bad.passed());
+    EXPECT_EQ(rep_bad.failed_checks, 1);
+    EXPECT_EQ(rep_bad.max_abs_stat_err, 3);
+    EXPECT_EQ(rep_bad.mismatches.size(), static_cast<std::size_t>(1));
+    if (!rep_bad.mismatches.empty()) {
+        EXPECT_EQ(rep_bad.mismatches[0].sample_id, std::string("uaf_smoke"));
+        EXPECT_EQ(rep_bad.mismatches[0].field, std::string("stat_speed"));
+        EXPECT_EQ(rep_bad.mismatches[0].abs_err, 3);
+    }
+}
+
+// 25. UafFeatureEncoderAndPolicyMapping
+UMA_TEST(UafFeatureEncoderAndPolicyMapping) {
+    const auto& db = get_db();
+    EXPECT_EQ(kUafNumTokens, 12);
+    EXPECT_EQ(kUafTokenDim, 48);
+    EXPECT_EQ(kUafInputFloats, 576);
+    EXPECT_EQ(kUafPolicySize, 54);
+
+    // Policy index mapping
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_TRAIN_SPD, 0}), 0);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_TRAIN_WIT, 0}), 4);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_TRAIN_POW, UAF_XT_RB}), 3 * 5 + 2);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_TRAIN_WIT, UAF_XT_ALL_Y}), 9 * 5 + 4);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_REST, 0}), 50);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_OUTING, 0}), 51);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_INFIRMARY, 0}), 52);
+    EXPECT_EQ(uaf_action_to_policy_index(Action{ACT_RACE, 10}), 53);
+
+    Rng rng(123);
+    BaseState s;
+    UafExtraState extra;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    GoalConfig goal;
+    goal.mode = GoalMode::CustomWeights;
+    goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
+    goal.skill_pt_weight = 0.45;
+
+    std::array<float, kUafInputFloats> tokens{};
+    EXPECT_TRUE(uaf_encode_tokens(s, extra, goal, db, tokens));
+    for (float v : tokens) {
+        EXPECT_TRUE(std::isfinite(v));
+    }
+    EXPECT_NEAR(tokens[15], 1.0f, 1e-6);  // CustomWeights flag
+    EXPECT_NEAR(tokens[16], 1650.0f / 2000.0f, 1e-5);
+    EXPECT_NEAR(tokens[32], static_cast<float>(extra.consultations_left) / 3.0f, 1e-5);
+
+    // Facility identity one-hots & raw/cap/growth/target-gap features (tok[28..31]) in tokens 7..11
+    for (int t = 0; t < 5; ++t) {
+        const std::size_t base = static_cast<std::size_t>(7 + t) * kUafTokenDim;
+        EXPECT_NEAR(tokens[base + 19 + t], 1.0f, 1e-6);
+        EXPECT_NEAR(tokens[base + 24], 1.0f, 1e-6);
+        const int raw_st = internal_to_raw_stat(static_cast<int>(s.stats[t]));
+        const int raw_cap = internal_to_raw_stat(static_cast<int>(s.stat_caps[t]));
+        EXPECT_NEAR(tokens[base + 28], static_cast<float>(raw_st) / 2000.0f, 1e-5);
+        EXPECT_NEAR(tokens[base + 29], static_cast<float>(raw_cap) / 2000.0f, 1e-5);
+        EXPECT_NEAR(tokens[base + 30], static_cast<float>(s.growth_rates[t]) / 30.0f, 1e-5);
+        const float expected_gap = std::clamp(static_cast<float>(goal.stat_targets[t] - raw_st) / 2000.0f, -1.0f, 1.0f);
+        EXPECT_NEAR(tokens[base + 31], expected_gap, 1e-5);
+    }
+
+    // Legal mask matches legal_actions
+    UafScenario::ActionList legal;
+    UafScenario::legal_actions(s, extra, db, legal);
+    std::array<uint8_t, kUafPolicySize> mask{};
+    EXPECT_TRUE(uaf_encode_legal_mask(legal, mask));
+    int count_ones = 0;
+    for (uint8_t m : mask) count_ones += (m != 0 ? 1 : 0);
+    EXPECT_EQ(count_ones, static_cast<int>(legal.size()));
+
+    // Score normalization round-trip for Mode A & Mode B
+    GoalConfig mode_a;
+    mode_a.mode = GoalMode::Rating;
+    const double n_a = uaf_normalize_score(28500.0, mode_a);
+    EXPECT_GT(n_a, -2.0);
+    EXPECT_LT(n_a, 2.0);
+    EXPECT_NEAR(uaf_denormalize_score(n_a, mode_a), 28500.0, 1e-6);
+
+    const double n_b = uaf_normalize_score(7200.0, goal);
+    EXPECT_GT(n_b, -2.0);
+    EXPECT_LT(n_b, 2.0);
+    EXPECT_NEAR(uaf_denormalize_score(n_b, goal), 7200.0, 1e-6);
+
+    // Enhanced UAF rhythm, heat countdown (mod 50), burst proximity & post-consult summary features
+    s.turn = 35;  // 1 turn before Y2 Summer Camp (turn 36), Competition 1 check (req Lv20)
+    s.mandatory_race_mask = {0, 0};
+    extra.consultations_left = 2;
+    extra.turn_colors = {UAF_YELLOW, UAF_RED, UAF_RED, UAF_RED, UAF_BLUE};
+    // Blue total = 46 -> 4 levels left until Heat (4/50 = 0.08)
+    extra.sport_levels[UAF_BLUE] = {20, 10, 5, 5, 6};
+    // Red Speed = Lv50 (eff_lv=4 -> 1.0), Yellow Speed = Lv10 (eff_lv=0 -> 0.0)
+    extra.sport_levels[UAF_RED] = {50, 25, 25, 25, 25};
+    extra.sport_levels[UAF_YELLOW] = {10, 20, 20, 20, 20};
+    UafScenario::calculate_training(s, extra, db);
+
+    std::array<float, kUafInputFloats> enh_tokens{};
+    EXPECT_TRUE(uaf_encode_tokens(s, extra, goal, db, enh_tokens));
+    for (float v : enh_tokens) {
+        EXPECT_TRUE(std::isfinite(v));
+    }
+    const std::size_t card0_base = static_cast<std::size_t>(1) * kUafTokenDim;
+    EXPECT_NEAR(enh_tokens[card0_base + 38], 4.0f / 50.0f, 1e-5);   // Blue heat countdown: 50 - 46 = 4
+    EXPECT_NEAR(enh_tokens[card0_base + 39], 50.0f / 50.0f, 1e-5);  // Red total 150 -> 50 left
+    EXPECT_NEAR(enh_tokens[card0_base + 41], 1.0f / 12.0f, 1e-5);   // 1 turn until turn-35 consult reset
+    EXPECT_NEAR(enh_tokens[card0_base + 44], 0.0f, 1e-6);           // Not yet in Summer Camp
+    EXPECT_NEAR(enh_tokens[card0_base + 45], 1.0f, 1e-6);           // 1 turn before Summer Camp -> proximity 1.0
+
+    const std::size_t spd_base = static_cast<std::size_t>(7 + STAT_SPD) * kUafTokenDim;
+    EXPECT_NEAR(enh_tokens[spd_base + 35 + UAF_RED], 1.0f, 1e-6);     // Red Speed is Lv50 -> eff_lv 4/4
+    EXPECT_NEAR(enh_tokens[spd_base + 35 + UAF_YELLOW], 0.0f, 1e-6);  // Yellow Speed is Lv10 -> eff_lv 0/4
+    // Consulting to Red (Lv5 + 5-link) yields much higher Pt than Yellow (Lv1) and jumps linked level gain far above pre-consult 1-link Yellow
+    EXPECT_GT(enh_tokens[spd_base + 41 + UAF_RED], enh_tokens[spd_base + 41 + UAF_YELLOW]);
+    EXPECT_GT(enh_tokens[spd_base + 44 + UAF_RED], static_cast<float>(extra.train_level_gain[STAT_SPD]) / 40.0f + 0.1f);
+    // Consulting to Blue adds >= 4 levels to Blue (46 -> 50+), triggering Heat!
+    EXPECT_GE(enh_tokens[spd_base + 47], 0.5f);
+
+    // With 0 consultations left, unreachable colors stay 0.0f in post-consult summary
+    extra.consultations_left = 0;
+    EXPECT_TRUE(uaf_encode_tokens(s, extra, goal, db, enh_tokens));
+    EXPECT_NEAR(enh_tokens[spd_base + 38 + UAF_RED], 0.0f, 1e-6);
+    EXPECT_GT(enh_tokens[spd_base + 38 + UAF_YELLOW], 0.0f);
+
+    // Heuristic: early game (all unbonded) prefers triggering Yellow Heat over Red Heat on symmetric Lv1 board
+    BaseState s_early;
+    UafExtraState e_early;
+    Rng rng_h(777);
+    EXPECT_TRUE(init_uaf_game(s_early, e_early, db, rng_h, 100101, 3, deck, lbs));
+    s_early.turn = 4;
+    s_early.energy = 85;
+    for (int i = 0; i < 6; ++i) s_early.persons[i].bond = 30;
+    for (auto& row : s_early.distribution) row.fill(-1);
+    s_early.distribution[STAT_SPD][0] = 0;
+    s_early.distribution[STAT_STA][0] = 1;
+    e_early.consultations_left = 0;
+    e_early.heat_buff_charges = {0, 0, 0};
+    e_early.heat_buff_activated = {0, 0, 0};
+    e_early.turn_colors = {UAF_YELLOW, UAF_RED, UAF_BLUE, UAF_BLUE, UAF_BLUE};
+    e_early.sport_levels[UAF_YELLOW] = {43, 1, 1, 1, 1};  // total 47 -> +4 triggers Yellow Heat
+    e_early.sport_levels[UAF_RED] = {1, 43, 1, 1, 1};     // total 47 -> +4 triggers Red Heat
+    UafScenario::calculate_training(s_early, e_early, db);
+    const double sc_yellow_early = HeuristicPolicy<UafScenario>::score_action(
+        s_early, e_early, Action{ACT_TRAIN_SPD, 0}, mode_a, db);
+    const double sc_red_early = HeuristicPolicy<UafScenario>::score_action(
+        s_early, e_early, Action{ACT_TRAIN_STA, 0}, mode_a, db);
+    EXPECT_GT(sc_yellow_early, sc_red_early);
+
+    // Heuristic: pre-Summer Camp (turn 35) protects Red+Blue double buff more strongly than normal midgame turn (turn 30)
+    BaseState s_pre = s_early;
+    UafExtraState e_pre = e_early;
+    for (int i = 0; i < 6; ++i) s_pre.persons[i].bond = 90;
+    for (int c = 0; c < 3; ++c) e_pre.sport_levels[c].fill(25);
+    e_pre.heat_buff_charges = {2, 2, 0};
+    e_pre.turn_colors = {UAF_BLUE, UAF_RED, UAF_YELLOW, UAF_RED, UAF_YELLOW};
+    s_pre.energy = 60;
+    s_pre.turn = 30;
+    UafScenario::calculate_training(s_pre, e_pre, db);
+    const double diff_turn30 =
+        HeuristicPolicy<UafScenario>::score_action(s_pre, e_pre, Action{ACT_REST, 0}, mode_a, db) -
+        HeuristicPolicy<UafScenario>::score_action(s_pre, e_pre, Action{ACT_TRAIN_SPD, 0}, mode_a, db);
+    s_pre.turn = 35;
+    UafScenario::calculate_training(s_pre, e_pre, db);
+    const double diff_turn35 =
+        HeuristicPolicy<UafScenario>::score_action(s_pre, e_pre, Action{ACT_REST, 0}, mode_a, db) -
+        HeuristicPolicy<UafScenario>::score_action(s_pre, e_pre, Action{ACT_TRAIN_SPD, 0}, mode_a, db);
+    EXPECT_GT(diff_turn35, diff_turn30 + 80.0);
+}
+
+namespace {
+
+class MockUafEvaluator final : public IUafEvaluator {
+public:
+    mutable std::atomic<int> batch_calls{0};
+    mutable std::atomic<int> total_items{0};
+    int preferred_policy_idx = 50;  // ACT_REST
+
+    bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+        if (!tokens_batch || !out_batch || batch_size <= 0) return false;
+        batch_calls.fetch_add(1, std::memory_order_relaxed);
+        total_items.fetch_add(batch_size, std::memory_order_relaxed);
+
+        for (int b = 0; b < batch_size; ++b) {
+            const float* tok = tokens_batch + static_cast<std::size_t>(b) * kUafInputFloats;
+            UafEvalOutput& out = out_batch[b];
+            out.policy_logits.fill(0.0f);
+            out.policy_logits[preferred_policy_idx] = 6.0f;
+            // Value depends linearly on normalized speed stat + energy
+            out.value_mu = 0.25f + 2.0f * tok[1] + 0.5f * tok[7];
+            out.value_sigma = 0.12f;
+            out.aux_final_stats = {1610.0f, 1080.0f, 1230.0f, 1110.0f, 1190.0f};
+            out.aux_final_pt = 3450.0f;
+        }
+        return true;
+    }
+
+    std::string_view backend_name() const noexcept override { return "mock_nn"; }
+    bool is_ready() const noexcept override { return true; }
+};
+
+}  // namespace
+
+// 26. UafNnGuidedMctsAndEventEval
+UMA_TEST(UafNnGuidedMctsAndEventEval) {
+    const auto& db = get_db();
+    Rng rng(555);
+    BaseState s;
+    UafExtraState extra;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    GoalConfig goal;
+    goal.mode = GoalMode::Rating;
+
+    // OnnxUafEvaluator stub when built without ORT
+    OnnxUafEvaluator stub_eval("", OnnxBackendPref::Auto, 1);
+#ifndef UMA_ENABLE_ONNXRUNTIME
+    EXPECT_TRUE(!stub_eval.is_ready());
+#endif
+
+    // 1. Balanced 0-search direct mode
+    MockUafEvaluator mock;
+    mock.preferred_policy_idx = 50;  // ACT_REST
+    SearchConfig direct_cfg;
+    direct_cfg.max_simulations = 0;
+    direct_cfg.time_budget_ms = 0;
+    direct_cfg.risk_lambda = 0.2;
+
+    const SearchResult direct_res = StochasticMcts<UafScenario>::search_with_nn(
+        s, extra, goal, direct_cfg, db, &mock);
+    EXPECT_EQ(direct_res.simulations_run, 0);
+    EXPECT_EQ(direct_res.best_action, (Action{ACT_REST, 0}));
+    EXPECT_EQ(mock.batch_calls.load(), 1);
+    EXPECT_TRUE(!direct_res.candidates.empty());
+    EXPECT_NEAR(direct_res.candidates.front().expected_final_stats[0], 1610.0, 1e-3);
+    EXPECT_NEAR(direct_res.candidates.front().expected_final_pt, 3450.0, 1e-3);
+
+    // 2. NN-guided shallow MCTS (multi-threaded)
+    mock.batch_calls.store(0);
+    mock.preferred_policy_idx = 4;  // ACT_TRAIN_WIT
+    SearchConfig mcts_cfg;
+    mcts_cfg.max_simulations = 48;
+    mcts_cfg.num_threads = 2;
+    mcts_cfg.max_depth = 3;
+    mcts_cfg.time_budget_ms = 0;
+    mcts_cfg.seed = 42;
+
+    const SearchResult nn_res = StochasticMcts<UafScenario>::search_with_nn(
+        s, extra, goal, mcts_cfg, db, &mock);
+    EXPECT_EQ(nn_res.simulations_run, 48);
+    EXPECT_GT(mock.batch_calls.load(), 1);
+    EXPECT_TRUE(!nn_res.candidates.empty());
+    EXPECT_TRUE(std::isfinite(nn_res.candidates.front().score_mean));
+
+    // 2b. Verify Law of Total Variance preserves leaf residual_var in score_std (even with 1 simulation)
+    SearchConfig one_sim = mcts_cfg;
+    one_sim.max_simulations = 1;
+    one_sim.num_threads = 1;
+    const SearchResult single_res = StochasticMcts<UafScenario>::search_with_nn(
+        s, extra, goal, one_sim, db, &mock);
+    EXPECT_EQ(single_res.simulations_run, 1);
+    EXPECT_NEAR(single_res.candidates.front().score_std, 0.12 * uaf_score_scale(goal), 1.0);
+
+    // 3. NN-guided event evaluation (batched)
+    mock.batch_calls.store(0);
+    mock.total_items.store(0);
+    EventContext ctx;
+    ctx.event_id = "nn_evt";
+    ctx.options.push_back(EventOption{
+        0, "low_gain",
+        {EventOutcome{1.0, {0, 0, 0, 0, 0}, -20, 0, 0, 0, 0, 0, 0, 0, false, false}}
+    });
+    ctx.options.push_back(EventOption{
+        1, "high_gain",
+        {EventOutcome{1.0, {80, 0, 0, 0, 0}, 30, 0, 0, 0, 0, 0, 0, 0, false, false}}
+    });
+
+    const EventEvalResult ev_res = StochasticMcts<UafScenario>::evaluate_event_with_nn(
+        s, extra, ctx, goal, mcts_cfg, db, &mock);
+    EXPECT_EQ(mock.batch_calls.load(), 1);
+    EXPECT_EQ(mock.total_items.load(), 2);
+    EXPECT_EQ(ev_res.best_option_index, 1);
+    EXPECT_GT(ev_res.options[1].score_mean, ev_res.options[0].score_mean);
+}
+
+// 27. UafSelfplayShardExport
+UMA_TEST(UafSelfplayShardExport) {
+    const auto& db = get_db();
+    const std::string out_dir = ".gemini/test_selfplay_unit";
+    std::error_code ec;
+    std::filesystem::remove_all(out_dir, ec);
+
+    SelfplayConfig cfg;
+    cfg.games = 2;
+    cfg.sims_per_turn = 16;
+    cfg.threads = 2;
+    cfg.max_depth = 3;
+    cfg.records_per_shard = 4096;
+    cfg.seed = 98765ULL;
+    cfg.out_dir = out_dir;
+
+    SelfplayStats stats;
+    std::string err;
+    EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, nullptr, &stats, &err));
+    EXPECT_EQ(stats.games_completed, 2);
+    EXPECT_GT(stats.total_records, static_cast<std::size_t>(50));
+    EXPECT_EQ(stats.shards_written, 1);
+    EXPECT_EQ(stats.shard_paths.size(), static_cast<std::size_t>(1));
+
+    // Read binary shard back and verify exact layout & contents
+    std::ifstream ifs(stats.shard_paths[0], std::ios::binary);
+    EXPECT_TRUE(ifs.is_open());
+    SelfplayShardHeader hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    EXPECT_TRUE(ifs.good());
+    EXPECT_EQ(std::string(hdr.magic, 7), std::string("UAFSP01"));
+    EXPECT_EQ(hdr.version, 1u);
+    EXPECT_EQ(hdr.num_tokens, 12u);
+    EXPECT_EQ(hdr.token_dim, 48u);
+    EXPECT_EQ(hdr.policy_size, 54u);
+    EXPECT_EQ(hdr.num_records, static_cast<uint32_t>(stats.total_records));
+    EXPECT_EQ(hdr.record_bytes, static_cast<uint32_t>(sizeof(SelfplayRecord)));
+
+    std::vector<SelfplayRecord> recs(hdr.num_records);
+    ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
+    EXPECT_TRUE(ifs.good());
+
+    for (const auto& r : recs) {
+        int legal_n = 0;
+        float pol_sum = 0.0f;
+        for (int k = 0; k < kUafPolicySize; ++k) {
+            if (r.legal_mask[k] != 0) legal_n++;
+            pol_sum += r.policy_target[k];
+        }
+        EXPECT_GT(legal_n, 0);
+        EXPECT_NEAR(pol_sum, 1.0f, 1e-4);
+        EXPECT_TRUE(std::isfinite(r.value_target));
+        EXPECT_GT(r.final_stats[0], 100.0f);
+    }
+
+    std::filesystem::remove_all(out_dir, ec);
+}
+
+// 28. EventSkillHintPreferenceScoring
+UMA_TEST(EventSkillHintPreferenceScoring) {
+    const auto& db = get_db();
+
+    // 1. Verify db.events loaded skill_hints from data/events.json (e.g. evt_pd_DoUgxoFMaM)
+    const EventContext* loaded = db.find_event("evt_pd_DoUgxoFMaM");
+    EXPECT_TRUE(loaded != nullptr);
+    if (loaded != nullptr) {
+        EXPECT_GE(loaded->options.size(), static_cast<std::size_t>(2));
+        EXPECT_TRUE(!loaded->options[0].outcomes.empty() && !loaded->options[0].outcomes[0].skill_hints.empty());
+        EXPECT_EQ(loaded->options[0].outcomes[0].skill_hints[0].skill_id, 200361);
+        EXPECT_EQ(loaded->options[1].outcomes[0].skill_hints[0].skill_id, 200381);
+    }
+
+    // 2. Direct evaluate_event & evaluate_event_with_nn: skill_values flips winner from option 0 to option 1
+    Rng rng(1010);
+    BaseState s;
+    UafExtraState extra;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    GoalConfig goal;
+    goal.mode = GoalMode::Rating;
+    SearchConfig cfg;
+    cfg.max_simulations = 64;
+    cfg.time_budget_ms = 0;
+
+    EventContext ctx;
+    ctx.event_id = "skill_pref_test";
+    EventOutcome out0{};
+    out0.prob = 1.0;
+    out0.stats = {40, 20, 40, 20, 20};
+    out0.energy = 25;
+    out0.mood = 1;
+    out0.skill_pt = 60;
+    out0.skill_hints.push_back(EventSkillHint{200361, "迅疾如风", 1});
+    ctx.options.push_back(EventOption{0, "opt0", {out0}});
+
+    EventOutcome out1{};
+    out1.prob = 1.0;
+    out1.stats = {0, 0, 0, 0, 0};
+    out1.energy = -20;
+    out1.mood = -1;
+    out1.skill_hints.push_back(EventSkillHint{200381, "喘口气", 1});
+    ctx.options.push_back(EventOption{1, "opt1", {out1}});
+
+    // Without skill_values -> option 0 wins
+    const EventEvalResult base_ev = StochasticMcts<UafScenario>::evaluate_event(s, extra, ctx, goal, cfg, db);
+    EXPECT_EQ(base_ev.best_option_index, 0);
+    EXPECT_NEAR(base_ev.options[1].skill_bonus, 0.0, 1e-6);
+
+    // With skill_values favoring option 1 by ID and by name -> option 1 wins
+    ctx.skill_values_by_id[200381] = 5000.0;
+    const EventEvalResult id_ev = StochasticMcts<UafScenario>::evaluate_event(s, extra, ctx, goal, cfg, db);
+    EXPECT_EQ(id_ev.best_option_index, 1);
+    EXPECT_NEAR(id_ev.options[1].skill_bonus, 5000.0, 1e-6);
+
+    MockUafEvaluator mock;
+    ctx.skill_values_by_id.clear();
+    ctx.skill_values_by_name["喘口气"] = 5000.0;
+    const EventEvalResult nn_ev = StochasticMcts<UafScenario>::evaluate_event_with_nn(s, extra, ctx, goal, cfg, db, &mock);
+    EXPECT_EQ(nn_ev.best_option_index, 1);
+    EXPECT_NEAR(nn_ev.options[1].skill_bonus, 5000.0, 1e-6);
+
+    // 3. HTTP POST /api/v1/infer/event with DB event_id + goal.skill_values (by ID & name)
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+    HttpServer server(db, reg, {"127.0.0.1", 0, "balanced"});
+
+    nlohmann::json req_j = make_sample_uaf_turn_req();
+    req_j["goal"]["skill_values"] = {{"200381", 5000.0}};
+    req_j["event_context"] = {{"event_id", "evt_pd_DoUgxoFMaM"}};
+    const HttpResponse resp_uaf = server.handle_http_request(
+        HttpRequest{"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, req_j.dump()});
+    EXPECT_EQ(resp_uaf.status_code, 200);
+    const auto ru = nlohmann::json::parse(resp_uaf.body);
+    EXPECT_EQ(ru.value("best_option_index", -1), 1);
+    EXPECT_NEAR(ru["options"][1].value("skill_bonus", 0.0), 5000.0, 1e-3);
+
+    nlohmann::json req_ura = make_sample_ura_turn_req();
+    req_ura["event_context"] = {
+        {"event_id", "evt_pd_DoUgxoFMaM"},
+        {"skill_values", {{"喘口气", 5000.0}}}
+    };
+    const HttpResponse resp_ura = server.handle_http_request(
+        HttpRequest{"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, req_ura.dump()});
+    EXPECT_EQ(resp_ura.status_code, 200);
+    const auto rura = nlohmann::json::parse(resp_ura.body);
+    EXPECT_EQ(rura.value("best_option_index", -1), 1);
+    EXPECT_NEAR(rura["options"][1].value("skill_bonus", 0.0), 5000.0, 1e-3);
+}
+
+// 29. AsyncBatchedEvaluatorAndBatchedMcts
+UMA_TEST(AsyncBatchedEvaluatorAndBatchedMcts) {
+    const auto& db = get_db();
+    auto raw_mock = std::make_shared<MockUafEvaluator>();
+    raw_mock->preferred_policy_idx = 4;
+    AsyncBatchedUafEvaluator batched(raw_mock, BatchedEvalConfig{16, 2000});
+    EXPECT_TRUE(batched.is_ready());
+    EXPECT_EQ(std::string(batched.backend_name()), std::string("mock_nn [batched]"));
+
+    // 1. Concurrent micro-batching across 8 threads
+    constexpr int kThreads = 8;
+    std::vector<std::thread> ths;
+    std::vector<bool> oks(kThreads, false);
+    std::vector<float> mus(kThreads, 0.0f);
+    for (int t = 0; t < kThreads; ++t) {
+        ths.emplace_back([&, t]() {
+            std::array<float, kUafInputFloats> tok{};
+            tok[1] = 0.4f + 0.02f * static_cast<float>(t);
+            tok[7] = 0.5f;
+            UafEvalOutput out{};
+            oks[t] = batched.evaluate_batch(tok.data(), 1, &out);
+            mus[t] = out.value_mu;
+        });
+    }
+    for (auto& th : ths) th.join();
+    for (int t = 0; t < kThreads; ++t) {
+        EXPECT_TRUE(oks[t]);
+        const float expected_mu = 0.25f + 2.0f * (0.4f + 0.02f * static_cast<float>(t)) + 0.5f * 0.5f;
+        EXPECT_NEAR(mus[t], expected_mu, 1e-5);
+    }
+    const BatchedEvalStats st = batched.stats();
+    EXPECT_EQ(st.total_items, static_cast<uint64_t>(kThreads));
+    EXPECT_GT(st.avg_batch_size, 1.0);
+
+    // 2. Virtual-loss multi-leaf batched NN MCTS preserves exact simulation count & values
+    Rng rng(777);
+    BaseState s;
+    UafExtraState extra;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    GoalConfig goal;
+    goal.mode = GoalMode::Rating;
+    SearchConfig cfg;
+    cfg.max_simulations = 64;
+    cfg.num_threads = 2;
+    cfg.max_depth = 3;
+    cfg.nn_leaf_batch_size = 8;
+    cfg.time_budget_ms = 0;
+    cfg.seed = 99;
+
+    const int calls_before = raw_mock->batch_calls.load();
+    const SearchResult res = StochasticMcts<UafScenario>::search_with_nn(s, extra, goal, cfg, db, &batched);
+    EXPECT_EQ(res.simulations_run, 64);
+    int sum_visits = 0;
+    for (const auto& c : res.candidates) sum_visits += c.visits;
+    EXPECT_EQ(sum_visits, 64);
+    EXPECT_GT(raw_mock->batch_calls.load(), calls_before);
+    EXPECT_TRUE(std::isfinite(res.candidates.front().score_mean));
+}
+
+// 30. TwoTierProfileHardwareProbeAndHttpNnWiring
+UMA_TEST(TwoTierProfileHardwareProbeAndHttpNnWiring) {
+    const auto& db = get_db();
+
+    // 1. Two-tier profile parsing & resolution ("lite" rejected)
+    PerformanceProfile parsed = PerformanceProfile::Auto;
+    EXPECT_TRUE(parse_performance_profile("auto", parsed));
+    EXPECT_TRUE(parse_performance_profile("high", parsed));
+    EXPECT_TRUE(parse_performance_profile("balanced", parsed));
+    EXPECT_TRUE(!parse_performance_profile("lite", parsed));
+    EXPECT_EQ(resolve_performance_profile(PerformanceProfile::Auto, 16, true), PerformanceProfile::High);
+    EXPECT_EQ(resolve_performance_profile(PerformanceProfile::Auto, 16, false), PerformanceProfile::Balanced);
+    EXPECT_EQ(resolve_performance_profile(PerformanceProfile::Auto, 4, true), PerformanceProfile::High);
+    EXPECT_EQ(compute_worker_threads(PerformanceProfile::High, 16), 14);
+    EXPECT_EQ(compute_worker_threads(PerformanceProfile::Balanced, 4), 2);
+
+    const HardwareProbeInfo hw = probe_hardware_info();
+    EXPECT_GT(hw.logical_cores, 0u);
+
+    // 2. Dual-evaluator HTTP routing (High vs Balanced + 0-search direct + "lite" 400 error)
+    class NamedMockEval final : public IUafEvaluator {
+    public:
+        explicit NamedMockEval(std::string name, int pref) : name_(std::move(name)), pref_(pref) {}
+        bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+            if (!tokens_batch || !out_batch || batch_size <= 0) return false;
+            for (int b = 0; b < batch_size; ++b) {
+                out_batch[b].policy_logits.fill(0.0f);
+                out_batch[b].policy_logits[pref_] = 7.0f;
+                out_batch[b].value_mu = 0.5f;
+                out_batch[b].value_sigma = 0.1f;
+                out_batch[b].aux_final_stats = {1620.0f, 1100.0f, 1240.0f, 1120.0f, 1200.0f};
+                out_batch[b].aux_final_pt = 3500.0f;
+            }
+            return true;
+        }
+        std::string_view backend_name() const noexcept override { return name_; }
+        bool is_ready() const noexcept override { return true; }
+    private:
+        std::string name_;
+        int pref_;
+    };
+
+    auto high_eval = std::make_shared<NamedMockEval>("mock_high_fp16", 0);      // ACT_TRAIN_SPD
+    auto bal_eval = std::make_shared<NamedMockEval>("mock_balanced_int8", 50); // ACT_REST
+
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg, high_eval, bal_eval);
+
+    HttpServerConfig cfg;
+    cfg.port = 0;
+    cfg.profile = "high";
+    cfg.uaf_high_eval = high_eval;
+    cfg.uaf_balanced_eval = bal_eval;
+    HttpServer server(db, reg, cfg);
+
+    // /api/v1/health exposes hardware & models status
+    {
+        const HttpResponse r = server.handle_http_request({"GET", "/api/v1/health", "/api/v1/health", {}, ""});
+        EXPECT_EQ(r.status_code, 200);
+        const auto j = nlohmann::json::parse(r.body);
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("high"));
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("mock_high_fp16"));
+        EXPECT_TRUE(j.contains("hardware") && j["hardware"]["logical_cores"].get<unsigned int>() >= 1u);
+        EXPECT_TRUE(j["models"].value("high_ready", false));
+        EXPECT_TRUE(j["models"].value("balanced_ready", false));
+    }
+
+    // Reject "lite" with 400
+    {
+        nlohmann::json bad = make_sample_uaf_turn_req();
+        bad["search_config"]["performance_profile"] = "lite";
+        const HttpResponse r = server.handle_http_request(
+            {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, bad.dump()});
+        EXPECT_EQ(r.status_code, 400);
+    }
+
+    // High profile turn routes to high_eval
+    {
+        nlohmann::json req = make_sample_uaf_turn_req();
+        req["search_config"]["performance_profile"] = "high";
+        req["search_config"]["max_simulations"] = 32;
+        const HttpResponse r = server.handle_http_request(
+            {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req.dump()});
+        EXPECT_EQ(r.status_code, 200);
+        const auto j = nlohmann::json::parse(r.body);
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("high"));
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("mock_high_fp16"));
+    }
+
+    // Balanced 0-search direct routes to bal_eval and chooses ACT_REST
+    {
+        nlohmann::json req = make_sample_uaf_turn_req();
+        req["search_config"]["performance_profile"] = "balanced";
+        req["search_config"]["max_simulations"] = 0;
+        const HttpResponse r = server.handle_http_request(
+            {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req.dump()});
+        EXPECT_EQ(r.status_code, 200);
+        const auto j = nlohmann::json::parse(r.body);
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("mock_balanced_int8"));
+        EXPECT_EQ(j.value("simulations_run", -1), 0);
+        EXPECT_EQ(j.value("best_action", std::string{}), std::string("rest"));
+    }
+
+    // Event inference uses NN backend
+    {
+        nlohmann::json req = make_sample_uaf_turn_req();
+        req["search_config"]["performance_profile"] = "balanced";
+        req["event_context"] = {
+            {"event_id", "evt_pd_DoUgxoFMaM"},
+            {"skill_values", {{"喘口气", 5000.0}}}
+        };
+        const HttpResponse r = server.handle_http_request(
+            {"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, req.dump()});
+        EXPECT_EQ(r.status_code, 200);
+        const auto j = nlohmann::json::parse(r.body);
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("mock_balanced_int8"));
+        EXPECT_EQ(j.value("best_option_index", -1), 1);
+    }
+
+    // "auto" profile with only balanced model mounted must resolve to balanced (not high)
+    {
+        EngineRegistry reg_bal_only;
+        register_ura_engine(reg_bal_only);
+        register_uaf_engine(reg_bal_only, nullptr, bal_eval);
+
+        HttpServerConfig cfg_bal;
+        cfg_bal.port = 0;
+        cfg_bal.profile = "auto";
+        cfg_bal.uaf_balanced_eval = bal_eval;
+        HttpServer srv_bal(db, reg_bal_only, cfg_bal);
+        EXPECT_EQ(srv_bal.active_profile_name(), std::string("balanced"));
+
+        nlohmann::json req = make_sample_uaf_turn_req();
+        req["search_config"]["performance_profile"] = "auto";
+        req["search_config"]["max_simulations"] = 0;
+        const HttpResponse r = srv_bal.handle_http_request(
+            {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req.dump()});
+        EXPECT_EQ(r.status_code, 200);
+        const auto j = nlohmann::json::parse(r.body);
+        EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
+        EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("mock_balanced_int8"));
+    }
+}
+
+// 31. UraJsonTrainingDistributionAndStatCaps
+UMA_TEST(UraJsonTrainingDistributionAndStatCaps) {
+    const auto& db = get_db();
+
+    auto make_ura_req = [](bool double_rainbow_speed) -> nlohmann::json {
+        nlohmann::json td = {
+            {"speed", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"power", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"guts", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"wit", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+        };
+        if (double_rainbow_speed) {
+            td["speed"] = {
+                {"cards", {0, 1}},
+                {"npcs", {"director"}},
+                {"hint_cards", {0}}
+            };
+        }
+        return {
+            {"protocol_version", "2.1"},
+            {"scenario", "ura"},
+            {"search_config", {
+                {"time_budget_ms", 0},
+                {"max_simulations", 256},
+                {"num_threads", 2},
+                {"max_depth", 4},
+                {"seed", 42}
+            }},
+            {"goal", {
+                {"mode", "rating"},
+                {"stat_targets", {1600, 1400, 1400, 1300, 1300}},
+                {"weights_below_target", {1.0, 1.0, 1.0, 1.0, 1.0}},
+                {"weights_above_target", {0.5, 0.5, 0.5, 0.5, 0.5}},
+                {"skill_pt_weight", 0.5}
+            }},
+            {"uma", {
+                {"uma_id", 100601},
+                {"uma_stars", 3},
+                {"growth_rates", {20, 0, 10, 0, 0}}
+            }},
+            {"state", {
+                {"turn", 25},
+                {"stats", {320, 220, 310, 200, 210}},
+                {"stat_caps", {1432, 1409, 1425, 1400, 1409}},
+                {"skill_pt", 260},
+                {"energy", 85},
+                {"max_energy", 100},
+                {"mood", 5},
+                {"fans", 15000},
+                {"facility_levels", {1, 1, 1, 1, 1}},
+                {"deck", {
+                    {{"card_id", 30028}, {"lb", 4}, {"bond", 100}, {"chain_step", 0}},
+                    {{"card_id", 30107}, {"lb", 4}, {"bond", 100}, {"chain_step", 0}},
+                    {{"card_id", 30021}, {"lb", 4}, {"bond", 60}, {"chain_step", 0}},
+                    {{"card_id", 30016}, {"lb", 4}, {"bond", 40}, {"chain_step", 0}},
+                    {{"card_id", 30024}, {"lb", 4}, {"bond", 40}, {"chain_step", 0}},
+                    {{"card_id", 30010}, {"lb", 4}, {"bond", 40}, {"chain_step", 0}}
+                }},
+                {"training_distribution", td}
+            }}
+        };
+    };
+
+    BaseState s_rb;
+    UraExtraState extra_rb;
+    const nlohmann::json req_rb = make_ura_req(true);
+    EXPECT_TRUE(build_ura_state_from_json(req_rb, db, s_rb, extra_rb));
+
+    // Verify per-Uma raw stat_caps parsed to internal doubled representation
+    EXPECT_EQ(s_rb.stat_caps[STAT_SPD], raw_to_internal_stat(1432));
+    EXPECT_EQ(s_rb.stat_caps[STAT_STA], raw_to_internal_stat(1409));
+    EXPECT_EQ(s_rb.stat_caps[STAT_POW], raw_to_internal_stat(1425));
+    EXPECT_EQ(s_rb.stat_caps[STAT_GUT], raw_to_internal_stat(1400));
+    EXPECT_EQ(s_rb.stat_caps[STAT_WIT], raw_to_internal_stat(1409));
+
+    // Verify training_distribution parsed exact NPC + cards + hints (not dummy Rng(12345))
+    EXPECT_EQ(s_rb.distribution[STAT_SPD][0], 6);   // director
+    EXPECT_EQ(s_rb.distribution[STAT_SPD][1], 0);   // 30028
+    EXPECT_EQ(s_rb.distribution[STAT_SPD][2], 1);   // 30107
+    EXPECT_EQ(s_rb.distribution[STAT_SPD][3], -1);
+    EXPECT_EQ(s_rb.distribution[STAT_POW][0], -1);  // empty power
+    EXPECT_TRUE(s_rb.persons[0].is_hint);
+    EXPECT_TRUE(!s_rb.persons[1].is_hint);
+    EXPECT_EQ(s_rb.train_shining_num[STAT_SPD], 2);
+
+    // Compare against empty distribution: double rainbow must give drastically higher speed delta
+    BaseState s_empty;
+    UraExtraState extra_empty;
+    EXPECT_TRUE(build_ura_state_from_json(make_ura_req(false), db, s_empty, extra_empty));
+    EXPECT_EQ(s_empty.distribution[STAT_SPD][0], -1);
+    EXPECT_EQ(s_empty.train_shining_num[STAT_SPD], 0);
+    EXPECT_GT(s_rb.train_value[STAT_SPD][STAT_SPD], s_empty.train_value[STAT_SPD][STAT_SPD] * 2);
+
+    // Infer turn for URA with double-rainbow speed -> must prefer train_speed
+    auto ura_engine = make_ura_engine();
+    const nlohmann::json resp = ura_engine->infer_turn(req_rb, db);
+    EXPECT_EQ(resp.value("scenario", std::string{}), std::string("ura"));
+    EXPECT_EQ(resp.value("best_action", std::string{}), std::string("train_speed"));
+
+    // Verify HttpServer /api/v1/infer/turn also honors URA training_distribution and UAF stat_caps
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+    HttpServer server(db, reg, HttpServerConfig{});
+    const HttpResponse r_ura = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req_rb.dump()});
+    EXPECT_EQ(r_ura.status_code, 200);
+    const auto j_ura = nlohmann::json::parse(r_ura.body);
+    EXPECT_EQ(j_ura.value("best_action", std::string{}), std::string("train_speed"));
+
+    nlohmann::json req_uaf = make_sample_uaf_turn_req();
+    req_uaf["state"]["stat_caps"] = {1432, 1409, 1425, 1400, 1409};
+    const HttpResponse r_uaf = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req_uaf.dump()});
+    EXPECT_EQ(r_uaf.status_code, 200);
+}
+
+// 32. LarcScenarioMechanicsAndFullGame
+UMA_TEST(LarcScenarioMechanicsAndFullGame) {
+    const auto& db = get_db();
+    EXPECT_EQ(db.larc.total_turns, 67);
+    EXPECT_EQ(db.larc.stat_caps_raw[STAT_SPD], 1600);
+    EXPECT_EQ(db.larc.stat_caps_internal[STAT_SPD], 2000);
+    EXPECT_TRUE(db.larc.is_fixed_race_turn[11]);
+    EXPECT_TRUE(db.larc.is_fixed_race_turn[42]);
+    EXPECT_TRUE(db.larc.is_fixed_race_turn[66]);
+    EXPECT_TRUE(db.larc.is_link_chara(1007));
+    EXPECT_EQ(db.larc.link_special_effect(1007), 8);
+
+    // Action string round-trip for L'Arc actions
+    {
+        Action a{};
+        EXPECT_TRUE(string_to_action("ss_match", a));
+        EXPECT_EQ(a.kind, ACT_SS_MATCH);
+        EXPECT_EQ(action_to_string(a), std::string("ss_match"));
+        EXPECT_EQ(larc_action_to_policy_index(a), 40);
+
+        EXPECT_TRUE(string_to_action("outing_normal", a));
+        EXPECT_EQ(a.kind, ACT_OUTING);
+        EXPECT_EQ(a.param, 1);
+        EXPECT_EQ(action_to_string(a), std::string("outing_normal"));
+        EXPECT_EQ(larc_action_to_policy_index(a), 41);
+
+        EXPECT_TRUE(string_to_action("larc_buy50p_buypt10_train_speed", a));
+        EXPECT_EQ(a.kind, ACT_TRAIN_SPD);
+        EXPECT_EQ(larc_buy_mask_from_param(a.param), (LARC_BUY_50P | LARC_BUY_PT10));
+        EXPECT_EQ(action_to_string(a), std::string("larc_buy50p_buypt10_train_speed"));
+        EXPECT_EQ(larc_action_to_policy_index(a), 3 * 5 + 0);
+    }
+
+    // Full game simulation to turn 67 with Mei Satake SSR (30160)
+    Rng rng(20261214ULL);
+    BaseState s;
+    LarcExtraState extra;
+    const std::array<int, 6> deck = {30161, 30134, 30152, 30147, 30160, 30107};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_larc_game(s, extra, db, rng, 100101, 3, deck, lbs));
+    EXPECT_EQ(extra.mei_card_idx, 4);
+    EXPECT_EQ(extra.mei_rarity, 1);
+    EXPECT_EQ(extra.normal_card_count, 5);
+
+    bool saw_abroad = false;
+    bool saw_ss_legal = false;
+    int steps = 0;
+    while (!LarcScenario::is_terminal(s, extra) && steps < 100) {
+        if (extra.is_abroad) saw_abroad = true;
+        LarcScenario::ActionList legal;
+        LarcScenario::legal_actions(s, extra, db, legal);
+        EXPECT_TRUE(!legal.empty());
+        for (std::size_t i = 0; i < legal.size(); ++i) {
+            if (legal[i].kind == ACT_SS_MATCH) saw_ss_legal = true;
+            const int pidx = larc_action_to_policy_index(legal[i]);
+            EXPECT_TRUE(pidx >= 0 && pidx < kLarcPolicySize);
+        }
+        std::array<float, kLarcInputFloats> tok{};
+        EXPECT_TRUE(larc_encode_tokens(s, extra, GoalConfig{}, db, tok));
+        for (float v : tok) {
+            EXPECT_TRUE(std::isfinite(v));
+        }
+        const Action a = HeuristicPolicy<LarcScenario>::pick_action(s, extra, GoalConfig{}, db, rng);
+        LarcScenario::step(s, extra, a, db, rng);
+        steps++;
+    }
+    EXPECT_TRUE(LarcScenario::is_terminal(s, extra));
+    EXPECT_TRUE(saw_abroad);
+    EXPECT_TRUE(saw_ss_legal);
+    EXPECT_GT(extra.support_pt_all, 100000);
+    const double rating = evaluate_final_score(s, GoalConfig{}, db);
+    EXPECT_GT(rating, 15000.0);
+}
+
+// 33. LarcHttpServerAndSelfplaySmoke
+UMA_TEST(LarcHttpServerAndSelfplaySmoke) {
+    const auto& db = get_db();
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+    register_larc_engine(reg);
+    HttpServer server(db, reg, HttpServerConfig{});
+
+    const HttpResponse hresp = server.handle_http_request({"GET", "/api/v1/health", "/api/v1/health", {}, ""});
+    EXPECT_EQ(hresp.status_code, 200);
+    const auto hj = nlohmann::json::parse(hresp.body);
+    bool has_larc = false;
+    for (const auto& sc : hj["scenarios"]) {
+        if (sc.get<std::string>() == "larc") has_larc = true;
+    }
+    EXPECT_TRUE(has_larc);
+
+    nlohmann::json req = {
+        {"protocol_version", "2.1"},
+        {"scenario", "larc"},
+        {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 64}, {"num_threads", 1}}},
+        {"goal", {{"mode", "rating"}}},
+        {"uma", {{"uma_id", 100101}, {"uma_stars", 3}}},
+        {"state", {
+            {"turn", 26},
+            {"stats", {720, 520, 580, 480, 560}},
+            {"skill_pt", 820},
+            {"energy", 64},
+            {"max_energy", 104},
+            {"mood", 4},
+            {"fans", 32000},
+            {"deck", {
+                {{"card_id", 30161}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30134}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30152}, {"lb", 4}, {"bond", 80}},
+                {{"card_id", 30147}, {"lb", 4}, {"bond", 85}},
+                {{"card_id", 30160}, {"lb", 4}, {"bond", 75}},
+                {{"card_id", 30107}, {"lb", 4}, {"bond", 80}}
+            }},
+            {"scenario_extra", {
+                {"expectation_pct", 50.0},
+                {"aptitude_pt", 240},
+                {"potential_levels", {2, 2, 1, 1, 0, 0, 0, 0, 0, 0}},
+                {"ss_persons_count", 5},
+                {"is_sss", false}
+            }}
+        }}
+    };
+    const HttpResponse tresp = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req.dump()});
+    EXPECT_EQ(tresp.status_code, 200);
+    const auto tj = nlohmann::json::parse(tresp.body);
+    EXPECT_EQ(tj.value("scenario", std::string{}), std::string("larc"));
+    EXPECT_TRUE(!tj["candidates"].empty());
+
+    // Selfplay shard smoke test (2 games)
+    SelfplayConfig sp;
+    sp.games = 2;
+    sp.sims_per_turn = 16;
+    sp.threads = 1;
+    sp.max_depth = 3;
+    sp.out_dir = ".gemini/test_selfplay_larc_unit";
+    SelfplayStats st;
+    std::string err;
+    EXPECT_TRUE(generate_larc_selfplay_shards(db, sp, nullptr, &st, &err));
+    EXPECT_EQ(st.games_completed, 2);
+    EXPECT_GT(st.total_records, static_cast<std::size_t>(80));
+}
+
+// 34. LarcTurn1NoSsOptionalRaceFilterAndEventEnergyRecovery
+UMA_TEST(LarcTurn1NoSsOptionalRaceFilterAndEventEnergyRecovery) {
+    const auto& db = get_db();
+    EngineRegistry reg;
+    register_larc_engine(reg);
+    HttpServer server(db, reg, {"127.0.0.1", 0, "high"});
+
+    // 1) Turn 1 must NEVER propose ss_match even if client passed stale ss_persons_count=5
+    nlohmann::json t1_req = {
+        {"protocol_version", "2.1"},
+        {"scenario", "larc"},
+        {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 64}, {"num_threads", 2}}},
+        {"goal", {
+            {"mode", "custom_weights"},
+            {"stat_targets", {1650, 750, 1300, 1200, 1200}},
+            {"weights_below_target", {1.15, 0.85, 1.05, 0.85, 0.90}},
+            {"weights_above_target", {0.25, 0.10, 0.22, 0.15, 0.15}},
+            {"skill_pt_weight", 0.45},
+            {"allow_optional_race", false}
+        }},
+        {"uma", {{"uma_id", 100601}, {"uma_stars", 3}}},
+        {"state", {
+            {"turn", 1},
+            {"stats", {183, 88, 213, 119, 105}},
+            {"skill_pt", 131},
+            {"energy", 86},
+            {"max_energy", 100},
+            {"mood", 3},
+            {"deck", {
+                {{"card_id", 30161}, {"lb", 4}, {"bond", 30}},
+                {{"card_id", 30028}, {"lb", 4}, {"bond", 35}},
+                {{"card_id", 30019}, {"lb", 4}, {"bond", 30}},
+                {{"card_id", 30160}, {"lb", 4}, {"bond", 25}},
+                {{"card_id", 30170}, {"lb", 4}, {"bond", 30}},
+                {{"card_id", 30088}, {"lb", 3}, {"bond", 25}}
+            }},
+            {"scenario_extra", {
+                {"ss_persons_count", 5},
+                {"is_sss", true}
+            }}
+        }}
+    };
+    const HttpResponse t1_resp = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, t1_req.dump()});
+    EXPECT_EQ(t1_resp.status_code, 200);
+    const auto t1_j = nlohmann::json::parse(t1_resp.body);
+    for (const auto& c : t1_j["candidates"]) {
+        EXPECT_TRUE(c["action"].get<std::string>() != "ss_match");
+        EXPECT_TRUE(c["action"].get<std::string>() != "race");
+    }
+
+    // 2) Turn 20 with allow_optional_race=false must exclude "race" from candidates
+    t1_req["state"]["turn"] = 20;
+    t1_req["state"]["scenario_extra"]["ss_persons_count"] = 0;
+    t1_req["state"]["scenario_extra"]["is_sss"] = false;
+    const HttpResponse t20_resp = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, t1_req.dump()});
+    EXPECT_EQ(t20_resp.status_code, 200);
+    const auto t20_j = nlohmann::json::parse(t20_resp.body);
+    for (const auto& c : t20_j["candidates"]) {
+        EXPECT_TRUE(c["action"].get<std::string>() != "race");
+    }
+
+    // 3) CRN event evaluation at low energy (35/100) must value +25 energy positively over neutral/no-op
+    nlohmann::json ev_req = t1_req;
+    ev_req["state"]["energy"] = 35;
+    ev_req["state"]["mood"] = 5;
+    ev_req["search_config"] = {{"time_budget_ms", 0}, {"max_simulations", 128}, {"num_threads", 2}};
+    ev_req["event_context"] = {
+        {"event_id", "evt_energy_test"},
+        {"owner_id", 30161},
+        {"options", {
+            {{"index", 0}, {"label", "no_energy"}, {"outcomes", {{{"prob", 1.0}, {"stats", {5, 0, 0, 0, 0}}, {"energy", 0}, {"skill_pt", 0}, {"bond", 0}}}}},
+            {{"index", 1}, {"label", "recover_energy"}, {"outcomes", {{{"prob", 1.0}, {"stats", {0, 0, 0, 0, 0}}, {"energy", 25}, {"skill_pt", 10}, {"bond", 5}}}}}
+        }}
+    };
+    const HttpResponse ev_resp = server.handle_http_request(
+        {"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, ev_req.dump()});
+    EXPECT_EQ(ev_resp.status_code, 200);
+    const auto ev_j = nlohmann::json::parse(ev_resp.body);
+    EXPECT_EQ(ev_j.value("best_option_index", -1), 1);
+    EXPECT_GT(ev_j["options"][1]["score_mean"].get<double>(), ev_j["options"][0]["score_mean"].get<double>());
+}
+
+// 35. UafPreflightRaceGuardLiveSyncAndCausalSelfplay
+UMA_TEST(UafPreflightRaceGuardLiveSyncAndCausalSelfplay) {
+    static_assert(std::is_trivially_copyable_v<UafExtraState>);
+    const auto& db = get_db();
+
+    // 1) High-energy rest (regular + summer) and non-Ryoka outing guards
+    BaseState s;
+    UafExtraState extra;
+    Rng rng(3501ULL);
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    EXPECT_TRUE(init_uaf_game(s, extra, db, rng, 100101, 3, deck, lbs));
+
+    const GoalConfig goal;
+    s.turn = 20;
+    s.max_energy = 100;
+    s.energy = 92;  // space = 8 <= 12
+    s.mood = 5;
+    EXPECT_NEAR(HeuristicPolicy<UafScenario>::score_action(s, extra, Action{ACT_REST, 0}, goal, db), -150.0, 1e-6);
+
+    // Non-Ryoka outing at full energy + max mood must also be guarded
+    const int8_t saved_ryoka = extra.ryoka_card_idx;
+    extra.ryoka_card_idx = -1;
+    EXPECT_NEAR(HeuristicPolicy<UafScenario>::score_action(s, extra, Action{ACT_OUTING, 0}, goal, db), -150.0, 1e-6);
+    extra.ryoka_card_idx = saved_ryoka;
+
+    // Summer camp rest at full energy + max mood must be guarded
+    s.turn = 37;
+    EXPECT_TRUE(is_summer_camp(s.turn, db.constants));
+    EXPECT_NEAR(HeuristicPolicy<UafScenario>::score_action(s, extra, Action{ACT_REST, 0}, goal, db), -150.0, 1e-6);
+
+    // 2) Optional-race consecutive-race penalty in heuristic & step simulation
+    s.turn = 20;
+    s.energy = 70;
+    s.mood = 4;
+    s.fans = 50000;
+    const int ridx = db.best_race_index_at_turn(s.turn, s.fans, s.is_dirt_uma);
+    EXPECT_GE(ridx, 0);
+    // Optional race selection must not be blocked when client fan count defaults to 1
+    EXPECT_GE(db.best_race_index_at_turn(22, 1, false), 0);
+    const Action race_act{ACT_RACE, static_cast<int16_t>(ridx)};
+    s.consecutive_races = 0;
+    const double r_score_0 = HeuristicPolicy<UafScenario>::score_action(s, extra, race_act, goal, db);
+    s.consecutive_races = 1;
+    const double r_score_1 = HeuristicPolicy<UafScenario>::score_action(s, extra, race_act, goal, db);
+    s.consecutive_races = 2;
+    const double r_score_2 = HeuristicPolicy<UafScenario>::score_action(s, extra, race_act, goal, db);
+    EXPECT_NEAR(r_score_0 - r_score_1, 35.0, 1e-6);
+    EXPECT_NEAR(r_score_0 - r_score_2, 200.0, 1e-6);
+
+    // Mandatory race increments consecutive_races
+    {
+        BaseState sm = s;
+        UafExtraState em = extra;
+        sm.turn = 11;
+        sm.is_mandatory_race_turn = true;
+        sm.consecutive_races = 0;
+        Rng rm(3502ULL);
+        UafScenario::step(sm, em, Action{ACT_REST, 0}, db, rm);
+        EXPECT_GE(sm.consecutive_races, 1);
+    }
+
+    // 3rd consecutive optional race induces mood drop penalty & skin-outbreak risk
+    {
+        int mood_sum_0 = 0;
+        int mood_sum_2 = 0;
+        int outbreak_2 = 0;
+        for (int k = 0; k < 40; ++k) {
+            BaseState s0 = s;
+            UafExtraState e0 = extra;
+            s0.consecutive_races = 0;
+            s0.mood = 4;
+            s0.statuses = STATUS_NONE;
+            Rng rk0(3600ULL + static_cast<uint64_t>(k));
+            UafScenario::step(s0, e0, race_act, db, rk0);
+            mood_sum_0 += s0.mood;
+
+            BaseState s2 = s;
+            UafExtraState e2 = extra;
+            s2.consecutive_races = 2;
+            s2.mood = 4;
+            s2.statuses = STATUS_NONE;
+            Rng rk2(3600ULL + static_cast<uint64_t>(k));
+            UafScenario::step(s2, e2, race_act, db, rk2);
+            mood_sum_2 += s2.mood;
+            if ((s2.statuses & STATUS_SKIN_OUTBREAK) != 0) outbreak_2++;
+            EXPECT_EQ(e2.optional_races_won, 1);
+            EXPECT_EQ(s2.consecutive_races, 3);
+        }
+        EXPECT_LT(mood_sum_2, mood_sum_0 - 20);
+        EXPECT_GT(outbreak_2, 0);
+    }
+
+    // 3) HttpServer: UAF allow_optional_race=false & observed_train_deltas/rainbows live sync
+    EngineRegistry reg;
+    register_uaf_engine(reg);
+    HttpServer server(db, reg, {"127.0.0.1", 0, "balanced"});
+
+    nlohmann::json uaf_req = make_sample_uaf_turn_req();
+    uaf_req["search_config"] = {{"time_budget_ms", 0}, {"max_simulations", 128}, {"num_threads", 2}};
+    uaf_req["goal"]["allow_optional_race"] = false;
+    uaf_req["state"]["turn"] = 20;
+    uaf_req["state"]["energy"] = 90;
+    uaf_req["state"]["mood"] = 5;
+    uaf_req["state"]["training_distribution"] = {
+        {"speed", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+        {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+        {"power", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+        {"guts", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+        {"wit", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+    };
+    uaf_req["state"]["observed_train_deltas"] = {
+        {"guts", {0, 0, 0, 140, 0, 60}}
+    };
+    uaf_req["state"]["observed_train_rainbows"] = {
+        {"guts", 3}
+    };
+    const HttpResponse uresp = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, uaf_req.dump()});
+    EXPECT_EQ(uresp.status_code, 200);
+    const auto uj = nlohmann::json::parse(uresp.body);
+    bool saw_guts = false;
+    for (const auto& c : uj["candidates"]) {
+        const std::string act = c["action"].get<std::string>();
+        EXPECT_TRUE(act.rfind("race", 0) != 0);
+        if (act.find("train_guts") != std::string::npos) saw_guts = true;
+    }
+    EXPECT_TRUE(saw_guts);
+    EXPECT_TRUE(uj.value("best_action", std::string{}).find("train_guts") != std::string::npos);
+
+    // 4) UAF causal contrastive selfplay smoke test (5 games ensures g%5==0 path runs)
+    SelfplayConfig sp;
+    sp.games = 5;
+    sp.sims_per_turn = 16;
+    sp.threads = 1;
+    sp.max_depth = 3;
+    sp.seed = 20261220ULL;
+    sp.out_dir = ".gemini/test_selfplay_uaf_causal";
+    SelfplayStats sp_st;
+    std::string sp_err;
+    EXPECT_TRUE(generate_uaf_selfplay_shards(db, sp, nullptr, &sp_st, &sp_err));
+    EXPECT_EQ(sp_st.games_completed, 5);
+    EXPECT_GT(sp_st.total_records, static_cast<std::size_t>(200));
+    EXPECT_GE(sp_st.shards_written, 1);
+}
+
+// 36. UafConsultCostRemBeforeAndHeatTiming
+UMA_TEST(UafConsultCostRemBeforeAndHeatTiming) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState e;
+    Rng rng(20261224ULL);
+    const std::array<int, 6> cards = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    const std::array<int, 5> inh = {9, 0, 9, 0, 0};
+    const std::array<int16_t, 6> inhe = {30, 20, 30, 10, 10, 100};
+    EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100601, 3, cards, lbs, inh, inhe));
+
+    GoalConfig goal;
+    goal.mode = GoalMode::Rating;
+    s.turn = 14;
+    s.energy = 90;
+    s.mood = 4;
+    for (int t = 0; t < 5; ++t) {
+        s.distribution[t].fill(-1);
+        for (int c = 0; c < 3; ++c) {
+            e.sport_levels[c][t] = 15;
+        }
+    }
+    // Board: [Red, Yellow, Red, Yellow, Blue] -> 2 Red, 2 Yellow, 1 Blue
+    e.turn_colors = {UAF_RED, UAF_YELLOW, UAF_RED, UAF_YELLOW, UAF_BLUE};
+    e.heat_buff_charges = {0, 0, 0};
+    e.heat_buff_activated = {1, 1, 1};
+    UafScenario::calculate_training(s, e, db);
+
+    // 1) Last consultation (1 -> 0) must incur a real positive cost (not 0.0!)
+    // Compare score when remaining=1 vs remaining=3 on the exact same 1-cost consult (blue->red):
+    // Spending the last consultation (1->0) must be strictly more expensive than spending 3->2.
+    e.consultations_left = 1;
+    const double sc_1_to_0 = HeuristicPolicy<UafScenario>::score_action(
+        s, e, Action{ACT_TRAIN_SPD, UAF_XT_BR}, goal, db);
+    e.consultations_left = 3;
+    const double sc_3_to_2 = HeuristicPolicy<UafScenario>::score_action(
+        s, e, Action{ACT_TRAIN_SPD, UAF_XT_BR}, goal, db);
+    EXPECT_LT(sc_1_to_0, sc_3_to_2 - 120.0);
+
+    // 2) Spending 2 consultations (2 -> 0) must be strictly more expensive than (3 -> 1)
+    e.consultations_left = 2;
+    const double sc_2_to_0 = HeuristicPolicy<UafScenario>::score_action(
+        s, e, Action{ACT_TRAIN_SPD, UAF_XT_ALL_R}, goal, db);
+    e.consultations_left = 3;
+    const double sc_3_to_1 = HeuristicPolicy<UafScenario>::score_action(
+        s, e, Action{ACT_TRAIN_SPD, UAF_XT_ALL_R}, goal, db);
+    EXPECT_LT(sc_2_to_0, sc_3_to_1 - 120.0);
+
+    // 3) Active Red Heat lowers consultation opportunity cost & rewards 5-link burst
+    e.consultations_left = 3;
+    const double no_heat_diff =
+        HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_ALL_R}, goal, db) -
+        HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_NONE}, goal, db);
+    e.heat_buff_charges[UAF_RED] = 2;
+    UafScenario::calculate_training(s, e, db);
+    const double red_heat_diff =
+        HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_ALL_R}, goal, db) -
+        HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_NONE}, goal, db);
+    EXPECT_GT(red_heat_diff, no_heat_diff + 200.0);
+}
+
+int main() {
+    return uma::test::run_all();
+}

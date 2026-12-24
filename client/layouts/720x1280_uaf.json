@@ -1,0 +1,212 @@
+{
+  "schema_version": "2.2",
+  "scenario": "uaf",
+  "calibrated": true,
+  "inherits": "720x1280_common.json",
+  "notes": "Pixel-calibrated against 7 live CN UAF (Ready! GO!) 720x1280 screenshots (summer camp training, home, 15-sport detail modal, normal training, consult modal, 2-option event, blue-heat training).",
+  "canvas": {
+    "width": 720,
+    "height": 1280
+  },
+  "page_anchors": {
+    "header_badge": [14, 2, 120, 40],
+    "detail_modal_title": [220, 40, 500, 92],
+    "event_category": [108, 204, 320, 238],
+    "training_facility_banner": [90, 198, 280, 236],
+    "training_fail_rate_label": [26, 908, 182, 958],
+    "home_actions_strip": [20, 955, 700, 1190]
+  },
+  "header": {
+    "date": [158, 36, 355, 68],
+    "turns_left": [10, 62, 108, 126],
+    "goal_box": [165, 68, 620, 134],
+    "energy_bar": {
+      "x0": 227,
+      "x1": 504,
+      "y0": 156,
+      "y1": 165
+    },
+    "mood": [538, 142, 690, 184]
+  },
+  "stats_bar": {
+    "stat_values": [
+      [64, 850, 140, 886],
+      [176, 850, 252, 886],
+      [288, 850, 364, 886],
+      [400, 850, 476, 886],
+      [514, 850, 590, 886]
+    ],
+    "stat_caps": [
+      [64, 878, 140, 908],
+      [176, 878, 252, 908],
+      [288, 878, 364, 908],
+      [400, 878, 476, 908],
+      [514, 878, 590, 908]
+    ],
+    "skill_pt": [600, 855, 694, 904]
+  },
+  "home": {
+    "buttons": {
+      "rest": [120, 1005],
+      "training": [360, 1005],
+      "skills": [600, 1005],
+      "infirmary": [114, 1130],
+      "outing": [278, 1130],
+      "uaf_consult": [442, 1130],
+      "races": [606, 1130]
+    }
+  },
+  "training": {
+    "facility_banner": [90, 198, 280, 236],
+    "sub_banner": [90, 232, 330, 276],
+    "deltas": [
+      [22, 790, 140, 836],
+      [140, 790, 255, 836],
+      [255, 790, 370, 836],
+      [370, 790, 485, 836],
+      [485, 790, 598, 836],
+      [598, 790, 712, 836]
+    ],
+    "bonus_deltas": [
+      [22, 740, 140, 789],
+      [140, 740, 255, 789],
+      [255, 740, 370, 789],
+      [370, 740, 485, 789],
+      [485, 740, 598, 789],
+      [598, 740, 712, 789]
+    ],
+    "fail_rate": [26, 908, 182, 958],
+    "fail_rate_has_cjk": true,
+    "fail_rate_by_tab": {
+      "speed": [26, 908, 182, 958],
+      "stamina": [153, 908, 309, 958],
+      "power": [281, 908, 437, 958],
+      "guts": [408, 908, 564, 958],
+      "wit": [536, 908, 692, 958]
+    },
+    "button_centers_x": [104, 231, 359, 486, 614],
+    "button_tap_y": 1070,
+    "decide_chevron_y": [1100, 1170],
+    "button_hint_y_ranges": {
+      "raised": [958, 1000],
+      "normal": [978, 1018]
+    },
+    "button_hint_dx": [30, 72],
+    "portraits": {
+      "max_slots": 5,
+      "cx": 642,
+      "cy_start": 239,
+      "cy_step": 115,
+      "circle_radius": 42,
+      "rainbow_ring_r_min": 42,
+      "rainbow_ring_r_max": 51,
+      "crop_box_offset": [-46, -46, 46, 46],
+      "slot_envelope_offset": [-50, -54, 58, 54],
+      "badge_box_offset": [-46, -44, -18, -16],
+      "hint_box_offset": [18, -56, 56, -18],
+      "bond_bar_top_dy": 38,
+      "bond_bar_bot_dy": 50,
+      "bond_bar_mid_dy": [41, 46],
+      "bond_segments_x": [
+        [604, 615],
+        [619, 630],
+        [635, 646],
+        [651, 662],
+        [666, 677]
+      ],
+      "bond_dividers_x": [617, 618, 633, 634, 648, 649, 663, 664],
+      "bond_border_x": [601, 681],
+      "allow_max_bond_pill": true,
+      "allow_npc_white_ring": false
+    }
+  },
+  "event": {
+    "category": [108, 204, 320, 238],
+    "title": [108, 240, 580, 282],
+    "card_thumb": [22, 198, 104, 294],
+    "options_region": [28, 330, 692, 915],
+    "option_slots": [
+      [30, 345, 690, 425],
+      [30, 455, 690, 535],
+      [30, 565, 690, 645],
+      [30, 675, 690, 755],
+      [30, 785, 690, 865]
+    ]
+  },
+  "uaf_training": {
+    "sport_name_banner": [90, 232, 330, 276],
+    "sport_type_banner": [90, 198, 280, 236],
+    "is_summer_camp_roi": [242, 194, 412, 234],
+    "facility_color_pills": [
+      [56, 1048, 74, 1080],
+      [183, 1048, 201, 1080],
+      [311, 1048, 329, 1080],
+      [438, 1048, 456, 1080],
+      [566, 1048, 584, 1080]
+    ],
+    "button_level_boxes": [
+      {"normal": [68, 1016, 148, 1048], "linked": [68, 998, 148, 1030], "raised": [68, 972, 148, 1004]},
+      {"normal": [195, 1016, 275, 1048], "linked": [195, 998, 275, 1030], "raised": [195, 972, 275, 1004]},
+      {"normal": [323, 1016, 403, 1048], "linked": [323, 998, 403, 1030], "raised": [323, 972, 403, 1004]},
+      {"normal": [450, 1016, 530, 1048], "linked": [450, 998, 530, 1030], "raised": [450, 972, 530, 1004]},
+      {"normal": [578, 1016, 658, 1048], "linked": [578, 998, 658, 1030], "raised": [578, 972, 658, 1004]}
+    ],
+    "consultations_left_box": [118, 652, 160, 712],
+    "heat_pill_boxes": {
+      "blue": [34, 342, 122, 372],
+      "red": [34, 446, 122, 476],
+      "yellow": [34, 552, 122, 582]
+    },
+    "color_total_level_boxes": {
+      "blue": [26, 382, 124, 418],
+      "red": [26, 488, 124, 524],
+      "yellow": [26, 594, 124, 630]
+    }
+  },
+  "uaf_detail_grid": {
+    "modal_anchor": [220, 40, 500, 92],
+    "sport_levels_matrix": {
+      "blue": [
+        [278, 204, 344, 236],
+        [355, 204, 422, 236],
+        [433, 204, 500, 236],
+        [510, 204, 577, 236],
+        [587, 204, 656, 236]
+      ],
+      "red": [
+        [278, 499, 344, 531],
+        [355, 499, 422, 531],
+        [433, 499, 500, 531],
+        [510, 499, 577, 531],
+        [587, 499, 656, 531]
+      ],
+      "yellow": [
+        [278, 794, 344, 826],
+        [355, 794, 422, 826],
+        [433, 794, 500, 826],
+        [510, 794, 577, 826],
+        [587, 794, 656, 826]
+      ]
+    }
+  },
+  "uaf_consult_modal": {
+    "modal_anchor": [220, 40, 500, 92]
+  },
+  "uaf_color_hsv": {
+    "blue": {
+      "h_range": [95, 130],
+      "s_min": 55,
+      "v_min": 140
+    },
+    "red": {
+      "h_ranges": [[0, 15], [166, 179]],
+      "s_min": 55,
+      "v_min": 140
+    },
+    "yellow": {
+      "h_range": [18, 38],
+      "s_min": 55,
+      "v_min": 140
+    }
+  }
+}

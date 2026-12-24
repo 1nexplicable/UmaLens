@@ -1,0 +1,47 @@
+# Local temporary artifacts, helper tools, and raw data caches
+.gemini/
+user_data/
+
+# Game databases & copyrighted raw assets (NEVER commit)
+*.mdb
+master.mdb
+text_data.json
+assets/*
+!assets/bin/
+assets/bin/*
+!assets/bin/maatouch
+portraits/
+templates/
+screenshots/
+raw_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# C++ / CMake / Build outputs
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+
+# Models / large binaries
+*.onnx
+*.pt
+*.pth
+*.bin
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

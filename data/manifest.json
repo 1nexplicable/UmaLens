@@ -1,0 +1,71 @@
+{
+  "generated_at_utc": "2026-12-24T04:24:23.423886+00:00",
+  "schema_version": "2.1",
+  "ssr_only_support_cards": true,
+  "local_master_mdb_applied": true,
+  "uaf_bwiki_cross_verified": true,
+  "support_cards": {
+    "total_ssr_cards": 234,
+    "cn_live_ssr_cards": 212,
+    "upcoming_jp_ssr_cards": 22,
+    "mdb_overridden_cards": 212,
+    "bwiki_cn_vs_umaai_lb4_diff_count": 0,
+    "bwiki_cn_vs_umaai_lb4_diffs_sample": []
+  },
+  "umas": {
+    "total_umas": 198,
+    "cn_live_umas": 178,
+    "with_aptitudes": 198,
+    "mdb_overridden_umas": 178
+  },
+  "races": {
+    "total_races": 349,
+    "source": "master_mdb_cn"
+  },
+  "skills_cn": {
+    "total_skills": 1438,
+    "source": "master_mdb_cn"
+  },
+  "events_catalog": {
+    "total": 16312,
+    "by_category": {
+      "scenario_common": 1650,
+      "uma_chara": 12707,
+      "ssr_support_chara": 385,
+      "ssr_support_card": 728,
+      "uma_costume": 842
+    },
+    "cn_live_by_category": {
+      "scenario_common": 960,
+      "ssr_support_chara": 265,
+      "ssr_support_card": 584,
+      "uma_costume": 483,
+      "uma_chara": 8701
+    }
+  },
+  "events_option_deltas": {
+    "total_parsed": 6639,
+    "multi_choice_total": 4015,
+    "core_verified_seeded": 17,
+    "bwiki_wikitext_parsed": 76,
+    "pretty_derby_parsed": {
+      "total_parsed": 6778,
+      "multi_choice_events": 4139,
+      "official_cn_title_matched": 2479,
+      "ssr_chain_events_mapped": 666
+    }
+  },
+  "files": [
+    "data/core_constants.json",
+    "data/scenarios/ura.json",
+    "data/scenarios/uaf.json",
+    "data/support_cards.json",
+    "data/umas.json",
+    "data/races.json",
+    "data/skills_cn.json",
+    "data/events_catalog.json",
+    "data/events.json",
+    "data/skill_optimizer_schema.json",
+    "data/manifest.json"
+  ]
+}

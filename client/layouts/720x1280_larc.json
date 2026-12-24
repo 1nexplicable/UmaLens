@@ -1,0 +1,200 @@
+{
+  "schema_version": "2.1",
+  "scenario": "larc",
+  "calibrated": true,
+  "notes": "Calibrated against live CN Project L'Arc (闪耀！优俊少女 凯旋门) 9:16 screenshots (home, domestic training, overseas training, SS Match, SSS Match).",
+  "canvas": {
+    "width": 720,
+    "height": 1280
+  },
+  "page_anchors": {
+    "header_badge": [14, 2, 120, 40],
+    "detail_modal_title": [230, 38, 490, 90],
+    "event_category": [108, 204, 320, 238],
+    "training_facility_banner": [90, 198, 280, 236],
+    "training_fail_rate_label": [4, 926, 126, 966],
+    "home_actions_strip": [20, 960, 700, 1190]
+  },
+  "header": {
+    "date": [158, 36, 355, 68],
+    "turns_left": [10, 62, 108, 126],
+    "goal_box": [165, 68, 620, 134],
+    "energy_bar": {
+      "x0": 227,
+      "x1": 504,
+      "y0": 156,
+      "y1": 165
+    },
+    "mood": [538, 142, 690, 184]
+  },
+  "stats_bar": {
+    "stat_values": [
+      [64, 850, 140, 886],
+      [176, 850, 252, 886],
+      [288, 850, 364, 886],
+      [400, 850, 476, 886],
+      [514, 850, 590, 886]
+    ],
+    "stat_caps": [
+      [64, 878, 140, 908],
+      [176, 878, 252, 908],
+      [288, 878, 364, 908],
+      [400, 878, 476, 908],
+      [514, 878, 590, 908]
+    ],
+    "skill_pt": [600, 855, 694, 904]
+  },
+  "home": {
+    "buttons": {
+      "rest": [118, 1016],
+      "training": [360, 1016],
+      "skills": [602, 1016],
+      "infirmary": [105, 1155],
+      "outing": [276, 1155],
+      "larc_extra": [444, 1155],
+      "races": [604, 1155]
+    }
+  },
+  "training": {
+    "facility_banner": [90, 198, 280, 236],
+    "sub_banner": [90, 232, 330, 276],
+    "deltas": [
+      [22, 788, 140, 838],
+      [140, 788, 255, 838],
+      [255, 788, 370, 838],
+      [370, 788, 485, 838],
+      [485, 788, 598, 838],
+      [598, 788, 712, 838]
+    ],
+    "star_deltas": [
+      [22, 736, 140, 795],
+      [140, 736, 255, 795],
+      [255, 736, 370, 795],
+      [370, 736, 485, 795],
+      [485, 736, 598, 795],
+      [598, 736, 712, 795]
+    ],
+    "fail_rate": [4, 926, 126, 966],
+    "fail_rate_by_tab": {
+      "speed": [4, 926, 126, 966],
+      "stamina": [121, 926, 244, 966],
+      "power": [239, 926, 362, 966],
+      "guts": [356, 926, 479, 966],
+      "wit": [473, 926, 596, 966]
+    },
+    "button_centers_x": [66, 183, 301, 418, 535],
+    "ss_button_center_x": 653,
+    "button_tap_y": 1090,
+    "decide_chevron_y": [1105, 1165],
+    "button_hint_y_ranges": {
+      "raised": [964, 1002],
+      "normal": [1018, 1056]
+    },
+    "button_hint_dx": [20, 56],
+    "portraits": {
+      "max_slots": 5,
+      "cx": 642,
+      "cy_start": 239,
+      "cy_step": 115,
+      "circle_radius": 42,
+      "rainbow_ring_r_min": 42,
+      "rainbow_ring_r_max": 51,
+      "crop_box_offset": [-46, -46, 46, 46],
+      "badge_box_offset": [-46, -44, -18, -16],
+      "hint_box_offset": [22, -52, 58, -14],
+      "bond_bar_top_dy": 38,
+      "bond_bar_bot_dy": 49,
+      "bond_bar_mid_dy": [41, 46],
+      "bond_segments_x": [
+        [604, 615],
+        [619, 630],
+        [635, 646],
+        [651, 662],
+        [666, 677]
+      ],
+      "bond_dividers_x": [617, 618, 633, 634, 648, 649, 664, 665],
+      "bond_border_x": [601, 680],
+      "allow_max_bond_pill": true,
+      "allow_npc_white_ring": true
+    }
+  },
+  "larc_training": {
+    "banner_color_roi": [80, 200, 250, 270],
+    "abroad_aptitude_label_roi": [32, 358, 160, 398],
+    "abroad_aptitude_pt_roi": [66, 386, 174, 430],
+    "abroad_aptitude_gain_roi": [20, 282, 178, 336],
+    "domestic_ss_info_roi": [20, 298, 178, 382],
+    "ss_vs_badge_unselected_roi": [595, 990, 712, 1036],
+    "ss_vs_badge_selected_roi": [595, 932, 712, 986],
+    "ss_button_label_unselected_roi": [600, 1094, 706, 1142],
+    "ss_button_label_selected_roi": [600, 1042, 706, 1090],
+    "ss_support_pt_roi": [505, 686, 718, 738],
+    "ss_full_win_pt_roi": [480, 632, 718, 676],
+    "star_gauge_x": [545, 592],
+    "star_gauge_dy": [-16, 22]
+  },
+  "event": {
+    "category": [108, 204, 320, 238],
+    "title": [108, 240, 580, 282],
+    "card_thumb": [22, 198, 104, 294],
+    "options_region": [28, 330, 692, 915],
+    "option_slots": [
+      [30, 345, 690, 425],
+      [30, 455, 690, 535],
+      [30, 565, 690, 645],
+      [30, 675, 690, 755],
+      [30, 785, 690, 865]
+    ]
+  },
+  "detail": {
+    "modal_title": [230, 38, 490, 90],
+    "uma_name": [250, 140, 690, 212],
+    "awakening": [395, 206, 560, 242],
+    "stars_y": [248, 272],
+    "stars_x": [
+      [80, 104],
+      [108, 132],
+      [136, 160],
+      [164, 188],
+      [192, 216]
+    ],
+    "stat_values": [
+      [72, 330, 150, 366],
+      [204, 330, 284, 366],
+      [336, 330, 416, 366],
+      [474, 330, 554, 366],
+      [608, 330, 688, 366]
+    ],
+    "stat_caps": [
+      [72, 358, 150, 388],
+      [204, 358, 284, 388],
+      [336, 358, 416, 388],
+      [474, 358, 554, 388],
+      [608, 358, 688, 388]
+    ],
+    "aptitudes": {
+      "turf": [241, 404, 272, 436],
+      "dirt": [373, 404, 404, 436],
+      "short": [241, 444, 272, 476],
+      "mile": [373, 444, 404, 476],
+      "medium": [505, 444, 536, 476],
+      "long": [637, 444, 668, 476],
+      "runner": [241, 484, 272, 516],
+      "leader": [373, 484, 404, 516],
+      "betweener": [505, 484, 536, 516],
+      "chaser": [637, 484, 668, 516]
+    },
+    "growth_rates": [
+      [74, 562, 162, 600],
+      [202, 562, 290, 600],
+      [330, 562, 418, 600],
+      [458, 562, 546, 600],
+      [586, 562, 674, 600]
+    ],
+    "tabs": {
+      "status": [30, 610, 360, 660],
+      "skills": [360, 610, 690, 660]
+    },
+    "status_area": [30, 680, 690, 1100]
+  }
+}
