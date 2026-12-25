@@ -108,9 +108,14 @@ def format_device_label(dev: EmulatorDevice) -> str:
     star = "★ " if dev.is_uma else ""
     kind_cn = {"ldplayer": "雷电", "mumu": "MuMu", "adb": "ADB"}.get(dev.kind, dev.kind)
     backend_cn = {
-        "ldplayer": "快捕",
+        "ldopengl": "OpenGL快捕",
         "mumu_ipc": "IPC快捕",
+        "wgc": "WGC快捕",
+        "ldplayer": "GDI快捕",
+        "adb_raw": "ADB高速",
+        "adb_png": "ADB",
         "adb": "ADB",
+        "auto": "自动快捕",
     }.get(dev.recommended_backend, dev.recommended_backend)
     raw_title = (dev.title or dev.device_id or "").strip()
     if raw_title.lower().startswith(kind_cn.lower()):
@@ -128,9 +133,14 @@ def format_device_tooltip(dev: EmulatorDevice) -> str:
     """Format detailed multi-line tooltip for an :class:`EmulatorDevice`."""
     kind_cn = {"ldplayer": "雷电模拟器", "mumu": "MuMu 模拟器", "adb": "ADB 设备"}.get(dev.kind, dev.kind)
     backend_cn = {
-        "ldplayer": "雷电快捕 (PrintWindow)",
+        "ldopengl": "雷电原生 OpenGL 快捕",
         "mumu_ipc": "MuMu IPC 快捕",
+        "wgc": "Windows 硬件抓窗 (WGC)",
+        "ldplayer": "Win32 窗口抓帧 (GDI)",
+        "adb_raw": "ADB 高速截图",
+        "adb_png": "ADB 截图 (PNG)",
         "adb": "ADB 截图",
+        "auto": "自动泛用 4 级快捕",
     }.get(dev.recommended_backend, dev.recommended_backend)
     lines = [
         f"设备：{dev.title or dev.device_id} ({kind_cn})",
@@ -155,13 +165,28 @@ def format_friendly_backends(raw: str) -> str:
         s = seg.strip()
         if s.startswith("捕:"):
             cap_val = s[2:].strip()
-            cap_part = {
-                "TheRender": "快捕",
-                "PrintWindow": "快捕",
+            degraded_suffix = ""
+            if cap_val.endswith("(保底)"):
+                degraded_suffix = "(保底)"
+                cap_val = cap_val[: -len("(保底)")].strip()
+            mapped = {
+                "ldopengl": "OpenGL快捕",
+                "OpenGL": "OpenGL快捕",
+                "mumu_ipc": "IPC快捕",
                 "MuMu IPC": "IPC快捕",
+                "wgc": "WGC快捕",
+                "WGC": "WGC快捕",
+                "ldplayer": "GDI快捕",
+                "TheRender": "GDI快捕",
+                "PrintWindow": "GDI快捕",
+                "adb_raw": "ADB高速",
+                "ADB高速": "ADB高速",
+                "adb_png": "ADB截图",
+                "adb": "ADB截图",
                 "ADB": "ADB截图",
                 "--": "",
             }.get(cap_val, cap_val)
+            cap_part = f"{mapped}{degraded_suffix}" if mapped else ""
         elif s.startswith("触:"):
             t_val = s[2:].strip()
             touch_part = {
@@ -1181,10 +1206,21 @@ class UmaOverlayWindow(QMainWindow):
 
     def _refresh_backend_badge(self) -> None:
         settings = self.drawer.settings_tab.collect_settings()
-        backends_txt = describe_active_backends(self.selected_device(), settings["capture_backend"])
+        live_session = self._session_pool.capture_session
+        live_touch = self._session_pool.touch_client
+        backends_txt = describe_active_backends(
+            self.selected_device(),
+            settings["capture_backend"],
+            session=live_session,
+            touch=live_touch,
+        )
         self.backend_badge.setText(backends_txt)
         self.backend_friendly_badge.setText(format_friendly_backends(backends_txt))
-        self.backend_friendly_badge.setToolTip(f"底层连接信息：{backends_txt}")
+        tip = f"底层连接信息：{backends_txt}"
+        probe_summary = getattr(live_session, "probe_summary", "") if live_session is not None else ""
+        if probe_summary:
+            tip += f"\n探测路径：{probe_summary}"
+        self.backend_friendly_badge.setToolTip(tip)
         use_v22 = bool(settings.get("use_core_vision", True))
         try:
             if use_v22:
@@ -1297,6 +1333,7 @@ class UmaOverlayWindow(QMainWindow):
     def _on_auto_watch_finished(self, gid: int, outcome: InferOutcome) -> None:
         if "infer" in self._latest_lane_gen and gid != self._latest_lane_gen["infer"]:
             return
+        self._refresh_backend_badge()
         st = outcome.state_snapshot
         ts = datetime.now().strftime("%H:%M:%S")
         mad_tip = ""
@@ -1331,6 +1368,7 @@ class UmaOverlayWindow(QMainWindow):
     def _handle_auto_watch_error(self, msg: str) -> None:
         if self._closing:
             return
+        self._refresh_backend_badge()
         self._set_auto_watch_status("画面异常/待恢复", theme.ERROR)
         self.show_notice(msg, warn=True)
 
@@ -1392,12 +1430,14 @@ class UmaOverlayWindow(QMainWindow):
     def _on_scan_finished(self, gid: int, outcome: InferOutcome) -> None:
         if "infer" in self._latest_lane_gen and gid != self._latest_lane_gen["infer"]:
             return
+        self._refresh_backend_badge()
         self._reset_infer_buttons()
         self.apply_infer_outcome(outcome)
 
     def _on_scan_failed(self, gid: int, msg: str) -> None:
         if "infer" in self._latest_lane_gen and gid != self._latest_lane_gen["infer"]:
             return
+        self._refresh_backend_badge()
         self._reset_infer_buttons()
         self.show_notice(f"读取失败：{msg}", warn=True)
 

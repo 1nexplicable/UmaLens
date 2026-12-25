@@ -311,7 +311,7 @@ class SessionConfig:
     risk_lambda: float = 0.0
     performance_profile: str = "auto"  # "auto" | "high" | "balanced"
     zero_search: bool = False
-    capture_backend: str = "auto"  # "auto" | "ldplayer" | "mumu_ipc" | "adb"
+    capture_backend: str = "auto"  # "auto" | "ldopengl" | "wgc" | "ldplayer" | "mumu_ipc" | "adb"
     scan_mode: str = "auto_5tab"  # "auto_5tab" | "single_frame"
     use_core_vision: bool = True
     always_on_top: bool = False

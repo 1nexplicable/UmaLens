@@ -25,7 +25,13 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from client.core.engine_client import EngineClient, EngineError, EngineProcessManager
 from client.core.fast_scanner import FastTurnScanner, call_parse_frame_with_overlay
 from client.core.state_tracker import RunState, ScanResult, StateTracker
-from client.device.capture import FramePacket, PersistentCaptureSession, normalize_to_canvas
+from client.device.capture import (
+    AutoProbingCapture,
+    FramePacket,
+    MuMuIpcCapture,
+    PersistentCaptureSession,
+    normalize_to_canvas,
+)
 from client.device.emulators import EmulatorDevice, discover_devices, select_device
 from client.device.touch import FastTouchClient, TouchError, create_touch_client
 from client.vision.common_parser import (
@@ -222,6 +228,10 @@ class DeviceSessionPool:
             mumu_dll_handle = None
             if touch_key == "mumu_ipc" and self.capture_session is not None:
                 backend_obj = self.capture_session.backend
+                if isinstance(backend_obj, AutoProbingCapture):
+                    inner_mumu = backend_obj.find_inner_backend(MuMuIpcCapture)
+                    if inner_mumu is not None:
+                        backend_obj = inner_mumu
                 getter = getattr(backend_obj, "get_dll_handle", None)
                 if callable(getter):
                     try:
@@ -237,6 +247,20 @@ class DeviceSessionPool:
                 mumu_dll_handle=mumu_dll_handle,
                 **kwargs,
             )
+            if touch_key == "mumu_ipc" and norm_backend == "auto" and device.adb_serial:
+                try:
+                    touch.connect()
+                except TouchError:
+                    try:
+                        touch.close()
+                    except Exception:
+                        pass
+                    touch_key = "maatouch"
+                    touch = create_touch_client(
+                        device,
+                        backend="maatouch",
+                        **kwargs,
+                    )
             self.touch_client = touch
             self._device_id = device.device_id
             self._touch_backend_key = touch_key
@@ -463,25 +487,60 @@ def _infer_current_state_locked(
         return ("turn", resp, err, copy.deepcopy(tracker.state))
 
 
-def describe_active_backends(device: EmulatorDevice | None, capture_backend: str = "auto") -> str:
-    """Format compact readout of active capture and fast touch backends for the overlay."""
+def describe_active_backends(
+    device: EmulatorDevice | None,
+    capture_backend: str = "auto",
+    *,
+    session: PersistentCaptureSession | None = None,
+    touch: FastTouchClient | None = None,
+) -> str:
+    """Format compact readout of active capture and fast touch backends for the overlay.
+
+    When a live ``session`` is provided and has probed a backend, reports the ACTUAL
+    running backend (plus ``(保底)`` when cascaded/degraded to ADB) instead of
+    guessing statically from ``device.kind``.
+    """
     if device is None:
         return "捕: -- · 触: --"
+
+    _CAP_LABELS = {
+        "ldopengl": "OpenGL",
+        "mumu_ipc": "MuMu IPC",
+        "wgc": "WGC",
+        "ldplayer": "TheRender",
+        "adb_raw": "ADB高速",
+        "adb_png": "ADB",
+        "adb": "ADB",
+    }
     norm = (capture_backend or "auto").strip().lower()
-    if norm == "adb" or (norm == "auto" and device.kind == "adb"):
+    live_name = str(getattr(session, "active_backend_name", "") or "").strip().lower() if session is not None else ""
+    live_degraded = bool(getattr(session, "is_degraded", False)) if session is not None else False
+    if live_name and live_name != "auto":
+        cap_label = _CAP_LABELS.get(live_name, live_name)
+        if live_degraded:
+            cap_label = f"{cap_label}(保底)"
+    elif norm in _CAP_LABELS:
+        cap_label = _CAP_LABELS[norm]
+    elif device.kind == "adb":
         cap_label = "ADB"
-    elif norm == "mumu_ipc" or (norm == "auto" and device.kind == "mumu"):
+    elif device.kind == "mumu":
         cap_label = "MuMu IPC"
     else:
         cap_label = "TheRender"
 
-    use_mumu_touch = norm == "mumu_ipc" or (norm == "auto" and device.kind == "mumu" and bool(device.mumu_ipc_dll))
-    if use_mumu_touch:
-        touch_label = "MuMu IPC"
-    elif device.adb_serial:
-        touch_label = "MaaTouch"
+    if touch is not None:
+        t_name = str(getattr(touch, "backend_name", "") or "").strip().lower()
+        touch_label = "MuMu IPC" if t_name == "mumu_ipc" else ("MaaTouch" if t_name == "maatouch" else (t_name or "无"))
     else:
-        touch_label = "无"
+        use_mumu_touch = norm == "mumu_ipc" or (
+            norm == "auto" and device.kind == "mumu" and bool(device.mumu_ipc_dll)
+        )
+        if use_mumu_touch:
+            touch_label = "MuMu IPC"
+        elif device.adb_serial:
+            touch_label = "MaaTouch"
+        else:
+            touch_label = "无"
     return f"捕: {cap_label} · 触: {touch_label}"
 
 

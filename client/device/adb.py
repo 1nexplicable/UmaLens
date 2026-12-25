@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -88,60 +89,105 @@ class ScreenMeta:
         return (self.width, self.height)
 
 
-def _registry_adb_candidates() -> list[Path]:
-    """Query Windows registry for LDPlayer / MuMu directories containing adb.exe."""
-    if os.name != "nt":
-        return []
-    try:
-        import winreg
-    except ImportError:
-        return []
-
-    found: list[Path] = []
-    queries = (
-        (winreg.HKEY_CURRENT_USER, r"Software\leidian\LDPlayer9", "InstallDir", ("adb.exe",)),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\leidian\LDPlayer9", "InstallDir", ("adb.exe",)),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\leidian\LDPlayer9", "InstallDir", ("adb.exe",)),
-        (
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
-            "UninstallString",
-            ("shell/adb.exe", "adb.exe"),
-        ),
-    )
-    for root, subkey, val_name, rels in queries:
+def _adb_candidates_under_root(root: Path) -> list[Path]:
+    """Return candidate ``adb.exe`` paths under an emulator install root (version-agnostic)."""
+    out: list[Path] = []
+    for rel in ("nx_main/adb.exe", "shell/adb.exe", "adb.exe"):
         try:
-            with winreg.OpenKey(root, subkey) as key:
-                val, _ = winreg.QueryValueEx(key, val_name)
+            cand = root / rel
+            if cand.is_file():
+                out.append(cand)
         except OSError:
             continue
-        raw = str(val).strip().strip('"')
-        if not raw:
-            continue
-        base = Path(raw)
-        if base.suffix.lower() == ".exe":
-            base = base.parent
-        for rel in rels:
-            cand = base / rel
+    try:
+        for cand in sorted(root.glob("nx_device/*/shell/adb.exe"), reverse=True):
             if cand.is_file():
-                found.append(cand)
+                out.append(cand)
+    except OSError:
+        pass
+    return out
+
+
+def _registry_adb_candidates() -> list[Path]:
+    """Query Windows registry (dynamic Uninstall scan + legacy leidian keys) for adb.exe."""
+    if os.name != "nt":
+        return []
+    found: list[Path] = []
+    try:
+        from .emulators import _scan_uninstall_registry
+
+        reg_map = _scan_uninstall_registry()
+        for kind in ("mumu", "ldplayer"):
+            for root in reg_map.get(kind, ()):
+                found.extend(_adb_candidates_under_root(root))
+    except Exception:
+        pass
     return found
 
 
 def find_adb() -> str:
-    """Locate ``adb`` binary from LDPlayer/MuMu install paths, registry, or PATH."""
-    for cand in _ADB_CANDIDATE_PATHS:
-        if os.path.isfile(cand):
-            return cand
+    """Locate ``adb`` binary from running emulator roots, registry, legacy paths, or PATH."""
+    seen: set[str] = set()
+
+    def _dedup_hit(path: Path | str) -> str | None:
+        s = str(path)
+        key = os.path.normcase(os.path.normpath(s))
+        if key in seen:
+            return None
+        seen.add(key)
+        return s if os.path.isfile(s) else None
+
+    # 1) Running emulator process roots first (avoids adb version mismatch on MuMu v5/v6 & LDPlayer 9.5+).
+    try:
+        from .emulators import find_running_emulator_roots
+
+        running = find_running_emulator_roots()
+        for kind in ("mumu", "ldplayer"):
+            for root in running.get(kind, ()):
+                for cand in _adb_candidates_under_root(root):
+                    hit = _dedup_hit(cand)
+                    if hit:
+                        return hit
+    except Exception:
+        pass
+
+    # 2) Dynamic Uninstall / legacy registry scan (arbitrary drive letters & install dirs).
     for cand in _registry_adb_candidates():
-        if cand.is_file():
-            return str(cand)
+        hit = _dedup_hit(cand)
+        if hit:
+            return hit
+
+    # 3) Legacy static candidate paths.
+    for cand in _ADB_CANDIDATE_PATHS:
+        hit = _dedup_hit(cand)
+        if hit:
+            return hit
+
+    # 4) System PATH fallback.
     found = shutil.which("adb")
     if found:
         return found
     raise AdbError(
-        "adb executable not found. Ensure LDPlayer 9 / MuMu 12 is installed or add platform-tools to PATH."
+        "adb executable not found. Ensure LDPlayer / MuMu is installed or add platform-tools to PATH."
     )
+
+
+def parse_screencap_raw(raw: bytes | bytearray) -> Image.Image:
+    """Parse Android raw ``exec-out screencap`` RGBA stream (12-byte or 16-byte header) into RGB PIL Image."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 12:
+        raise AdbError("ADB raw screencap stream is empty or truncated.")
+    w, h, fmt = struct.unpack_from("<III", raw, 0)
+    if w <= 0 or h <= 0 or w > 8192 or h > 8192 or fmt != 1:
+        raise AdbError(f"Unsupported ADB raw screencap header: {w}x{h} fmt={fmt}")
+    px_len = w * h * 4
+    if len(raw) == 12 + px_len:
+        hdr_len = 12
+    elif len(raw) == 16 + px_len:
+        hdr_len = 16
+    else:
+        raise AdbError(f"Unexpected ADB raw screencap length: got {len(raw)}, expected {12 + px_len} or {16 + px_len}")
+    rgba = Image.frombuffer("RGBA", (w, h), bytes(raw[hdr_len : hdr_len + px_len]), "raw", "RGBA", 0, 1)
+    return rgba.convert("RGB")
 
 
 class Adb:
@@ -227,6 +273,18 @@ class Adb:
         if not isinstance(raw, (bytes, bytearray)) or raw[:8] != b"\x89PNG\r\n\x1a\n":
             raise AdbError("ADB screencap did not return a valid PNG stream.")
         return Image.open(io.BytesIO(raw)).convert("RGB")
+
+    def screencap_raw(self) -> Image.Image:
+        """Capture raw RGBA screenshot via ``exec-out screencap`` (no PNG encode/decode overhead)."""
+        raw = self._run("exec-out", "screencap", binary=True)
+        return parse_screencap_raw(raw if isinstance(raw, (bytes, bytearray)) else b"")
+
+    def screencap_fast(self) -> tuple[Image.Image, str]:
+        """Try raw ``exec-out screencap`` first, falling back to PNG ``screencap -p``."""
+        try:
+            return (self.screencap_raw(), "adb_raw")
+        except AdbError:
+            return (self.screencap(), "adb_png")
 
     def tap(self, x: int, y: int) -> None:
         """Read-only UI inspection tap only (tab/popup switching; never gameplay-confirming clicks)."""

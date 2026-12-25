@@ -15,6 +15,7 @@ from client import paths
 from client.device import (
     CANVAS_SIZE,
     AdbScreencapCapture,
+    AutoProbingCapture,
     CaptureBackend,
     CaptureError,
     EmulatorDevice,
@@ -405,9 +406,11 @@ def test_capture_backend_factory_routing() -> None:
         mumu_install_dir="C:/MuMu", mumu_ipc_dll="C:/MuMu/ipc.dll", recommended_backend="mumu_ipc",
     )
 
-    assert isinstance(create_capture_backend(ld_dev, backend="auto", adb_path="adb"), LdPlayerCapture)
+    assert isinstance(create_capture_backend(ld_dev, backend="auto", adb_path="adb"), AutoProbingCapture)
+    assert isinstance(create_capture_backend(ld_dev, backend="ldplayer", adb_path="adb"), LdPlayerCapture)
     assert isinstance(create_capture_backend(ld_dev, backend="adb", adb_path="adb"), AdbScreencapCapture)
-    assert isinstance(create_capture_backend(mumu_dev, backend="auto", adb_path="adb"), MuMuIpcCapture)
+    assert isinstance(create_capture_backend(mumu_dev, backend="auto", adb_path="adb"), AutoProbingCapture)
+    assert isinstance(create_capture_backend(mumu_dev, backend="mumu_ipc", adb_path="adb"), MuMuIpcCapture)
     assert isinstance(create_capture_backend(mumu_dev, backend="adb", adb_path="adb"), AdbScreencapCapture)
 
 

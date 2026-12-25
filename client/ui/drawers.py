@@ -5,8 +5,19 @@ from __future__ import annotations
 from typing import Any, Iterable
 import unicodedata
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QSortFilterProxyModel, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QStandardItem, QStandardItemModel, QWheelEvent
+from PySide6.QtCore import (
+    QAbstractProxyModel,
+    QEvent,
+    QItemSelectionModel,
+    QModelIndex,
+    QObject,
+    QRect,
+    QSortFilterProxyModel,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QStandardItem, QStandardItemModel, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -171,6 +182,7 @@ class SearchableComboBox(QComboBox):
 
         self._completer.activated[QModelIndex].connect(self._on_completer_activated)
         self.activated.connect(self._on_combo_activated)
+        self._pending_source_row: int | None = None
 
     def add_searchable_item(
         self,
@@ -216,15 +228,27 @@ class SearchableComboBox(QComboBox):
                 out.append((self.itemText(s_idx.row()), self.itemData(s_idx.row())))
         return out
 
+    def _map_to_source_row(self, index: QModelIndex) -> int:
+        """Unwrap arbitrary proxy chains (e.g. QCompletionModel -> filter proxy -> source)."""
+        cur = index
+        while cur.isValid():
+            model = cur.model()
+            if model is self._source_model:
+                return cur.row()
+            if isinstance(model, QAbstractProxyModel):
+                cur = model.mapToSource(cur)
+            else:
+                break
+        return -1
+
     def select_first_match(self) -> bool:
         """Select the top matching item from the current filtered list."""
         if self._proxy_model.rowCount() <= 0:
             return False
-        p_idx = self._proxy_model.index(0, 0)
-        s_idx = self._proxy_model.mapToSource(p_idx)
-        if not s_idx.isValid():
+        src_row = self._map_to_source_row(self._proxy_model.index(0, 0))
+        if src_row < 0:
             return False
-        self._apply_source_row(s_idx.row())
+        self._apply_source_row(src_row)
         return True
 
     def _update_popup(self, match_count: int) -> None:
@@ -243,10 +267,16 @@ class SearchableComboBox(QComboBox):
         self._update_popup(self._proxy_model.rowCount())
 
     def _on_completer_activated(self, proxy_index: QModelIndex) -> None:
-        src_idx = self._proxy_model.mapToSource(proxy_index)
-        if src_idx.isValid():
-            row = src_idx.row()
-            QTimer.singleShot(0, lambda r=row: self._apply_source_row(r))
+        src_row = self._map_to_source_row(proxy_index)
+        if src_row >= 0:
+            self._pending_source_row = src_row
+            QTimer.singleShot(0, self._flush_pending_activation)
+
+    def _flush_pending_activation(self) -> None:
+        row = self._pending_source_row
+        self._pending_source_row = None
+        if row is not None:
+            self._apply_source_row(row)
 
     def _on_combo_activated(self, row: int) -> None:
         if 0 <= row < self._source_model.rowCount():
@@ -270,12 +300,19 @@ class SearchableComboBox(QComboBox):
             self.setCurrentIndex(row)
             self._completer.popup().hide()
 
+    def _select_all_if_focused(self) -> None:
+        le = self.lineEdit()
+        if le is not None and self.hasFocus() and not self._completer.popup().isVisible():
+            le.selectAll()
+
     def _restore_text_if_unfocused(self) -> None:
+        if self._pending_source_row is not None:
+            return
         le = self.lineEdit()
         if le is None:
             return
         popup = self._completer.popup()
-        if le.hasFocus() or popup.hasFocus() or popup.isVisible():
+        if self.hasFocus() or le.hasFocus() or popup.hasFocus() or popup.isVisible():
             return
         idx = self.currentIndex()
         if 0 <= idx < self._source_model.rowCount():
@@ -285,34 +322,74 @@ class SearchableComboBox(QComboBox):
                 le.setText(canonical)
                 le.setCursorPosition(0)
 
+    def _handle_search_key(self, event: QKeyEvent) -> bool:
+        key = event.key()
+        popup = self._completer.popup()
+        if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and popup.isVisible():
+            model = popup.model()
+            row_count = model.rowCount() if model is not None else 0
+            if row_count > 0 and model is not None:
+                selected = popup.selectedIndexes()
+                if not selected:
+                    target_row = 0 if key == Qt.Key.Key_Down else row_count - 1
+                else:
+                    delta = 1 if key == Qt.Key.Key_Down else -1
+                    target_row = (selected[0].row() + delta) % row_count
+                target_idx = model.index(target_row, 0)
+                popup.setCurrentIndex(target_idx)
+                sel_model = popup.selectionModel()
+                if sel_model is not None:
+                    sel_model.setCurrentIndex(
+                        target_idx,
+                        QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+                popup.scrollTo(target_idx)
+                return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cur_popup_idx = popup.currentIndex() if popup.isVisible() else QModelIndex()
+            if cur_popup_idx.isValid():
+                src_row = self._map_to_source_row(cur_popup_idx)
+                if src_row >= 0:
+                    self._apply_source_row(src_row)
+                    return True
+            if self.select_first_match():
+                return True
+            self._restore_text_if_unfocused()
+            return True
+        if key == Qt.Key.Key_Escape:
+            popup.hide()
+            self._proxy_model.set_query("")
+            le = self.lineEdit()
+            if le is not None and 0 <= self.currentIndex() < self._source_model.rowCount():
+                le.setText(self.itemText(self.currentIndex()))
+                le.setCursorPosition(0)
+            return True
+        return False
+
+    def focusInEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        if not self._completer.popup().isVisible():
+            QTimer.singleShot(0, self._select_all_if_focused)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        QTimer.singleShot(0, self._restore_text_if_unfocused)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._handle_search_key(event):
+            return
+        super().keyPressEvent(event)
+
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         le = self.lineEdit()
         if obj is le and le is not None:
             etype = event.type()
             if etype == QEvent.Type.FocusIn:
-                QTimer.singleShot(0, le.selectAll)
+                QTimer.singleShot(0, self._select_all_if_focused)
             elif etype == QEvent.Type.FocusOut:
                 QTimer.singleShot(0, self._restore_text_if_unfocused)
             elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
-                key = event.key()
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    popup = self._completer.popup()
-                    cur_popup_idx = popup.currentIndex() if popup.isVisible() else QModelIndex()
-                    if cur_popup_idx.isValid():
-                        src_idx = self._proxy_model.mapToSource(cur_popup_idx)
-                        if src_idx.isValid():
-                            self._apply_source_row(src_idx.row())
-                            return True
-                    if self.select_first_match():
-                        return True
-                    self._restore_text_if_unfocused()
-                    return True
-                if key == Qt.Key.Key_Escape:
-                    self._completer.popup().hide()
-                    self._proxy_model.set_query("")
-                    if 0 <= self.currentIndex() < self._source_model.rowCount():
-                        le.setText(self.itemText(self.currentIndex()))
-                        le.setCursorPosition(0)
+                if self._handle_search_key(event):
                     return True
         return super().eventFilter(obj, event)
 MOOD_OPTIONS: tuple[tuple[int, str], ...] = (
@@ -1199,10 +1276,12 @@ class DeviceAndEngineTab(QWidget):
         cap_grid = QGridLayout()
         cap_grid.setSpacing(6)
         self.backend_combo = QComboBox()
-        self.backend_combo.addItem("auto · 自动优先快捕 (雷电/MuMu)", "auto")
-        self.backend_combo.addItem("ldplayer · 雷电快捕 (PrintWindow)", "ldplayer")
-        self.backend_combo.addItem("mumu_ipc · MuMu快捕 (IPC DLL)", "mumu_ipc")
-        self.backend_combo.addItem("adb · 纯 ADB 截图 (抗RTSS黑屏)", "adb")
+        self.backend_combo.addItem("auto · 自动泛用快捕 (推荐)", "auto")
+        self.backend_combo.addItem("wgc · Windows 硬件抓窗 (WGC 通用)", "wgc")
+        self.backend_combo.addItem("ldopengl · 雷电原生 OpenGL 快捕", "ldopengl")
+        self.backend_combo.addItem("mumu_ipc · MuMu 原生 IPC 快捕", "mumu_ipc")
+        self.backend_combo.addItem("ldplayer · Win32 窗口抓帧 (GDI 兼容)", "ldplayer")
+        self.backend_combo.addItem("adb · 高速 ADB 截图 (全兼容保底)", "adb")
         _disable_wheel(self.backend_combo)
 
         self.scan_mode_combo = QComboBox()

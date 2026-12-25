@@ -122,10 +122,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             t0 = time.perf_counter()
             img = cap.grab()
             ms = round((time.perf_counter() - t0) * 1000, 1)
+            active = getattr(cap, "active_backend_name", cap.backend_name)
+            degraded = getattr(cap, "is_degraded", cap.last_used_fallback)
             _say(
-                f"Capture OK: backend={cap.backend_name}, fallback={cap.last_used_fallback}, "
+                f"Capture OK: backend={active}, requested={cap.backend_name}, "
+                f"degraded={degraded}, fallback={cap.last_used_fallback}, "
                 f"canvas={img.size[0]}x{img.size[1]}, time={ms}ms"
             )
+            probe_log = getattr(cap, "probe_log", None)
+            if probe_log:
+                _say(f"Probe trail: {' | '.join(probe_log)}")
     except (CaptureError, ValueError) as exc:
         _say(f"[FAIL] Capture failed: {exc}")
         return 1
@@ -513,7 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check emulator connection, capture backend, and 720x1280 frame")
     p_doc.add_argument("--device", default=None, help="Device id (e.g. ldplayer:0, mumu:0, adb:127.0.0.1:5555)")
     p_doc.add_argument("--serial", default=None, help="Explicit ADB serial")
-    p_doc.add_argument("--backend", default="auto", choices=("auto", "ldplayer", "mumu_ipc", "adb"))
+    p_doc.add_argument("--backend", default="auto", choices=("auto", "ldopengl", "wgc", "ldplayer", "mumu_ipc", "adb"))
     p_doc.add_argument("--no-sweep", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -521,7 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_grab.add_argument("-o", "--out", default="frame.png")
     p_grab.add_argument("--device", default=None)
     p_grab.add_argument("--serial", default=None)
-    p_grab.add_argument("--backend", default="auto", choices=("auto", "ldplayer", "mumu_ipc", "adb"))
+    p_grab.add_argument("--backend", default="auto", choices=("auto", "ldopengl", "wgc", "ldplayer", "mumu_ipc", "adb"))
     p_grab.add_argument("--no-sweep", action="store_true")
     p_grab.set_defaults(func=cmd_grab)
 
@@ -559,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--goal", default="cm_medium")
     p_scan.add_argument("--device", default=None)
     p_scan.add_argument("--serial", default=None)
-    p_scan.add_argument("--backend", default="auto", choices=("auto", "ldplayer", "mumu_ipc", "adb"))
+    p_scan.add_argument("--backend", default="auto", choices=("auto", "ldopengl", "wgc", "ldplayer", "mumu_ipc", "adb"))
     p_scan.add_argument("--settle-ms", type=int, default=350)
     p_scan.add_argument("--no-sweep", action="store_true")
     p_scan.set_defaults(func=cmd_scan_turn)

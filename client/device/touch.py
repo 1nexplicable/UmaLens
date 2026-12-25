@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from client.device.adb import find_adb
-from client.device.emulators import EmulatorDevice, resolve_mumu_ipc_dll
+from client.device.emulators import EmulatorDevice, resolve_mumu_connect_dirs, resolve_mumu_ipc_dll
 from client.paths import get_maatouch_path
 from client.vision.core.anchor_align import CANVAS_HEIGHT, CANVAS_WIDTH, ContentRect
 
@@ -646,6 +646,7 @@ class MuMuIpcTouch(FastTouchClient):
         owns_handle: bool = True,
         sleep_fn: Callable[[float], None] | None = None,
         register_atexit: bool = True,
+        connect_dirs: tuple[str, ...] | list[str] = (),
     ) -> None:
         super().__init__(register_atexit=register_atexit)
         self.install_dir = str(install_dir) if install_dir else ""
@@ -653,6 +654,16 @@ class MuMuIpcTouch(FastTouchClient):
         self.display_id = int(display_id)
         self.hold_ms = _clamp_int(hold_ms, 15, 30)
         self.dll_path: Path | None = Path(dll_path) if dll_path else resolve_mumu_ipc_dll(install_dir)
+        if connect_dirs:
+            raw_dirs = [str(d) for d in connect_dirs if d]
+        elif self.install_dir:
+            raw_dirs = list(resolve_mumu_connect_dirs(self.install_dir, dll_path=self.dll_path))
+        else:
+            raw_dirs = []
+        if self.install_dir and self.install_dir not in raw_dirs:
+            raw_dirs.insert(0, self.install_dir)
+        self.connect_dirs: tuple[str, ...] = tuple(dict.fromkeys(raw_dirs))
+        self.active_connect_dir: str = ""
 
         self._dll: Any | None = dll_handle_override
         self._owns_dll: bool = False
@@ -758,15 +769,32 @@ class MuMuIpcTouch(FastTouchClient):
             self._closed = False
             dll = self._ensure_dll()
             if self._handle <= 0:
-                if not self.install_dir:
-                    raise TouchError("MuMu install_dir is empty.")
-                handle = int(dll.nemu_connect(self.install_dir, self.instance_index))
-                if handle <= 0:
+                candidates: list[str] = []
+                if self.active_connect_dir:
+                    candidates.append(self.active_connect_dir)
+                for d in self.connect_dirs:
+                    if d not in candidates:
+                        candidates.append(d)
+                if not candidates:
+                    raise TouchError("MuMu install_dir / connect_dirs is empty.")
+                errors: list[str] = []
+                for cand in candidates:
+                    try:
+                        handle = int(dll.nemu_connect(cand, self.instance_index))
+                    except Exception as exc:
+                        errors.append(f"{cand!r}: {exc}")
+                        continue
+                    if handle > 0:
+                        self._handle = handle
+                        self.active_connect_dir = cand
+                        self._owns_handle = True
+                        break
+                    errors.append(f"{cand!r} -> {handle}")
+                if self._handle <= 0:
                     raise TouchError(
-                        f"nemu_connect({self.install_dir!r}, {self.instance_index}) returned {handle}."
+                        f"nemu_connect failed across {len(candidates)} candidate dir(s) "
+                        f"(idx={self.instance_index}): {'; '.join(errors)}."
                     )
-                self._handle = handle
-                self._owns_handle = True
             try:
                 self._query_display_size_and_check_orientation(dll, self._handle)
             except Exception:
@@ -832,7 +860,7 @@ def create_touch_client(
 ) -> FastTouchClient:
     """Create the fast read-only touch client for ``device`` (zero ``adb shell input tap``)."""
     mode = backend.strip().lower()
-    if mode not in ("auto", "ldplayer", "mumu_ipc", "maatouch", "adb"):
+    if mode not in ("auto", "ldopengl", "wgc", "ldplayer", "mumu_ipc", "maatouch", "adb"):
         raise ValueError(f"Unsupported touch backend {backend!r}.")
 
     use_mumu = (
@@ -847,6 +875,7 @@ def create_touch_client(
             dll_handle_override=mumu_dll_handle,
             existing_handle=mumu_handle,
             owns_handle=(mumu_handle <= 0),
+            connect_dirs=device.mumu_connect_dirs,
             **kwargs,
         )
 

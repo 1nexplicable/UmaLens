@@ -595,8 +595,8 @@ class _SequenceBackend(CaptureBackend):
 def test_capture_factory_no_silent_adb_fallback_on_main_paths() -> None:
     ld_dev = EmulatorDevice("ldplayer:0", "ldplayer", "LD", 0, "127.0.0.1:5555", "a", "720x1280", "", "", True, "device", top_hwnd=1, render_hwnd=2, recommended_backend="ldplayer")
     mumu_dev = EmulatorDevice("mumu:0", "mumu", "MuMu", 0, "127.0.0.1:16384", "b", "720x1280", "", "", True, "device", mumu_install_dir="C:/MuMu", mumu_ipc_dll="C:/MuMu/ipc.dll", recommended_backend="mumu_ipc")
-    ld_cap = create_capture_backend(ld_dev, backend="auto", adb_path="adb")
-    mumu_cap = create_capture_backend(mumu_dev, backend="auto", adb_path="adb")
+    ld_cap = create_capture_backend(ld_dev, backend="ldplayer", adb_path="adb", allow_adb_fallback=False)
+    mumu_cap = create_capture_backend(mumu_dev, backend="mumu_ipc", adb_path="adb", allow_adb_fallback=False)
     assert isinstance(ld_cap, LdPlayerCapture) and ld_cap.adb_fallback is None
     assert isinstance(mumu_cap, MuMuIpcCapture) and mumu_cap.adb_fallback is None
 
@@ -650,7 +650,7 @@ def test_persistent_capture_dual_fps_monotonic_seq_and_black_screen_heal() -> No
             with pytest.raises(CaptureError):
                 dead_sess.capture_now()
         assert errors_seen == []
-        with pytest.raises(CaptureError, match="已禁用低速 ADB 自动回退"):
+        with pytest.raises(CaptureError, match="自动重连/切换后仍未恢复"):
             dead_sess.capture_now()
         assert dead_backend.reconnect_calls == 1
         assert dead_sess.needs_window_restore is True
@@ -680,7 +680,7 @@ def test_persistent_capture_dual_fps_monotonic_seq_and_black_screen_heal() -> No
         with pytest.raises(CaptureError):
             err_sess.capture_now()
         assert err_list == []
-        with pytest.raises(CaptureError, match="已禁用低速 ADB 自动回退"):
+        with pytest.raises(CaptureError, match="自动重连/切换后仍未恢复"):
             err_sess.capture_now()
         assert len(err_list) == 1
     finally:
