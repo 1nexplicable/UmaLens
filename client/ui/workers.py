@@ -22,6 +22,11 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, Signal
 
+from client.core.diagnostic_logger import (
+    DiagnosticLogger,
+    build_turn_vision_summary,
+    summarize_parsed_frame,
+)
 from client.core.engine_client import EngineClient, EngineError, EngineProcessManager
 from client.core.fast_scanner import FastTurnScanner, call_parse_frame_with_overlay
 from client.core.state_tracker import RunState, ScanResult, StateTracker
@@ -313,12 +318,21 @@ def _run_formation_on_session(
     thumb_matcher: CardThumbMatcher | None = None,
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    diag_logger: DiagnosticLogger | None = None,
 ) -> FormationParseResult:
     rect_holder: list[ContentRect] = [session.last_rect or ContentRect.identity(720, 1280)]
+    captured_first = False
 
     def _grab():
+        nonlocal captured_first
         pkt = session.capture_now()
         rect_holder[0] = pkt.rect
+        if diag_logger is not None and not captured_first:
+            captured_first = True
+            try:
+                diag_logger.store_formation_frame(pkt.canvas)
+            except Exception:
+                pass
         return pkt.canvas
 
     tap_fn, long_press_fn = _make_scaled_touch_actions(touch, rect_holder) if allow_tap_detail else (None, None)
@@ -346,6 +360,7 @@ def scan_formation_task(
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     session_pool: DeviceSessionPool | None = None,
+    diag_logger: DiagnosticLogger | None = None,
 ) -> FormationParseResult:
     """Capture emulator '编成信息' modal using persistent capture/fast touch + AnchorAlign scaling."""
     if cancel_event is not None and cancel_event.is_set():
@@ -368,6 +383,7 @@ def scan_formation_task(
                 thumb_matcher=thumb_matcher,
                 cancel_event=cancel_event,
                 sleep_fn=sleep_fn,
+                diag_logger=diag_logger,
             )
     finally:
         if owns_pool:
@@ -435,14 +451,14 @@ def ensure_engine_health_task(
         return EngineStatusResult(status="offline", error=str(exc), base_url=manager.base_url)
 
 
-def _infer_current_state_locked(
+def _infer_current_state_with_request(
     tracker: StateTracker,
     tracker_lock: threading.RLock,
     goal: dict[str, Any],
     search_config: dict[str, Any],
     client: EngineClient | None,
     prefer_event: bool,
-) -> tuple[str, dict[str, Any] | None, str, RunState]:
+) -> tuple[str, dict[str, Any] | None, str, RunState, dict[str, Any] | None]:
     """Build payload & snapshot under ``tracker_lock``, keeping only HTTP I/O unlocked."""
     with tracker_lock:
         st = tracker.state
@@ -451,17 +467,17 @@ def _infer_current_state_locked(
             matched = ev.get("matched_event")
             opts = ev.get("options") or []
             if not matched and not opts:
-                return ("event", None, "识别到事件弹窗，但未识别到可用选项。", copy.deepcopy(st))
+                return ("event", None, "识别到事件弹窗，但未识别到可用选项。", copy.deepcopy(st), None)
             if client is None:
-                return ("event", None, "事件状态已识别，引擎离线。", copy.deepcopy(st))
+                return ("event", None, "事件状态已识别，引擎离线。", copy.deepcopy(st), None)
             try:
                 req = tracker.build_event_request(goal=goal, search_config=search_config)
             except ValueError as exc:
-                return ("event", None, str(exc), copy.deepcopy(st))
+                return ("event", None, str(exc), copy.deepcopy(st), None)
             mode = "event"
         else:
             if client is None:
-                return ("turn", None, "面板状态已同步，引擎离线（仅显示OCR解析结果）。", copy.deepcopy(st))
+                return ("turn", None, "面板状态已同步，引擎离线（仅显示OCR解析结果）。", copy.deepcopy(st), None)
             req = tracker.build_turn_request(goal=goal, search_config=search_config)
             mode = "turn"
 
@@ -473,7 +489,7 @@ def _infer_current_state_locked(
             resp = None
             err = str(exc)
         with tracker_lock:
-            return ("event", resp, err, copy.deepcopy(tracker.state))
+            return ("event", resp, err, copy.deepcopy(tracker.state), req)
 
     try:
         resp = client.infer_turn(req)
@@ -484,7 +500,79 @@ def _infer_current_state_locked(
     with tracker_lock:
         if resp is not None:
             tracker.record_inference_result(resp)
-        return ("turn", resp, err, copy.deepcopy(tracker.state))
+        return ("turn", resp, err, copy.deepcopy(tracker.state), req)
+
+
+def _infer_current_state_locked(
+    tracker: StateTracker,
+    tracker_lock: threading.RLock,
+    goal: dict[str, Any],
+    search_config: dict[str, Any],
+    client: EngineClient | None,
+    prefer_event: bool,
+) -> tuple[str, dict[str, Any] | None, str, RunState]:
+    mode, resp, err, snap, _req = _infer_current_state_with_request(
+        tracker=tracker,
+        tracker_lock=tracker_lock,
+        goal=goal,
+        search_config=search_config,
+        client=client,
+        prefer_event=prefer_event,
+    )
+    return (mode, resp, err, snap)
+
+
+def _safe_log_infer(
+    diag_logger: DiagnosticLogger | None,
+    *,
+    trigger: str,
+    capture_backend: str,
+    scan_mode: str,
+    use_core_vision: bool,
+    mode: str,
+    snap: RunState,
+    scan_res: ScanResult | None,
+    sweep_abort: str | None,
+    last_timeout_diag: str,
+    tab_summaries: dict[str, dict[str, Any]] | None,
+    req: dict[str, Any] | None,
+    resp: dict[str, Any] | None,
+    err: str,
+) -> None:
+    if diag_logger is None:
+        return
+    try:
+        scan_status = scan_res.status if scan_res is not None else "none"
+        eff_abort = sweep_abort if sweep_abort else (
+            scan_status if (scan_res is not None and scan_status != "ok") else None
+        )
+        scan_diag = {
+            "scanned_tabs": list(scan_res.scanned_tabs) if scan_res is not None else list(snap.scanned_tabs),
+            "sweep_abort": eff_abort,
+            "scan_status": scan_status,
+            "taps_performed": int(scan_res.taps_performed) if scan_res is not None else 0,
+            "last_timeout_diag": str(last_timeout_diag or ""),
+            "sync_status": str(snap.sync_status),
+            "turn_vision_summary": build_turn_vision_summary(tab_summaries, snap),
+        }
+        diag_logger.log_infer(
+            scenario=snap.scenario,
+            uma_id=snap.uma_id,
+            turn=snap.turn,
+            meta={
+                "trigger": trigger,
+                "capture_backend": str(capture_backend or ""),
+                "scan_mode": str(scan_mode or ""),
+                "use_core_vision": bool(use_core_vision),
+                "mode": str(mode),
+            },
+            scan_diag=scan_diag,
+            engine_request=req,
+            engine_response=resp,
+            error=err,
+        )
+    except Exception:
+        pass
 
 
 def describe_active_backends(
@@ -814,6 +902,7 @@ def scan_and_infer_task(
     use_core_vision: bool = True,
     core_pipeline: CoreVisionPipeline | None = None,
     watcher: Any | None = None,
+    diag_logger: DiagnosticLogger | None = None,
 ) -> InferOutcome:
     """Grab emulator screen (or safely fast-cycle unselected 5 tabs), parse, and infer."""
     owns_pool = session_pool is None
@@ -830,6 +919,8 @@ def scan_and_infer_task(
         session = pool.ensure_capture(device, capture_backend=capture_backend)
 
         last_timeout_diag = ""
+        last_sweep_abort: str | None = None
+        tab_summaries: dict[str, dict[str, Any]] = {}
         if scan_mode == "auto_5tab":
             touch: FastTouchClient | None = None
             try:
@@ -859,6 +950,15 @@ def scan_and_infer_task(
                 cancel_event=cancel_event,
             )
             last_timeout_diag = scanner.last_timeout_diag
+            last_sweep_abort = getattr(scanner, "last_sweep_abort", None)
+            tab_summaries = dict(getattr(scanner, "last_tab_summaries", None) or {})
+            if diag_logger is not None:
+                try:
+                    captured_frames = getattr(scanner, "last_captured_frames", None) or {}
+                    if captured_frames:
+                        diag_logger.store_training_frames(captured_frames, replace=True)
+                except Exception:
+                    pass
         else:
             with pool.scan_lock:
                 pkt = session.capture_now()
@@ -881,6 +981,16 @@ def scan_and_infer_task(
                         pages_seen=[parsed.page_type],
                         state=tracker.state,
                     )
+                    if parsed.page_type == "training":
+                        sel_tab = str(parsed.training.get("selected_training") or "unknown")
+                        tab_summaries[sel_tab] = summarize_parsed_frame(
+                            parsed, overlay=_overlay, scenario=tracker.state.scenario
+                        )
+                        if diag_logger is not None:
+                            try:
+                                diag_logger.store_training_frames({sel_tab: pkt.canvas}, replace=True)
+                            except Exception:
+                                pass
                 if watcher is not None:
                     watcher.sync_baseline(pkt)
 
@@ -901,6 +1011,7 @@ def scan_and_infer_task(
                     allow_tap_detail=tap_allowed and touch_fmt is not None,
                     cancel_event=cancel_event,
                     sleep_fn=sleep_fn,
+                    diag_logger=diag_logger,
                 )
             with tracker_lock:
                 snap = copy.deepcopy(tracker.state)
@@ -937,7 +1048,7 @@ def scan_and_infer_task(
         try:
             with tracker_lock:
                 prefer_event = scan_res.status == "aborted_on_event" or tracker.state.last_page == "event"
-            mode, resp, err, snap = _infer_current_state_locked(
+            mode, resp, err, snap, req = _infer_current_state_with_request(
                 tracker=tracker,
                 tracker_lock=tracker_lock,
                 goal=goal,
@@ -948,6 +1059,22 @@ def scan_and_infer_task(
             if scan_res.status == "aborted_tab_mismatch" and not err:
                 diag_part = f" [{last_timeout_diag}]" if last_timeout_diag else ""
                 err = f"部分训练页切换超时，已保留已扫数据并计算推荐{diag_part}（可重试读取）"
+            _safe_log_infer(
+                diag_logger,
+                trigger="f6_scan",
+                capture_backend=capture_backend,
+                scan_mode=scan_mode,
+                use_core_vision=use_core_vision,
+                mode=mode,
+                snap=snap,
+                scan_res=scan_res,
+                sweep_abort=last_sweep_abort,
+                last_timeout_diag=last_timeout_diag,
+                tab_summaries=tab_summaries,
+                req=req,
+                resp=resp,
+                err=err,
+            )
             return InferOutcome(
                 mode=mode,
                 state_snapshot=snap,
@@ -975,6 +1102,8 @@ def auto_watch_infer_task(
     use_core_vision: bool = True,
     core_pipeline: CoreVisionPipeline | None = None,
     turn_cache: AutoWatchTurnCache | None = None,
+    diag_logger: DiagnosticLogger | None = None,
+    capture_backend: str = "",
 ) -> InferOutcome:
     """Silently parse and infer a settled Auto-Watch frame without injecting any clicks."""
     if cancel_event is not None and cancel_event.is_set():
@@ -1075,15 +1204,44 @@ def auto_watch_infer_task(
             snap = copy.deepcopy(tracker.state)
         return InferOutcome(mode="none", state_snapshot=snap)
 
+    watch_tab_summaries: dict[str, dict[str, Any]] = {}
+    if page_type == "training":
+        sel_tab = str(parsed.training.get("selected_training") or "")
+        if sel_tab:
+            watch_tab_summaries[sel_tab] = summarize_parsed_frame(
+                parsed, overlay=_overlay, scenario=scenario
+            )
+            if diag_logger is not None:
+                try:
+                    diag_logger.store_training_frames({sel_tab: packet.canvas}, replace=False)
+                except Exception:
+                    pass
+
     client = EngineClient(engine_url) if engine_url else None
     try:
-        mode, resp, err, snap = _infer_current_state_locked(
+        mode, resp, err, snap, req = _infer_current_state_with_request(
             tracker=tracker,
             tracker_lock=tracker_lock,
             goal=goal,
             search_config=search_config,
             client=client,
             prefer_event=(page_type == "event"),
+        )
+        _safe_log_infer(
+            diag_logger,
+            trigger="auto_watch",
+            capture_backend=capture_backend,
+            scan_mode="auto_watch",
+            use_core_vision=use_core_vision,
+            mode=mode,
+            snap=snap,
+            scan_res=None,
+            sweep_abort=None,
+            last_timeout_diag="",
+            tab_summaries=watch_tab_summaries,
+            req=req,
+            resp=resp,
+            err=err,
         )
         return InferOutcome(
             mode=mode,
@@ -1106,6 +1264,11 @@ def reinfer_task(
     prefer_event: bool | None = None,
     state_overrides: dict[str, Any] | None = None,
     deck_config: dict[str, Any] | None = None,
+    diag_logger: DiagnosticLogger | None = None,
+    trigger: str = "manual_reinfer",
+    capture_backend: str = "",
+    scan_mode: str = "",
+    use_core_vision: bool = True,
 ) -> InferOutcome:
     """Apply optional manual overrides / deck preset and re-run engine inference without emulator I/O."""
     with tracker_lock:
@@ -1161,13 +1324,29 @@ def reinfer_task(
 
     client = EngineClient(engine_url) if engine_url else None
     try:
-        mode, resp, err, snap = _infer_current_state_locked(
+        mode, resp, err, snap, req = _infer_current_state_with_request(
             tracker=tracker,
             tracker_lock=tracker_lock,
             goal=goal,
             search_config=search_config,
             client=client,
             prefer_event=use_event,
+        )
+        _safe_log_infer(
+            diag_logger,
+            trigger=trigger,
+            capture_backend=capture_backend,
+            scan_mode=scan_mode,
+            use_core_vision=use_core_vision,
+            mode=mode,
+            snap=snap,
+            scan_res=None,
+            sweep_abort=None,
+            last_timeout_diag="",
+            tab_summaries=None,
+            req=req,
+            resp=resp,
+            err=err,
         )
         return InferOutcome(
             mode=mode,

@@ -36,6 +36,7 @@ from client.vision.ocr import OcrEngine
 from client.vision.portrait_matcher import PortraitMatcher
 from client.vision.scenarios import ScenarioVisionPlugin, get_scenario_plugin
 
+from .diagnostic_logger import summarize_parsed_frame
 from .state_tracker import ScanResult, StateTracker
 
 WATCHER_SIZE: tuple[int, int] = (180, 320)  # (width, height)
@@ -337,6 +338,9 @@ class FastTurnScanner:
         self._hud_boxes = build_hud_watcher_boxes(self.layout, size=WATCHER_SIZE)
         self.last_timeout_diag: str = ""
         self.last_scan_end_seq: int = 0
+        self.last_captured_frames: dict[str, Image.Image] = {}
+        self.last_tab_summaries: dict[str, dict[str, Any]] = {}
+        self.last_sweep_abort: str | None = None
         self._parse_fn = parse_fn
         self._classify_page_fn = classify_page_fn
         self._chevron_fn = chevron_fn or detect_tab_chevron_highlight
@@ -897,6 +901,7 @@ class FastTurnScanner:
         # Phase 3: Fast batch parsing of buffered frames.
         # Ensure at least one real TRAINING_NAMES tab (not "ss_match") is parsed full
         # before enabling skip_header / skip_stats / skip_turn_static on later tabs.
+        self.last_sweep_abort = sweep_abort
         if len(buffered_tabs & set(TRAINING_NAMES)) >= len(TRAINING_NAMES):
             self._clear_stale_tabs_for_fresh_sweep()
 
@@ -946,6 +951,12 @@ class FastTurnScanner:
                     self._clear_stale_tabs_for_fresh_sweep()
                 cleared_on_missing_turn = True
 
+            tab_key = str(parsed.training.get("selected_training") or exp_tab)
+            self.last_captured_frames[tab_key] = pkt.canvas
+            self.last_tab_summaries[tab_key] = summarize_parsed_frame(
+                parsed, overlay=larc_state, scenario=self.tracker.state.scenario
+            )
+
             self._ingest_with_overlay(parsed, larc_state)
             if not use_skip:
                 if scan_epoch is None:
@@ -967,6 +978,9 @@ class FastTurnScanner:
     ) -> ScanResult:
         """Scan up to all 5 training tabs using persistent burst capture and zero double-tap risk."""
         with self.scan_lock:
+            self.last_captured_frames = {}
+            self.last_tab_summaries = {}
+            self.last_sweep_abort = None
             try:
                 if cancel_event is not None and cancel_event.is_set():
                     return ScanResult("aborted_cancelled", list(self.tracker.state.scanned_tabs), 0, [], self.tracker.state)

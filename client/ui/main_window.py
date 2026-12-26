@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
 import re
+import subprocess
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from client.core.diagnostic_logger import DiagnosticLogger
 from client.core.engine_client import EngineProcessManager, resolve_engine_models
 from client.core.fast_scanner import FrameStabilityWatcher
 from client.core.presets import DeckSlotPreset, PresetStore, SessionConfig
@@ -329,6 +332,7 @@ class UmaOverlayWindow(QMainWindow):
         auto_start_engine: bool = True,
         auto_discover_devices: bool = True,
         ocr_engine: OcrEngine | None = None,
+        diag_logger: DiagnosticLogger | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -349,6 +353,12 @@ class UmaOverlayWindow(QMainWindow):
 
         self._ocr_engine = ocr_engine
         self._ocr_lock = threading.Lock()
+        if diag_logger is not None:
+            self.diag_logger = diag_logger
+        elif config_store is not None and getattr(config_store, "session_path", None) is not None:
+            self.diag_logger = DiagnosticLogger(logs_dir=Path(config_store.session_path).parent / "logs")
+        else:
+            self.diag_logger = DiagnosticLogger()
         self._tracker_lock = threading.RLock()
         self._session_pool = DeviceSessionPool()
         self._watcher: FrameStabilityWatcher | None = None
@@ -564,11 +574,12 @@ class UmaOverlayWindow(QMainWindow):
         self.zero_search_cb.setToolTip("仅用神经网络直出结果（0 次搜索），响应最快但精度略低于完整搜索")
         self.export_btn = QPushButton("导出技能 JSON")
         self.export_btn.setToolTip("将预计终局属性与 Pt 导出为 uma-skill-optimizer 格式并复制到剪贴板")
+        self.export_diag_btn = QPushButton("导出诊断包")
+        self.export_diag_btn.setToolTip("打包当前局诊断日志、脱敏配置与最近一次扫描截图 (.zip)，便于问题排查")
         opt_row.addWidget(profile_lbl)
         opt_row.addWidget(self.profile_combo)
         opt_row.addWidget(self.zero_search_cb)
         opt_row.addStretch(1)
-        opt_row.addWidget(self.export_btn)
         ctrl_lay.addLayout(opt_row)
 
         watch_row = QHBoxLayout()
@@ -588,6 +599,13 @@ class UmaOverlayWindow(QMainWindow):
         watch_row.addStretch(1)
         watch_row.addWidget(self.backend_friendly_badge)
         ctrl_lay.addLayout(watch_row)
+
+        export_row = QHBoxLayout()
+        export_row.setSpacing(6)
+        export_row.addStretch(1)
+        export_row.addWidget(self.export_btn)
+        export_row.addWidget(self.export_diag_btn)
+        ctrl_lay.addLayout(export_row)
         top_pane_lay.addWidget(ctrl_card)
 
         # 6) Collapsible Drawer Toggle + 3-Tab Drawer
@@ -618,6 +636,7 @@ class UmaOverlayWindow(QMainWindow):
         self.zero_search_cb.toggled.connect(self._on_quick_search_changed)
         self.auto_watch_cb.toggled.connect(self.set_auto_watch_enabled)
         self.export_btn.clicked.connect(lambda: self.export_skill_json(show_dialog=True))
+        self.export_diag_btn.clicked.connect(lambda: self.export_diagnostic_bundle(open_folder=True))
         self.drawer_toggle_btn.toggled.connect(self._on_drawer_toggled)
         self._watch_frame_ready.connect(self._handle_auto_watch_frame)
         self._watch_error_raised.connect(self._handle_auto_watch_error)
@@ -1156,6 +1175,7 @@ class UmaOverlayWindow(QMainWindow):
                 session_pool=self._session_pool,
                 use_core_vision=bool(settings.get("use_core_vision", True)),
                 watcher=active_watcher,
+                diag_logger=self.diag_logger,
             )
 
         self._submit_worker(
@@ -1195,6 +1215,7 @@ class UmaOverlayWindow(QMainWindow):
                 scenario=scen,
                 cancel_event=cancel_event,
                 session_pool=self._session_pool,
+                diag_logger=self.diag_logger,
             )
 
         self._submit_worker(
@@ -1321,6 +1342,8 @@ class UmaOverlayWindow(QMainWindow):
                 engine_url=engine_url,
                 cancel_event=cancel_event,
                 use_core_vision=bool(settings.get("use_core_vision", True)),
+                diag_logger=self.diag_logger,
+                capture_backend=settings["capture_backend"],
             )
 
         self._submit_worker(
@@ -1415,8 +1438,10 @@ class UmaOverlayWindow(QMainWindow):
             self.drawer_toggle_btn.setChecked(True)
         self.drawer.setCurrentIndex(1)
 
+        applied_to_config = False
         # Only auto-sync & persist when Uma and all 6 support cards matched cleanly.
         if result.uma_id is not None and result.matched_card_count == 6:
+            applied_to_config = True
             deck_data = self.drawer.deck_tab.collect_deck_and_uma()
             self.session_cfg.uma_id = deck_data["uma_id"]
             self.session_cfg.uma_stars = deck_data["uma_stars"]
@@ -1428,6 +1453,15 @@ class UmaOverlayWindow(QMainWindow):
                     preserve_prototypes=True,
                 )
             self.config_store.save_session_config(self.session_cfg)
+
+        try:
+            self.diag_logger.log_formation_scan(
+                scenario=str(self.scenario_combo.currentData() or self.session_cfg.scenario or "uaf"),
+                result=result,
+                applied_to_config=applied_to_config,
+            )
+        except Exception:
+            pass
 
         # Deck tab's formation_status_lbl already displays the exact result; avoid duplicating it in the top banner.
         self.hide_notice()
@@ -1451,9 +1485,11 @@ class UmaOverlayWindow(QMainWindow):
         state_overrides: dict[str, Any] | None = None,
         deck_config: dict[str, Any] | None = None,
         prefer_event: bool | None = None,
+        trigger: str = "manual_reinfer",
     ) -> None:
         goal = self.drawer.deck_tab.collect_goal_config()
         scfg = self._current_search_config()
+        settings = self.drawer.settings_tab.collect_settings()
         self.scan_btn.setEnabled(False)
         self.reinfer_btn.setEnabled(False)
         self._submit_worker(
@@ -1466,6 +1502,11 @@ class UmaOverlayWindow(QMainWindow):
             prefer_event=prefer_event,
             state_overrides=state_overrides,
             deck_config=deck_config,
+            diag_logger=self.diag_logger,
+            trigger=trigger,
+            capture_backend=settings["capture_backend"],
+            scan_mode=settings["scan_mode"],
+            use_core_vision=bool(settings.get("use_core_vision", True)),
             lane="infer",
             on_success=self._on_reinfer_finished,
             on_error=self._on_reinfer_failed,
@@ -1733,6 +1774,16 @@ class UmaOverlayWindow(QMainWindow):
         if self._watcher is not None:
             self._watcher.set_layout(load_layout_for_scenario(scen))
         self.session_cfg.scenario = scen
+        try:
+            self.diag_logger.log_manual_override(
+                scenario=scen,
+                source="scenario_changed",
+                overrides={"scenario": scen},
+                uma_id=self.tracker.state.uma_id,
+                turn=self.tracker.state.turn,
+            )
+        except Exception:
+            pass
         self.trigger_reinfer()
 
     def _on_quick_search_changed(self) -> None:
@@ -1741,6 +1792,16 @@ class UmaOverlayWindow(QMainWindow):
         self.trigger_reinfer()
 
     def _on_manual_apply(self, overrides: dict[str, Any]) -> None:
+        try:
+            self.diag_logger.log_manual_override(
+                scenario=self.tracker.state.scenario,
+                source="manual_apply",
+                overrides=overrides,
+                uma_id=self.tracker.state.uma_id,
+                turn=self.tracker.state.turn,
+            )
+        except Exception:
+            pass
         self.trigger_reinfer(state_overrides=overrides, prefer_event=False)
 
     def _on_friend_state_changed(self, friend_stage: int, friend_outing_step: int) -> None:
@@ -1749,11 +1810,22 @@ class UmaOverlayWindow(QMainWindow):
                 friend_stage=int(friend_stage),
                 friend_outing_step=int(friend_outing_step),
             )
+        overrides = {
+            "friend_stage": int(friend_stage),
+            "friend_outing_step": int(friend_outing_step),
+        }
+        try:
+            self.diag_logger.log_manual_override(
+                scenario=self.tracker.state.scenario,
+                source="friend_state_changed",
+                overrides=overrides,
+                uma_id=self.tracker.state.uma_id,
+                turn=self.tracker.state.turn,
+            )
+        except Exception:
+            pass
         self.trigger_reinfer(
-            state_overrides={
-                "friend_stage": int(friend_stage),
-                "friend_outing_step": int(friend_outing_step),
-            },
+            state_overrides=overrides,
             prefer_event=False,
         )
 
@@ -1769,15 +1841,33 @@ class UmaOverlayWindow(QMainWindow):
         if deck_data.get("active_preset_name"):
             self.session_cfg.active_preset_name = deck_data["active_preset_name"]
         self.config_store.save_session_config(self.session_cfg)
+        scen = str(self.scenario_combo.currentData() or "uaf")
+        try:
+            self.diag_logger.log_deck_apply(
+                scenario=scen,
+                uma_id=int(deck_data["uma_id"]),
+                uma_stars=int(deck_data["uma_stars"]),
+                goal_key=str(deck_data["goal_key"]),
+                course=str(deck_data["course"]),
+                active_preset_name=str(deck_data.get("active_preset_name") or ""),
+                old_card_ids=old_ids,
+                new_cards=list(deck_data["cards"]),
+                turn=self.tracker.state.turn,
+            )
+        except Exception:
+            pass
         if old_ids and set(old_ids) != set(new_ids):
             self.show_notice("卡组已更新并保存；如已在训练回合，建议重按 F6 刷新当前站位。", warn=False)
-        self.trigger_reinfer(deck_config={
-            "scenario": str(self.scenario_combo.currentData() or "uaf"),
-            "uma_id": deck_data["uma_id"],
-            "uma_stars": deck_data["uma_stars"],
-            "cards": deck_data["cards"],
-            "preserve_prototypes": True,
-        })
+        self.trigger_reinfer(
+            deck_config={
+                "scenario": scen,
+                "uma_id": deck_data["uma_id"],
+                "uma_stars": deck_data["uma_stars"],
+                "cards": deck_data["cards"],
+                "preserve_prototypes": True,
+            },
+            trigger="deck_apply",
+        )
 
     def _on_settings_saved(self, settings: dict[str, Any]) -> None:
         backend_changed = settings["capture_backend"] != self.session_cfg.capture_backend
@@ -1860,6 +1950,33 @@ class UmaOverlayWindow(QMainWindow):
 
         self.show_notice("已复制技能规划 JSON 到剪贴板。", warn=False)
         return None
+
+    def export_diagnostic_bundle(
+        self,
+        out_path: str | Path | None = None,
+        open_folder: bool = True,
+    ) -> Path | None:
+        """Export current run JSONL, sanitized session snapshot, and in-memory scan frames as a ``.zip``."""
+        try:
+            with self._tracker_lock:
+                state_snapshot = copy.deepcopy(self.tracker.state)
+            zip_path = self.diag_logger.export_diagnostic_bundle(
+                self.session_cfg,
+                state_snapshot=state_snapshot,
+                out_path=out_path,
+            )
+            size_b = zip_path.stat().st_size
+            size_txt = f"{size_b / (1024 * 1024):.2f} MB" if size_b >= 1024 * 1024 else f"{size_b / 1024:.1f} KB"
+            if open_folder and os.name == "nt":
+                try:
+                    subprocess.Popen(["explorer", f"/select,{zip_path.resolve()}"])
+                except Exception:
+                    pass
+            self.show_notice(f"已导出诊断包：{zip_path.name} ({size_txt})", warn=False)
+            return zip_path
+        except Exception as exc:
+            self.show_notice(f"导出诊断包失败：{exc}", warn=True)
+            return None
 
     # ── Clean Shutdown ─────────────────────────────────────────────────────────────────────────
 
