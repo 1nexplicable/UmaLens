@@ -153,11 +153,27 @@ inline void apply_common_state_from_json(
             state.persons[i].chain_step = static_cast<int8_t>(deck[i].value("chain_step", 0));
         }
     }
+    if (st.contains("consecutive_races") && st["consecutive_races"].is_number_integer()) {
+        state.consecutive_races = static_cast<int8_t>(
+            std::clamp(st["consecutive_races"].get<int>(), 0, 10));
+    }
     if (friend_card_idx >= 0 && friend_card_idx < 6) {
-        if (st.value("friend_outing_unlocked", false)) {
-            state.persons[friend_card_idx].friend_stage = 2;
+        int friend_stage = static_cast<int>(state.persons[friend_card_idx].friend_stage);
+        if (st.contains("friend_stage") && st["friend_stage"].is_number_integer()) {
+            friend_stage = std::clamp(st["friend_stage"].get<int>(), 0, 2);
         }
-        state.friend_outing_used = static_cast<int8_t>(st.value("friend_outing_step", 0));
+        if (st.contains("friend_outing_unlocked") && st["friend_outing_unlocked"].is_boolean() &&
+            st["friend_outing_unlocked"].get<bool>()) {
+            friend_stage = std::max(friend_stage, 2);
+        }
+        const int outing_step = (st.contains("friend_outing_step") && st["friend_outing_step"].is_number_integer())
+            ? std::clamp(st["friend_outing_step"].get<int>(), 0, 5)
+            : std::clamp(static_cast<int>(state.friend_outing_used), 0, 5);
+        if (outing_step > 0) {
+            friend_stage = std::max(friend_stage, 2);
+        }
+        state.persons[friend_card_idx].friend_stage = static_cast<int8_t>(friend_stage);
+        state.friend_outing_used = static_cast<int8_t>(outing_step);
     }
     if (st.contains("training_distribution") && st["training_distribution"].is_object()) {
         static constexpr const char* kTrainKeys[5] = {"speed", "stamina", "power", "guts", "wit"};

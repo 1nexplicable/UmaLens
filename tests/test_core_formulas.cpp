@@ -3,6 +3,7 @@
 #include "uma/core/calibrator.hpp"
 #include "uma/core/core_rules.hpp"
 #include "uma/core/database.hpp"
+#include "uma/core/json_helpers.hpp"
 #include "uma/core/rng.hpp"
 #include "uma/core/scenario_concept.hpp"
 #include "uma/core/support_card_effect.hpp"
@@ -2711,6 +2712,570 @@ UMA_TEST(UafConsultCostRemBeforeAndHeatTiming) {
         HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_ALL_R}, goal, db) -
         HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_TRAIN_SPD, UAF_XT_NONE}, goal, db);
     EXPECT_GT(red_heat_diff, no_heat_diff + 200.0);
+}
+
+// 37. V012JsonFriendStageAndConsecutiveRaces
+UMA_TEST(V012JsonFriendStageAndConsecutiveRaces) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState e;
+    GoalConfig goal;
+
+    // stage=0, unlocked=false, step=0
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["friend_stage"] = 0;
+        req["state"]["friend_outing_unlocked"] = false;
+        req["state"]["friend_outing_step"] = 0;
+        req["state"]["consecutive_races"] = 3;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 0);
+        EXPECT_EQ(s.friend_outing_used, 0);
+        EXPECT_EQ(s.consecutive_races, 3);
+    }
+
+    // stage=1 explicitly preserved & encoded into NN tokens
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["friend_stage"] = 1;
+        req["state"]["friend_outing_unlocked"] = false;
+        req["state"]["friend_outing_step"] = 0;
+        req["state"]["consecutive_races"] = 15;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 1);
+        EXPECT_EQ(s.friend_outing_used, 0);
+        EXPECT_EQ(s.consecutive_races, 10);
+
+        std::array<float, kUafInputFloats> tokens{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        EXPECT_NEAR(tokens[45], 1.0f / 3.0f, 1e-5);
+        EXPECT_NEAR(tokens[(1 + e.ryoka_card_idx) * kUafTokenDim + 30], 1.0f / 3.0f, 1e-5);
+    }
+
+    // outing_step > 0 promotes stage >= 2 and clamps to 5
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["friend_stage"] = 1;
+        req["state"]["friend_outing_unlocked"] = false;
+        req["state"]["friend_outing_step"] = 2;
+        req["state"]["consecutive_races"] = -4;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 2);
+        EXPECT_EQ(s.friend_outing_used, 2);
+        EXPECT_EQ(s.consecutive_races, 0);
+
+        req["state"]["friend_stage"] = 0;
+        req["state"]["friend_outing_step"] = 9;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 2);
+        EXPECT_EQ(s.friend_outing_used, 5);
+    }
+
+    // Legacy friend_outing_unlocked=true promotes stage >= 2 even with friend_stage=0 or omitted
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["friend_stage"] = 0;
+        req["state"]["friend_outing_unlocked"] = true;
+        req["state"]["friend_outing_step"] = 0;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 2);
+        EXPECT_EQ(s.friend_outing_used, 0);
+
+        req["state"].erase("friend_stage");
+        req["state"]["friend_outing_step"] = 3;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 2);
+        EXPECT_EQ(s.friend_outing_used, 3);
+    }
+
+    // friend_stage clamping [0, 2] and consecutive_races without friend card
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["friend_stage"] = 5;
+        req["state"]["friend_outing_unlocked"] = false;
+        req["state"]["friend_outing_step"] = -2;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 2);
+        EXPECT_EQ(s.friend_outing_used, 0);
+
+        req["state"]["friend_stage"] = -1;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[e.ryoka_card_idx].friend_stage, 0);
+
+        BaseState plain;
+        nlohmann::json st = {{"turn", 10}, {"consecutive_races", 2}};
+        json_helpers::apply_common_state_from_json(st, plain, -1);
+        EXPECT_EQ(plain.consecutive_races, 2);
+    }
+}
+
+// 38. V012ObservedTrainDeltasAndRainbows
+UMA_TEST(V012ObservedTrainDeltasAndRainbows) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState e;
+    GoalConfig goal;
+
+    auto empty_dist = []() {
+        return nlohmann::json{
+            {"speed", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"power", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"guts", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+            {"wit", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+        };
+    };
+
+    // 1) Below 1200, crossing 1200, above 1200, clamp 200, negative clamp 0, and STAT_PT unchanged
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["stats"] = {1000, 1190, 1300, 1350, 1200};
+        req["state"]["training_distribution"] = empty_dist();
+        req["state"]["observed_train_deltas"] = {
+            {"speed", {42, 25, 30, 120, -5, 37}}
+        };
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        // speed: 1000 + 42 = 1042 -> 42
+        EXPECT_EQ(s.train_value[0][0], 42);
+        // stamina: 1190 -> 1215 raw (1230 internal) -> 40
+        EXPECT_EQ(s.train_value[0][1], 40);
+        // power: 1300 raw (1400 int) -> 1330 raw (1460 int) -> 60
+        EXPECT_EQ(s.train_value[0][2], 60);
+        // guts: 1350 raw + 120 raw -> 240 internal clamped to 200
+        EXPECT_EQ(s.train_value[0][3], 200);
+        // wit: negative delta clamped to 0
+        EXPECT_EQ(s.train_value[0][4], 0);
+        // skill_pt unchanged
+        EXPECT_EQ(s.train_value[0][5], 37);
+        for (int k = 0; k < 6; ++k) {
+            EXPECT_LE(e.train_value_lower[0][k], s.train_value[0][k]);
+        }
+    }
+
+    // 2) observed_train_rainbows recomputes train_level_gain without mutating card bond
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 20;
+        req["state"]["deck"] = {
+            {{"card_id", 30161}, {"lb", 4}, {"bond", 60}},
+            {{"card_id", 30043}, {"lb", 4}, {"bond", 60}},
+            {{"card_id", 30101}, {"lb", 4}, {"bond", 60}},
+            {{"card_id", 30188}, {"lb", 4}, {"bond", 60}},
+            {{"card_id", 30145}, {"lb", 4}, {"bond", 60}},
+            {{"card_id", 30141}, {"lb", 4}, {"bond", 60}}
+        };
+        auto td = empty_dist();
+        td["speed"]["cards"] = {2};  // 30101 speed card at bond 60 (<80)
+        req["state"]["training_distribution"] = td;
+        req["state"]["scenario_extra"]["last_turn_not_train"] = false;
+        req["state"].erase("observed_train_deltas");
+        req["state"].erase("observed_train_rainbows");
+
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        const int link_spd = ((e.link_card_mask & (1u << 2)) != 0) ? 1 : 0;
+        const int expected_base_no_sh = db.uaf.base_level_gain + db.uaf.card_num_level_bonus[1] + link_spd;
+        EXPECT_EQ(s.train_shining_num[0], 0);
+        EXPECT_EQ(e.train_level_gain[0], expected_base_no_sh);
+
+        req["state"]["observed_train_rainbows"] = {{"speed", 1}, {"guts", 2}};
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        const int expected_spd_sh =
+            (db.uaf.base_level_gain + db.uaf.card_num_level_bonus[1]) * db.uaf.shining_level_gain_mult + link_spd;
+        const int expected_guts_sh =
+            (db.uaf.base_level_gain + db.uaf.card_num_level_bonus[2]) * db.uaf.shining_level_gain_mult;
+        EXPECT_EQ(s.train_shining_num[0], 1);
+        EXPECT_EQ(e.train_level_gain[0], expected_spd_sh);
+        EXPECT_EQ(s.train_shining_num[3], 2);
+        EXPECT_EQ(e.train_level_gain[3], expected_guts_sh);
+        EXPECT_EQ(s.persons[2].bond, 60);  // Future-turn bond untouched
+
+        std::array<float, kUafInputFloats> tokens{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        EXPECT_NEAR(tokens[7 * kUafTokenDim + 7], static_cast<float>(expected_spd_sh) / 16.0f, 1e-5);
+        EXPECT_NEAR(tokens[7 * kUafTokenDim + 16], 1.0f / 5.0f, 1e-5);
+
+        // With last_turn_not_train=true, bonus is preserved on recompute
+        req["state"]["scenario_extra"]["last_turn_not_train"] = true;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(e.train_level_gain[0], expected_spd_sh + db.uaf.non_train_prev_turn_level_bonus);
+
+        // Lower observed rainbow count never downgrades simulator shining count
+        req["state"]["deck"][2]["bond"] = 90;
+        req["state"]["observed_train_rainbows"] = {{"speed", 0}};
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.train_shining_num[0], 1);
+        EXPECT_EQ(e.train_level_gain[0], expected_spd_sh + db.uaf.non_train_prev_turn_level_bonus);
+    }
+}
+
+// 39. V012WinHistoryMaskInference
+UMA_TEST(V012WinHistoryMaskInference) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState e;
+
+    auto make_levels = [](int lv) {
+        return nlohmann::json{
+            {"blue", {lv, lv, lv, lv, lv}},
+            {"red", {lv, lv, lv, lv, lv}},
+            {"yellow", {lv, lv, lv, lv, lv}}
+        };
+    };
+
+    // turn=23 (comp 0 not finished yet): omitted win_history_mask remains 0
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 23;
+        req["state"]["scenario_extra"]["uaf_levels"] = make_levels(12);
+        req["state"]["scenario_extra"].erase("win_history_mask");
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(e.win_history_mask[0], 0);
+        EXPECT_EQ(e.scenario_training_bonus, 0);
+    }
+
+    // turn=24 with 14/15 meeting req 10 (yellow wit = 9): infers comp 0 only
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 24;
+        auto ul = make_levels(12);
+        ul["yellow"][4] = 9;
+        req["state"]["scenario_extra"]["uaf_levels"] = ul;
+        req["state"]["scenario_extra"].erase("win_history_mask");
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        const uint16_t expected_comp0 = static_cast<uint16_t>(((1u << 15) - 1u) & ~(1u << 14));
+        EXPECT_EQ(e.win_history_mask[0], expected_comp0);
+        EXPECT_EQ(e.win_history_mask[1], 0);
+        EXPECT_EQ(e.color_win_count[UAF_BLUE], 5);
+        EXPECT_EQ(e.color_win_count[UAF_RED], 5);
+        EXPECT_EQ(e.color_win_count[UAF_YELLOW], 4);
+        EXPECT_EQ(e.scenario_training_bonus, 7);  // 3 + 3 + 1
+    }
+
+    // turn=36 with all levels 25: omitted and null both infer comps 0 & 1
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 36;
+        req["state"]["scenario_extra"]["uaf_levels"] = make_levels(25);
+        req["state"]["scenario_extra"].erase("win_history_mask");
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(e.win_history_mask[0], static_cast<uint16_t>((1u << 15) - 1u));
+        EXPECT_EQ(e.win_history_mask[1], static_cast<uint16_t>((1u << 15) - 1u));
+        EXPECT_EQ(e.win_history_mask[2], 0);
+        EXPECT_EQ(e.color_win_count[UAF_BLUE], 10);
+        EXPECT_EQ(e.scenario_training_bonus, 21);  // 7 * 3
+
+        req["state"]["scenario_extra"]["win_history_mask"] = nullptr;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(e.win_history_mask[0], static_cast<uint16_t>((1u << 15) - 1u));
+        EXPECT_EQ(e.win_history_mask[1], static_cast<uint16_t>((1u << 15) - 1u));
+    }
+
+    // turn=36 with explicit win_history_mask [0,0,0,0,0]: respected, NOT overwritten
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 36;
+        req["state"]["scenario_extra"]["uaf_levels"] = make_levels(25);
+        req["state"]["scenario_extra"]["win_history_mask"] = {0, 0, 0, 0, 0};
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(e.win_history_mask[0], 0);
+        EXPECT_EQ(e.win_history_mask[1], 0);
+        EXPECT_EQ(e.scenario_training_bonus, 0);
+    }
+}
+
+// 40. V020Stage2AHeuristicRaceAndFeatures
+UMA_TEST(V020Stage2AHeuristicRaceAndFeatures) {
+    const auto& db = get_db();
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+    const GoalConfig goal;
+
+    // 1) non_train_bonus not duplicated & waste_penalty applied (keeping low-energy rest / infirmary escapes)
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(202601);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = 20;
+        s.mandatory_race_mask = {0, 0};
+        s.fans = 50000;
+        s.mood = 4;
+        s.energy = 55;
+        const double rem = static_cast<double>(s.total_turns - s.turn) / static_cast<double>(s.total_turns);
+        const int ridx = db.best_race_index_at_turn(s.turn, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+        EXPECT_GE(ridx, 0);
+        const Action race_act{ACT_RACE, static_cast<int16_t>(ridx)};
+
+        e.last_turn_not_train = false;
+        const double race_f = HeuristicPolicy<UafScenario>::score_action(s, e, race_act, goal, db);
+        const double rest_f = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_REST, 0}, goal, db);
+        e.last_turn_not_train = true;
+        const double race_t = HeuristicPolicy<UafScenario>::score_action(s, e, race_act, goal, db);
+        const double rest_t = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_REST, 0}, goal, db);
+        EXPECT_NEAR(race_f - race_t, 2.0 * 90.0 * rem + 30.0, 1e-5);
+        EXPECT_NEAR(rest_f - rest_t, 2.0 * 90.0 * rem + 30.0, 1e-5);
+
+        // Low-energy rest escape hatch (energy < 35): loses duplicate bonus, NO extra waste penalty
+        s.energy = 20;
+        e.last_turn_not_train = false;
+        const double rest_low_f = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_REST, 0}, goal, db);
+        e.last_turn_not_train = true;
+        const double rest_low_t = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_REST, 0}, goal, db);
+        EXPECT_NEAR(rest_low_f - rest_low_t, 90.0 * rem, 1e-5);
+
+        // Sick infirmary escape hatch: loses duplicate bonus, NO extra waste penalty
+        s.energy = 60;
+        s.statuses = STATUS_NIGHT_OWL;
+        e.last_turn_not_train = false;
+        const double inf_f = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_INFIRMARY, 0}, goal, db);
+        e.last_turn_not_train = true;
+        const double inf_t = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_INFIRMARY, 0}, goal, db);
+        EXPECT_NEAR(inf_f - inf_t, 90.0 * rem, 1e-5);
+    }
+
+    // 2) Optional race energy gate, fan threshold & distance aptitude filtering
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(202602);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        // Special Week: short=F, mile=C, medium=A, long=A -> mask = 0b1100
+        EXPECT_EQ(s.distance_apt_mask, static_cast<uint8_t>(0b1100));
+
+        s.turn = 20;
+        s.mandatory_race_mask = {0, 0};
+        s.fans = 50000;
+        s.energy = 10;
+        UafScenario::ActionList legal;
+        UafScenario::legal_actions(s, e, db, legal);
+        bool has_race_low = false;
+        for (std::size_t i = 0; i < legal.size(); ++i) {
+            if (legal[i].kind == ACT_RACE) has_race_low = true;
+        }
+        EXPECT_TRUE(!has_race_low);
+        const int ridx_med = db.best_race_index_at_turn(20, 50000, false, s.distance_apt_mask);
+        EXPECT_GE(ridx_med, 0);
+        EXPECT_GT(db.races[ridx_med].distance_m, 1800);
+        EXPECT_NEAR(HeuristicPolicy<UafScenario>::score_action(
+            s, e, Action{ACT_RACE, static_cast<int16_t>(ridx_med)}, goal, db), -300.0, 1e-5);
+
+        s.energy = 15;
+        UafScenario::legal_actions(s, e, db, legal);
+        bool has_race_15 = false;
+        for (std::size_t i = 0; i < legal.size(); ++i) {
+            if (legal[i].kind == ACT_RACE) has_race_15 = true;
+        }
+        EXPECT_TRUE(has_race_15);
+
+        // Fan threshold enforcement (sentinel fans==1 preserved; fans==0 blocked; fans==500 skips G1)
+        const int r_sent = db.best_race_index_at_turn(22, 1, false);
+        const int r_zero = db.best_race_index_at_turn(22, 0, false);
+        const int r_500 = db.best_race_index_at_turn(22, 500, false);
+        const int r_5k = db.best_race_index_at_turn(22, 5000, false);
+        EXPECT_GE(r_sent, 0);
+        EXPECT_EQ(r_zero, -1);
+        EXPECT_GE(r_500, 0);
+        EXPECT_LE(db.races[r_500].need_fan_count, 500);
+        EXPECT_NE(db.races[r_500].grade_name, std::string("G1"));
+        EXPECT_GE(r_5k, 0);
+        EXPECT_EQ(db.races[r_5k].grade_name, std::string("G1"));
+
+        // Direct step() with insufficient energy applies mood penalty (defense in depth)
+        int mood_low_sum = 0;
+        int mood_ok_sum = 0;
+        for (int k = 0; k < 30; ++k) {
+            BaseState sl = s;
+            UafExtraState el = e;
+            sl.energy = 5;
+            sl.mood = 4;
+            sl.consecutive_races = 0;
+            Rng r1(202700ULL + k);
+            UafScenario::step(sl, el, Action{ACT_RACE, static_cast<int16_t>(ridx_med)}, db, r1);
+            mood_low_sum += sl.mood;
+
+            BaseState so = s;
+            UafExtraState eo = e;
+            so.energy = 50;
+            so.mood = 4;
+            so.consecutive_races = 0;
+            Rng r2(202700ULL + k);
+            UafScenario::step(so, eo, Action{ACT_RACE, static_cast<int16_t>(ridx_med)}, db, r2);
+            mood_ok_sum += so.mood;
+        }
+        EXPECT_LT(mood_low_sum, mood_ok_sum - 15);
+    }
+
+    // 3) Ryoka outing: no phantom Lv60 bonus on T60..71 & full-energy max-mood guard
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(202603);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.persons[e.ryoka_card_idx].friend_stage = 2;
+        s.friend_outing_used = 0;
+        s.turn = 65;
+        s.mandatory_race_mask = {0, 0};
+        s.mood = 5;
+        s.energy = 60;
+        s.max_energy = 100;
+        for (auto& row : e.sport_levels) row.fill(50);
+        const double sc_50 = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_OUTING, 0}, goal, db);
+        for (auto& row : e.sport_levels) row.fill(65);
+        const double sc_65 = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_OUTING, 0}, goal, db);
+        EXPECT_NEAR(sc_50, sc_65, 1e-6);  // No Lv60 phantom bonus!
+
+        // Full energy + max mood guard drops Ryoka outing sharply
+        s.energy = 95;
+        const double sc_full = HeuristicPolicy<UafScenario>::score_action(s, e, Action{ACT_OUTING, 0}, goal, db);
+        EXPECT_LT(sc_full, sc_65 - 150.0);
+    }
+
+    // 4) Feature encoding: Facility Tokens 7..11 tok[18] carries consecutive_races_norm while tok[32..34] keep gap
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(202604);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = 20;
+        e.turn_colors = {UAF_BLUE, UAF_RED, UAF_YELLOW, UAF_BLUE, UAF_RED};
+        e.sport_levels[UAF_BLUE] = {5, 10, 15, 20, 25};
+        UafScenario::calculate_training(s, e, db);
+
+        std::array<float, kUafInputFloats> tokens{};
+        s.consecutive_races = 0;
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        for (int t = 0; t < 5; ++t) {
+            const std::size_t base = static_cast<std::size_t>(7 + t) * kUafTokenDim;
+            EXPECT_NEAR(tokens[base + 18], 0.0f, 1e-6);
+        }
+        // Turn 20 -> next comp turn 23, req_lv=10; blue spd=5 -> gap=(10-5)/50=0.10
+        EXPECT_NEAR(tokens[7 * kUafTokenDim + 32 + UAF_BLUE], 5.0f / 50.0f, 1e-5);
+
+        s.consecutive_races = 2;
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        for (int t = 0; t < 5; ++t) {
+            const std::size_t base = static_cast<std::size_t>(7 + t) * kUafTokenDim;
+            EXPECT_NEAR(tokens[base + 18], 0.5f, 1e-6);
+        }
+
+        s.consecutive_races = 6;
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        EXPECT_NEAR(tokens[7 * kUafTokenDim + 18], 1.0f, 1e-6);
+    }
+}
+
+// 41. PlanAFanEstimationFromSentinel
+UMA_TEST(PlanAFanEstimationFromSentinel) {
+    const auto& db = get_db();
+    BaseState s;
+    UafExtraState e;
+    GoalConfig goal;
+
+    auto make_req = [](int uma_id, int turn, int fans, bool include_fans = true) {
+        auto req = make_sample_uaf_turn_req();
+        req["uma"]["uma_id"] = uma_id;
+        req["state"]["turn"] = turn;
+        req["state"]["energy"] = 80;
+        if (include_fans) {
+            req["state"]["fans"] = fans;
+        } else {
+            req["state"].erase("fans");
+        }
+        return req;
+    };
+
+    // 1) Explicit fans==0 stays 0 and blocks optional races; explicit fans==50000 stays untouched
+    {
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 36, 0), db, s, e));
+        EXPECT_EQ(s.fans, 0);
+        EXPECT_EQ(db.best_race_index_at_turn(36, s.fans, s.is_dirt_uma, s.distance_apt_mask), -1);
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 36, 50000), db, s, e));
+        EXPECT_EQ(s.fans, 50000);
+    }
+
+    // 2) Sentinel fans==1 (and omitted fans) for Oguri Cap 100601 (turf, mand=[11,32,45,47,67,71], URA=[73,75,77])
+    {
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 10, 1), db, s, e));
+        EXPECT_EQ(s.fans, 1);
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 11, 1), db, s, e));
+        EXPECT_EQ(s.fans, 1);
+
+        const int expected_per_career = static_cast<int>(std::floor((1.0 + 0.01 * s.fan_bonus_sum) * 5000.0));
+        const int expected_per_finale = static_cast<int>(std::floor((1.0 + 0.01 * s.fan_bonus_sum) * 10000.0));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 12, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(5000, 1 + expected_per_career));
+        const int fans_t12 = s.fans;
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 12, 1, false), db, s, e));
+        EXPECT_EQ(s.fans, fans_t12);
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 23, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(5000, 1 + expected_per_career));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 36, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(25000, 1 + 2 * expected_per_career));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 50, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(db.constants.valentine_fans_turf, 1 + 4 * expected_per_career));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 54, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(db.constants.fan_fest_fans_turf, 1 + 4 * expected_per_career));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 71, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(db.constants.christmas_fans_turf, 1 + 5 * expected_per_career));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 76, 1), db, s, e));
+        EXPECT_EQ(s.fans, std::max(db.constants.christmas_fans_turf, 1 + 6 * expected_per_career + 2 * expected_per_finale));
+
+        std::array<float, kUafInputFloats> tokens{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        EXPECT_NEAR(tokens[10], std::min(1.0f, static_cast<float>(s.fans) / 300000.0f), 1e-5);
+    }
+
+    // 3) Dirt uma Haru Urara 105201 (mand=[11,49,51,62,68,71]) uses dirt stage floors
+    {
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(105201, 36, 1), db, s, e));
+        EXPECT_TRUE(s.is_dirt_uma);
+        EXPECT_EQ(s.fans, 12000);
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(105201, 50, 1), db, s, e));
+        EXPECT_EQ(s.fans, db.constants.valentine_fans_dirt);
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(105201, 54, 1), db, s, e));
+        EXPECT_EQ(s.fans, db.constants.fan_fest_fans_dirt);
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(105201, 71, 1), db, s, e));
+        EXPECT_EQ(s.fans, db.constants.christmas_fans_dirt);
+    }
+
+    // 4) T23 fans==1 -> after 1 optional race, MCTS depth>=2 still unlocks T33 G1 (need=6000)
+    //    and T34/T35/T45 stage floors cover peak turf G1 thresholds (15k/20k/25k)
+    {
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 23, 1), db, s, e));
+        const int r23 = db.best_race_index_at_turn(23, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+        EXPECT_GE(r23, 0);
+        Rng rng(202641ULL);
+        UafScenario::step(s, e, Action{ACT_RACE, static_cast<int16_t>(r23)}, db, rng);
+        EXPECT_GT(s.fans, 6000);
+        const int r33 = db.best_race_index_at_turn(33, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+        EXPECT_GE(r33, 0);
+        EXPECT_EQ(db.races[r33].grade_name, std::string("G1"));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 35, 1), db, s, e));
+        const int r35 = db.best_race_index_at_turn(35, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+        EXPECT_GE(r35, 0);
+        EXPECT_EQ(db.races[r35].grade_name, std::string("G1"));
+
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(100601, 45, 1), db, s, e));
+        const int r45 = db.best_race_index_at_turn(45, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+        EXPECT_GE(r45, 0);
+        EXPECT_EQ(db.races[r45].grade_name, std::string("G1"));
+    }
+
+    // 5) High mandatory-race uma (Smart Falcon 104601) keeps mandatory sum when it exceeds stage floor
+    {
+        EXPECT_TRUE(build_uaf_state_from_json(make_req(104601, 36, 1), db, s, e));
+        const int expected_per_career = static_cast<int>(std::floor((1.0 + 0.01 * s.fan_bonus_sum) * 5000.0));
+        EXPECT_EQ(s.fans, std::max(12000, 1 + 2 * expected_per_career));
+    }
 }
 
 int main() {

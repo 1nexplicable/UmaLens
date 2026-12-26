@@ -22,6 +22,9 @@ from .base import ScenarioVisionPlugin
 
 _UAF_COLORS: tuple[str, ...] = ("blue", "red", "yellow")
 _TRAINING_NAMES: tuple[str, ...] = ("speed", "stamina", "power", "guts", "wit")
+_UAF_COMP_TURNS: tuple[int, ...] = (23, 35, 47, 59, 71)
+_UAF_COMP_REQ_LV: tuple[int, ...] = (10, 20, 30, 40, 50)
+_UAF_FINALE_RACE_TURNS: frozenset[int] = frozenset({73, 75, 77})
 _LV_STRICT_RE = re.compile(r"Lv\s*(\d+)")
 _LV_LOOSE_RE = re.compile(r"(?i)lv\s*(\d+)")
 _HEAT_RE = re.compile(r"剩余\s*(\d+)\s*次?")
@@ -76,7 +79,7 @@ def _has_uaf_training_chrome(arr_rgb: np.ndarray) -> bool:
 def _prepare_consult_badge_crops(c_arr: np.ndarray) -> tuple[Image.Image, Image.Image] | None:
     """Tight-crop pink consultation badge and build inner-circle black-on-white OCR image."""
     pm = _pink_badge_mask(c_arr)
-    if pm.size == 0 or float(pm.mean()) < 0.08:
+    if pm.size == 0 or (float(pm.mean()) < 0.08 and int(pm.sum()) < 200):
         return None
     ys, xs = np.where(pm)
     tight = c_arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
@@ -517,27 +520,91 @@ class UafVisionPlugin(ScenarioVisionPlugin):
                 prev_levels[c_name] = row
         cur["uaf_levels"] = prev_levels
 
-        # Track last_turn_not_train (+3 level bonus on next training) via total-level deltas.
+        # Track last_turn_not_train (+3 level bonus on next training) via total-level deltas,
+        # mandatory/finale race turns, Ryoka capped outings, and mood/pt checks.
+        cur_turn = int(getattr(tracker.state, "turn", 0))
+        cur_energy = int(getattr(tracker.state, "energy", 0))
+        cur_mood = int(getattr(tracker.state, "mood", 3))
+        cur_pt = int(getattr(tracker.state, "skill_pt", 0))
+        mandatory_races = set(int(t) for t in (getattr(tracker.state, "mandatory_race_turns", None) or ()))
+        race_turns = mandatory_races | _UAF_FINALE_RACE_TURNS
+
         if not skip_static and all(cur_totals.get(c_name) is not None for c_name in _UAF_COLORS):
-            cur_turn = int(getattr(tracker.state, "turn", 0))
             clean_totals = {c_name: int(cur_totals[c_name]) for c_name in _UAF_COLORS}
             prev_turn = prev.get("_last_uaf_turn")
             prev_totals = prev.get("_observed_color_totals")
-            if (
+            prev_energy = prev.get("_observed_energy")
+            prev_mood = prev.get("_observed_mood")
+            prev_pt = prev.get("_observed_pt")
+
+            # Record competition pass bitmasks when scanning on/crossing a competition turn.
+            # Competitions resolve AFTER the turn's training level gain, so use post-comp prev_levels.
+            recorded_comps = dict(prev.get("_recorded_comp_masks") or {})
+            for comp_idx, comp_turn in enumerate(_UAF_COMP_TURNS):
+                if isinstance(prev_turn, int) and prev_turn <= comp_turn < cur_turn:
+                    req_lv = _UAF_COMP_REQ_LV[comp_idx]
+                    mask = 0
+                    for c_idx, c_name in enumerate(_UAF_COLORS):
+                        row = (prev_levels.get(c_name) or [0] * 5)[:5]
+                        for t_idx, lv_v in enumerate(row):
+                            if int(lv_v or 0) >= req_lv:
+                                mask |= 1 << (c_idx * 5 + t_idx)
+                    recorded_comps[str(comp_idx)] = int(mask)
+            if recorded_comps:
+                cur["_recorded_comp_masks"] = recorded_comps
+                # Only publish win_history_mask when every completed comp (< cur_turn) is known,
+                # so mid-run scans omit it and let C++ infer safely from sport_levels.
+                needed = [i for i, ct in enumerate(_UAF_COMP_TURNS) if ct < cur_turn]
+                if all(str(i) in recorded_comps for i in needed):
+                    cur["win_history_mask"] = [int(recorded_comps.get(str(i), 0)) for i in range(5)]
+
+            if (cur_turn - 1) in race_turns and (not isinstance(prev_turn, int) or prev_turn != cur_turn):
+                cur["last_turn_not_train"] = True
+            elif (
                 isinstance(prev_turn, int)
                 and isinstance(prev_totals, dict)
                 and all(prev_totals.get(c_name) is not None for c_name in _UAF_COLORS)
             ):
                 if cur_turn == prev_turn + 1:
                     deltas = [clean_totals[c_name] - int(prev_totals[c_name]) for c_name in _UAF_COLORS]
-                    if all(d == 0 for d in deltas) or all(d == 5 for d in deltas):
+
+                    def _ok_ryoka_color(c_name: str, d: int) -> bool:
+                        if d == 5:
+                            return True
+                        if 0 <= d < 5:
+                            row_c = prev_levels.get(c_name) or []
+                            return clean_totals[c_name] >= 496 or (
+                                bool(row_c) and max(int(v or 0) for v in row_c) >= 100
+                            )
+                        return False
+
+                    is_ryoka_outing = any(d > 0 for d in deltas) and all(
+                        _ok_ryoka_color(c_name, d) for c_name, d in zip(_UAF_COLORS, deltas)
+                    )
+                    if all(d == 0 for d in deltas):
+                        # Small fail drops mood -1 (energy unchanged); big fail drops mood -3, energy -10; neither gains Pt.
+                        # Optional races drop energy -15, keep fans stale on training screen, keep mood >= prev, and add +30..70 Pt.
+                        likely_train_fail = (
+                            isinstance(prev_mood, int)
+                            and cur_mood < prev_mood
+                            and (not isinstance(prev_pt, int) or cur_pt <= prev_pt + 5)
+                        )
+                        cur["last_turn_not_train"] = not likely_train_fail
+                        if isinstance(prev_energy, int) and cur_energy >= prev_energy + 20:
+                            tracker.state.consecutive_races = 0
+                    elif is_ryoka_outing:
                         cur["last_turn_not_train"] = True
+                        tracker.state.consecutive_races = 0
                     elif any(d > 0 for d in deltas):
                         cur["last_turn_not_train"] = False
+                        tracker.state.consecutive_races = 0
                 elif cur_turn != prev_turn:
                     cur["last_turn_not_train"] = False
             cur["_last_uaf_turn"] = cur_turn
             cur["_observed_color_totals"] = clean_totals
+            cur["_observed_energy"] = cur_energy
+            cur["_observed_mood"] = cur_mood
+            cur["_observed_pt"] = cur_pt
 
         # Preserve prior consultations_left when omitted or skipped on tabs 2..5.
         cons = getattr(overlay_state, "consultations_left", None)

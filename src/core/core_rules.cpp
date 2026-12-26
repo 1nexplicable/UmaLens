@@ -168,6 +168,13 @@ bool init_base_state(
     s.uma_id = uma_id;
     s.uma_stars = static_cast<int8_t>(std::clamp(uma_stars, 1, 5));
     s.is_dirt_uma = uma->is_dirt_primary;
+    uint8_t dist_mask = 0u;
+    for (int d = 0; d < 4; ++d) {
+        if (uma->distance_apt_scores[d] >= 6) {  // B / A / S aptitude
+            dist_mask |= static_cast<uint8_t>(1u << d);
+        }
+    }
+    s.distance_apt_mask = (dist_mask != 0u) ? dist_mask : 0x0Fu;
     s.turn = 0;
     s.total_turns = static_cast<int8_t>(c.total_turns);
     s.energy = static_cast<int8_t>(c.initial_energy);

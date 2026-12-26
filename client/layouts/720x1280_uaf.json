@@ -192,6 +192,41 @@
   "uaf_consult_modal": {
     "modal_anchor": [220, 40, 500, 92]
   },
+  "formation": {
+    "modal_title": [230, 38, 490, 90],
+    "uma_name": [172, 284, 520, 366],
+    "uma_stars_y": [375, 396],
+    "uma_stars_x": [
+      [49, 70],
+      [72, 93],
+      [95, 116],
+      [118, 139],
+      [141, 162]
+    ],
+    "cards": {
+      "x_start": 36,
+      "x_step": 109,
+      "width": 100,
+      "y0": 744,
+      "y1": 875,
+      "badge_offset": [72, 2, 98, 32],
+      "art_offset": [8, 28, 92, 74],
+      "friend_ribbon_y": [852, 872],
+      "diamonds_y_normal": [854, 872],
+      "diamonds_y_friend": [835, 852],
+      "diamond_dx_start": 5,
+      "diamond_dx_step": 11,
+      "diamond_width": 10,
+      "level_normal_offset": [46, 108, 100, 128],
+      "level_friend_offset": [46, 88, 100, 110]
+    },
+    "card_detail": {
+      "modal_title": [220, 38, 500, 92],
+      "name_region": [155, 105, 695, 295],
+      "close_button": [360, 1180],
+      "close_search_region": [160, 1080, 560, 1255]
+    }
+  },
   "uaf_color_hsv": {
     "blue": {
       "h_range": [95, 130],

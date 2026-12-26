@@ -396,9 +396,35 @@ class CoreSlotNet:
         preds = self.predict_batch(crops, bboxes=bboxes, slot_indices=slot_indices)
         occupied_preds = [p for p in preds if p.occupied]
 
+        pcfg_bond = ((layout.get("training") or {}).get("portraits") or {})
         slots: list[PortraitSlot] = []
         for p in occupied_preds:
-            bond_color = BOND_BAR_COLORS[max(0, min(len(BOND_BAR_COLORS) - 1, p.bond_bars))]
+            bond_bars = p.bond_bars
+            bond_est = p.bond_est
+            # Guard SlotNet's 5-bar/MAX prediction against ~55% partially filled 5th bond segments.
+            if (
+                bond_bars == 5
+                and not p.is_npc
+                and "bond_segments_x" in pcfg_bond
+                and "bond_bar_mid_dy" in pcfg_bond
+                and "bond_border_x" in pcfg_bond
+                and len(pcfg_bond["bond_segments_x"]) >= 5
+            ):
+                from client.vision.portrait_matcher import PortraitMatcher
+
+                cy_p = int(pcfg_bond["cy_start"]) + int(p.slot_index) * int(pcfg_bond["cy_step"])
+                if not PortraitMatcher._is_max_bond_pill(arr, cy_p, pcfg_bond) and PortraitMatcher._is_slot_occupied(arr, cy_p, pcfg_bond):
+                    mid_y0, mid_y1 = [cy_p + int(d) for d in pcfg_bond["bond_bar_mid_dy"]]
+                    sx0, sx1 = [int(v) for v in pcfg_bond["bond_segments_x"][4]]
+                    seg = arr[max(0, mid_y0) : min(arr.shape[0], mid_y1), max(0, sx0) : min(arr.shape[1], sx1)]
+                    if seg.size > 0:
+                        shsv = cv2.cvtColor(seg, cv2.COLOR_RGB2HSV)
+                        fmask = (shsv[:, :, 1] >= 65.0) & (shsv[:, :, 2] >= 130.0)
+                        tail = fmask[:, -2:] if fmask.shape[1] >= 2 else fmask
+                        if float(fmask.mean()) < 0.85 or float(tail.mean()) < 0.60:
+                            bond_bars = 4
+                            bond_est = int(BOND_BAR_EST[4])
+            bond_color = BOND_BAR_COLORS[max(0, min(len(BOND_BAR_COLORS) - 1, bond_bars))]
             slots.append(
                 PortraitSlot(
                     slot_index=p.slot_index,
@@ -408,9 +434,9 @@ class CoreSlotNet:
                     npc_role=p.npc_role,
                     card_type=p.card_type,
                     has_rainbow=p.has_rainbow,
-                    bond_bars=p.bond_bars,
+                    bond_bars=bond_bars,
                     bond_color=bond_color,
-                    bond_est=p.bond_est,
+                    bond_est=bond_est,
                     has_hint=p.has_hint,
                     portrait_id=None,
                     match_score=float(p.entity_conf),

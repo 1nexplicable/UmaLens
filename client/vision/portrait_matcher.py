@@ -209,10 +209,13 @@ class PortraitMatcher:
         bot_y = cy + int(pcfg["bond_bar_bot_dy"])
         if bot_y + 3 >= arr.shape[0] or bx1 >= arr.shape[1]:
             return False
-        # Normal bond bar has a dark top border at top_y; MAX ("最大") pill is bright gold/cream there.
-        top_mean = float(arr[top_y, bx0 + 4 : bx1 - 4].mean())
+        # Normal bond bar has a dark top border near top_y (+-1px rounding tolerance) and dark dividers;
+        # MAX ("最大") pill is bright gold/cream across the top edge with no 5-segment divider frame.
+        top_min = float(min(arr[y, bx0 + 4 : bx1 - 4].mean() for y in range(max(0, top_y - 1), min(arr.shape[0], top_y + 2))))
         bot_min = float(min(arr[y, bx0 + 4 : bx1 - 4].mean() for y in range(max(0, bot_y - 2), min(arr.shape[0], bot_y + 4))))
-        if top_mean <= 132.0 or bot_min >= 155.0:
+        if top_min <= 132.0 or bot_min >= 155.0:
+            return False
+        if PortraitMatcher._is_slot_occupied(arr, cy, pcfg):
             return False
         pill = arr[max(0, top_y - 2) : min(arr.shape[0], bot_y + 3), bx0:bx1]
         if pill.size == 0:
@@ -294,16 +297,22 @@ class PortraitMatcher:
         mid_y0, mid_y1 = [cy + int(d) for d in pcfg["bond_bar_mid_dy"]]
         filled_bars = 0
         filled_hues: list[float] = []
-        for sx0, sx1 in pcfg["bond_segments_x"]:
+        for seg_idx, (sx0, sx1) in enumerate(pcfg["bond_segments_x"]):
             seg = arr[mid_y0:mid_y1, int(sx0) : int(sx1)]
             if seg.size == 0:
                 continue
             hsv = cv2.cvtColor(seg, cv2.COLOR_RGB2HSV)
-            med_s = float(np.median(hsv[:, :, 1]))
-            med_v = float(np.median(hsv[:, :, 2]))
-            if med_s >= 65.0 and med_v >= 130.0:
+            filled_mask = (hsv[:, :, 1] >= 65.0) & (hsv[:, :, 2] >= 130.0)
+            fill_frac = float(filled_mask.mean())
+            if seg_idx == 4:
+                # Guard the 5th segment (100% MAX bond) against ~55% partially filled bars.
+                tail = filled_mask[:, -2:] if filled_mask.shape[1] >= 2 else filled_mask
+                is_filled = fill_frac >= 0.85 and float(tail.mean()) >= 0.60
+            else:
+                is_filled = fill_frac >= 0.55
+            if is_filled:
                 filled_bars += 1
-                filled_hues.append(float(np.median(hsv[:, :, 0])))
+                filled_hues.append(float(np.median(hsv[filled_mask, 0])))
 
         if filled_bars == 0:
             return (0, "gray", 0)

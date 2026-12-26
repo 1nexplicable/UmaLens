@@ -133,6 +133,12 @@ bool init_uaf_game(
     const std::array<int, 5>& inheritance_blue = {9, 0, 9, 0, 0},
     const std::array<int16_t, 6>& inheritance_extra = {30, 20, 30, 10, 10, 100});
 
+bool build_uaf_state_from_json(
+    const nlohmann::json& req,
+    const GameDatabase& db,
+    BaseState& state,
+    UafExtraState& extra);
+
 std::unique_ptr<IScenarioEngine> make_uaf_engine();
 std::unique_ptr<IScenarioEngine> make_uaf_engine(
     std::shared_ptr<const IUafEvaluator> high_eval,

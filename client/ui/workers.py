@@ -1118,7 +1118,10 @@ def reinfer_task(
                     stars=int(deck_config.get("uma_stars", tracker.state.uma_stars)),
                 )
             if "cards" in deck_config and isinstance(deck_config["cards"], list):
-                tracker.set_deck_ids([(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_config["cards"]])
+                tracker.set_deck_ids(
+                    [(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_config["cards"]],
+                    preserve_prototypes=bool(deck_config.get("preserve_prototypes", False)),
+                )
 
         if state_overrides:
             if "turn" in state_overrides:
@@ -1139,6 +1142,14 @@ def reinfer_task(
                 tracker.override_mood(int(state_overrides["mood"]))
             if "fans" in state_overrides:
                 tracker.override_fans(int(state_overrides["fans"]))
+            if any(k in state_overrides for k in ("friend_stage", "friend_outing_step", "friend_outing_unlocked")):
+                tracker.override_friend_state(
+                    friend_stage=state_overrides.get("friend_stage"),
+                    friend_outing_step=state_overrides.get("friend_outing_step"),
+                    friend_outing_unlocked=state_overrides.get("friend_outing_unlocked"),
+                )
+            if "consecutive_races" in state_overrides:
+                tracker.override_consecutive_races(int(state_overrides["consecutive_races"]))
             if "statuses" in state_overrides:
                 tracker.override_statuses([str(s) for s in state_overrides["statuses"]])
             if "facility_levels" in state_overrides:

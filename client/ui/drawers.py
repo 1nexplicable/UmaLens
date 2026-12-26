@@ -490,12 +490,39 @@ class ManualCorrectionTab(QWidget):
     """Edit turn, 5 stats, Pt, energy, mood, fans, statuses, and facility levels."""
 
     apply_requested = Signal(dict)
+    friend_state_changed = Signal(int, int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._loading_state = False
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACE_SM + 2, theme.SPACE_SM + 2, theme.SPACE_MD, theme.SPACE_SM + 2)
         root.setSpacing(theme.SPACE_SM)
+
+        # Prominent top controls for friend card state (prevents Ryoka stage=0 mis-recommendations)
+        friend_hdr = QLabel("友人状态（防凉花/佐岳误判）")
+        friend_hdr.setObjectName("sectionLabel")
+        root.addWidget(friend_hdr)
+
+        friend_row = QGridLayout()
+        friend_row.setHorizontalSpacing(8)
+        friend_row.setVerticalSpacing(4)
+        self.friend_stage_combo = QComboBox()
+        self.friend_stage_combo.addItem("未邂逅", 0)
+        self.friend_stage_combo.addItem("已邂逅", 1)
+        self.friend_stage_combo.addItem("外出已解锁", 2)
+        _disable_wheel(self.friend_stage_combo)
+        self.friend_step_spin = _compact_spin(0, 5, 0)
+        self.friend_step_spin.setSuffix(" 次")
+        friend_row.addWidget(QLabel("友人状态"), 0, 0)
+        friend_row.addWidget(self.friend_stage_combo, 0, 1)
+        friend_row.addWidget(QLabel("友人外出已用"), 0, 2)
+        friend_row.addWidget(self.friend_step_spin, 0, 3)
+        friend_row.setColumnStretch(1, 2)
+        friend_row.setColumnStretch(3, 1)
+        root.addLayout(friend_row)
+        self.friend_stage_combo.currentIndexChanged.connect(self._on_friend_controls_changed)
+        self.friend_step_spin.valueChanged.connect(self._on_friend_controls_changed)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
@@ -617,39 +644,66 @@ class ManualCorrectionTab(QWidget):
         """Show scenario-specific controls only when relevant to the active scenario."""
         self.larc_section.setVisible(str(scenario or "").lower() == "larc")
 
+    def _on_friend_controls_changed(self) -> None:
+        if self._loading_state:
+            return
+        stage = int(self.friend_stage_combo.currentData() or 0)
+        step = int(self.friend_step_spin.value())
+        if step > 0 and stage < 2:
+            stage = 2
+            self._loading_state = True
+            idx_2 = self.friend_stage_combo.findData(2)
+            if idx_2 >= 0:
+                self.friend_stage_combo.setCurrentIndex(idx_2)
+            self._loading_state = False
+        self.friend_state_changed.emit(stage, step)
+
     def _emit_apply(self) -> None:
         self.apply_requested.emit(self.collect_overrides())
 
     def load_from_state(self, state: RunState) -> None:
-        self.turn_spin.setValue(int(state.turn))
-        self.pt_spin.setValue(int(state.skill_pt))
-        self.max_energy_spin.setValue(max(100, min(120, int(state.max_energy))))
-        self.energy_spin.setValue(max(0, min(120, int(state.energy))))
-        self.fans_spin.setValue(max(0, int(state.fans)))
+        self._loading_state = True
+        try:
+            f_step = max(0, min(5, int(getattr(state, "friend_outing_step", 0))))
+            f_stage = max(0, min(2, int(getattr(state, "friend_stage", 2 if getattr(state, "friend_outing_unlocked", False) else 0))))
+            if f_step > 0 and f_stage < 2:
+                f_stage = 2
+            fs_idx = self.friend_stage_combo.findData(f_stage)
+            if fs_idx >= 0:
+                self.friend_stage_combo.setCurrentIndex(fs_idx)
+            self.friend_step_spin.setValue(f_step)
 
-        mood_idx = self.mood_combo.findData(int(state.mood))
-        if mood_idx >= 0:
-            self.mood_combo.setCurrentIndex(mood_idx)
+            self.turn_spin.setValue(int(state.turn))
+            self.pt_spin.setValue(int(state.skill_pt))
+            self.max_energy_spin.setValue(max(100, min(120, int(state.max_energy))))
+            self.energy_spin.setValue(max(0, min(120, int(state.energy))))
+            self.fans_spin.setValue(max(0, int(state.fans)))
 
-        for i in range(5):
-            if i < len(state.stats):
-                self.stat_spins[i].setValue(max(0, min(2200, int(state.stats[i]))))
-            if i < len(state.facility_levels):
-                self.facility_spins[i].setValue(max(1, min(5, int(state.facility_levels[i]))))
+            mood_idx = self.mood_combo.findData(int(state.mood))
+            if mood_idx >= 0:
+                self.mood_combo.setCurrentIndex(mood_idx)
 
-        known_keys = set(self.status_checks.keys())
-        active_set = {str(s) for s in state.statuses}
-        for key, cb in self.status_checks.items():
-            cb.setChecked(key in active_set)
-        extras = [s for s in state.statuses if s not in known_keys]
-        self.custom_status_edit.setText(", ".join(extras))
+            for i in range(5):
+                if i < len(state.stats):
+                    self.stat_spins[i].setValue(max(0, min(2200, int(state.stats[i]))))
+                if i < len(state.facility_levels):
+                    self.facility_spins[i].setValue(max(1, min(5, int(state.facility_levels[i]))))
 
-        le = state.larc_extra or {}
-        self.larc_exp_spin.setValue(float(le.get("expectation_pct", 0.0)))
-        self.larc_apt_spin.setValue(int(le.get("aptitude_pt", 0)))
-        self.larc_ss_spin.setValue(max(0, min(5, int(le.get("ss_persons_count", 0)))))
-        self.larc_sss_cb.setChecked(bool(le.get("is_sss", False)))
-        self.larc_abroad_cb.setChecked(bool(le.get("is_abroad", False)))
+            known_keys = set(self.status_checks.keys())
+            active_set = {str(s) for s in state.statuses}
+            for key, cb in self.status_checks.items():
+                cb.setChecked(key in active_set)
+            extras = [s for s in state.statuses if s not in known_keys]
+            self.custom_status_edit.setText(", ".join(extras))
+
+            le = state.larc_extra or {}
+            self.larc_exp_spin.setValue(float(le.get("expectation_pct", 0.0)))
+            self.larc_apt_spin.setValue(int(le.get("aptitude_pt", 0)))
+            self.larc_ss_spin.setValue(max(0, min(5, int(le.get("ss_persons_count", 0)))))
+            self.larc_sss_cb.setChecked(bool(le.get("is_sss", False)))
+            self.larc_abroad_cb.setChecked(bool(le.get("is_abroad", False)))
+        finally:
+            self._loading_state = False
 
     def collect_overrides(self) -> dict[str, Any]:
         statuses = [k for k, cb in self.status_checks.items() if cb.isChecked()]
@@ -660,6 +714,10 @@ class ManualCorrectionTab(QWidget):
                 if tok and tok not in statuses:
                     statuses.append(tok)
 
+        f_stage = int(self.friend_stage_combo.currentData() or 0)
+        f_step = int(self.friend_step_spin.value())
+        if f_step > 0 and f_stage < 2:
+            f_stage = 2
         return {
             "turn": int(self.turn_spin.value()),
             "stats": [int(s.value()) for s in self.stat_spins],
@@ -668,6 +726,9 @@ class ManualCorrectionTab(QWidget):
             "max_energy": int(self.max_energy_spin.value()),
             "mood": int(self.mood_combo.currentData() or 3),
             "fans": int(self.fans_spin.value()),
+            "friend_stage": f_stage,
+            "friend_outing_step": f_step,
+            "friend_outing_unlocked": f_stage >= 2,
             "facility_levels": [int(f.value()) for f in self.facility_spins],
             "statuses": statuses,
             "larc_extra": {
@@ -1175,15 +1236,16 @@ class DeckAndGoalTab(QWidget):
 
         if result.uma_id is not None:
             self._select_combo_by_data(self.uma_combo, int(result.uma_id))
-        if result.uma_stars is not None:
-            self.uma_stars_spin.setValue(max(1, min(5, int(result.uma_stars))))
+            if result.uma_stars is not None:
+                self.uma_stars_spin.setValue(max(1, min(5, int(result.uma_stars))))
 
         unmatched_notes: list[str] = []
         for slot in result.cards[:6]:
             idx = int(slot.slot_index)
             if not (0 <= idx < 6):
                 continue
-            self._select_combo_by_data(self.lb_combos[idx], int(slot.lb))
+            if slot.matched_card_id is not None or slot.level is not None:
+                self._select_combo_by_data(self.lb_combos[idx], int(slot.lb))
             if slot.art_crop is not None:
                 self._pending_formation_crops[idx] = (slot.art_crop.copy(), int(slot.card_type_id))
 

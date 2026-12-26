@@ -291,6 +291,7 @@ bool uaf_encode_tokens(
     };
 
     // Tokens 7..11: 5 Training Facilities
+    const float consecutive_races_norm = std::clamp(static_cast<float>(s.consecutive_races) / 4.0f, 0.0f, 1.0f);
     for (int t = 0; t < 5; ++t) {
         float* tok = out_tokens.data() + (7 + t) * kUafTokenDim;
         const int col = std::clamp<int>(extra.turn_colors[t], 0, 2);
@@ -308,10 +309,9 @@ bool uaf_encode_tokens(
         tok[15] = static_cast<float>(s.train_fail_rate[t]) / 100.0f;
         tok[16] = static_cast<float>(s.train_shining_num[t]) / 5.0f;
         tok[17] = static_cast<float>(color_counts[col]) / 5.0f;
-        if (has_next_comp) {
-            const int gap = next_comp_req_lv - static_cast<int>(extra.sport_levels[col][t]);
-            tok[18] = std::clamp(static_cast<float>(gap) / 50.0f, -1.0f, 1.0f);
-        }
+        // Reuse slot 18 (previously exact duplicate of tok[32 + col]) for consecutive_races_norm,
+        // keeping 12x48 tensor shape & 2608B shard format invariant with zero unique info loss.
+        tok[18] = consecutive_races_norm;
         tok[19 + t] = 1.0f;  // Facility identity one-hot
         tok[24] = 1.0f;      // Facility token marker
         tok[25] = has_director[t] ? 1.0f : 0.0f;

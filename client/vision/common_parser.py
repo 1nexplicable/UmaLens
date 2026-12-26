@@ -637,10 +637,17 @@ def _has_uaf_bonus_pill(image_or_arr: Image.Image | np.ndarray) -> bool:
     white = (hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 230)
     orange = ((hsv[:, :, 0] <= 22) | (hsv[:, :, 0] >= 170)) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 155)
     gold = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 190)
-    if int(white.sum()) < 450 or int(orange.sum()) < 180 or int(gold.sum()) < 220:
+    w_sum = int(white.sum())
+    o_sum = int(orange.sum())
+    g_sum = int(gold.sum())
+    if w_sum < 200 or o_sum < 180 or g_sum < 220:
         return False
     dilated = cv2.dilate(orange.astype(np.uint8), np.ones((7, 7), np.uint8))
-    return int((white & (dilated > 0)).sum()) >= 100
+    ovl = int((white & (dilated > 0)).sum())
+    if ovl < 100:
+        return False
+    # Standard white-body pill OR golden-pulsing Blue Heat pill (white core shrinks during glow cycle).
+    return w_sum >= 450 or (g_sum >= 1000 and o_sum >= 500 and ovl >= 150)
 
 
 def _parse_uaf_bonus_delta_col(crop: Image.Image, ocr: OcrEngine) -> int:

@@ -576,7 +576,8 @@ def test_uaf_color_total_reconciliation_and_non_train_tracking() -> None:
     assert sum(ex["uaf_levels"]["blue"]) == 18
     assert sum(ex["uaf_levels"]["red"]) == 46
     assert sum(ex["uaf_levels"]["yellow"]) == 79
-    assert ex.get("last_turn_not_train", False) is False
+    # T11 is mandatory debut race for default uma_id=100601 (Oguri Cap) -> last_turn_not_train=True
+    assert ex.get("last_turn_not_train", False) is True
 
     # T13 with zero gain across all colors (Rest/Outing/Infirmary/Race) -> last_turn_not_train=True
     tracker.override_turn(13)

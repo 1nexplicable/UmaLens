@@ -144,8 +144,10 @@ class RunState:
     statuses: list[str] = field(default_factory=list)
     facility_levels: list[int] = field(default_factory=lambda: [1, 1, 1, 1, 1])
 
+    friend_stage: int = 0  # 0=未邂逅, 1=已邂逅未解锁外出, 2=已解锁外出
     friend_outing_unlocked: bool = False
     friend_outing_step: int = 0
+    consecutive_races: int = 0
     deck: list[DeckSlotState] = field(default_factory=list)
     training_distribution: dict[str, dict[str, Any]] = field(default_factory=_empty_distribution)
     observed_train_deltas: dict[str, list[int]] = field(default_factory=dict)
@@ -257,8 +259,58 @@ class StateTracker:
     def set_uma(self, uma_id: int, stars: int | None = None) -> None:
         self._apply_uma_metadata(uma_id, stars=stars)
 
-    def set_deck_ids(self, cards: list[tuple[int, int]]) -> None:
-        """Configure the 6-card deck from ``[(card_id, lb), ...]``."""
+    def _card_initial_bond(self, card_id: int, lb: int) -> int:
+        meta = self.card_catalog.get(int(card_id))
+        if meta and isinstance(meta.get("lb_values"), list) and 0 <= lb < len(meta["lb_values"]):
+            return int(meta["lb_values"][lb].get("initial_bond", 20))
+        return 20
+
+    def _sync_friend_flags(self) -> None:
+        self.state.friend_outing_step = max(0, min(5, int(self.state.friend_outing_step)))
+        self.state.friend_stage = max(0, min(2, int(self.state.friend_stage)))
+        if self.state.friend_outing_step > 0 and self.state.friend_stage < 2:
+            self.state.friend_stage = 2
+        self.state.friend_outing_unlocked = self.state.friend_stage >= 2
+
+    def _maybe_infer_friend_stage(self) -> None:
+        if self.state.friend_stage != 0:
+            return
+        for slot in self.state.deck:
+            if slot.card_type == 5:
+                init_bond = self._card_initial_bond(slot.card_id, slot.lb)
+                if slot.bond >= init_bond + 10:
+                    self.state.friend_stage = 1
+                    self._sync_friend_flags()
+                    return
+
+    def override_friend_state(
+        self,
+        *,
+        friend_stage: int | None = None,
+        friend_outing_step: int | None = None,
+        friend_outing_unlocked: bool | None = None,
+    ) -> None:
+        if friend_stage is not None:
+            self.state.friend_stage = max(0, min(2, int(friend_stage)))
+        elif friend_outing_unlocked is not None:
+            self.state.friend_stage = 2 if bool(friend_outing_unlocked) else min(int(self.state.friend_stage), 1)
+        if friend_outing_step is not None:
+            self.state.friend_outing_step = max(0, min(5, int(friend_outing_step)))
+        self._sync_friend_flags()
+
+    def override_consecutive_races(self, count: int) -> None:
+        self.state.consecutive_races = max(0, min(10, int(count)))
+
+    def set_deck_ids(self, cards: list[tuple[int, int]], *, preserve_prototypes: bool = False) -> None:
+        """Configure the 6-card deck from ``[(card_id, lb), ...]`` without corrupting retained cards or tabs."""
+        old_deck = list(self.state.deck)
+        old_by_cid: dict[int, list[tuple[int, DeckSlotState, np.ndarray | None]]] = {}
+        for old_slot in old_deck:
+            old_proto = self._slot_prototypes.get(old_slot.slot_index)
+            old_by_cid.setdefault(int(old_slot.card_id), []).append((old_slot.slot_index, old_slot, old_proto))
+
+        old_to_new: dict[int, int] = {}
+        new_prototypes: dict[int, np.ndarray] = {}
         new_deck: list[DeckSlotState] = []
         for idx in range(6):
             if idx < len(cards):
@@ -268,21 +320,86 @@ class StateTracker:
             meta = self.card_catalog.get(cid)
             ctype = int(meta.get("card_type", 0)) if meta else 0
             cname = str(meta.get("cn_name", "")) if meta else ""
-            init_bond = 20
-            if meta and isinstance(meta.get("lb_values"), list) and lb < len(meta["lb_values"]):
-                init_bond = int(meta["lb_values"][lb].get("initial_bond", 20))
+            init_bond = self._card_initial_bond(cid, lb)
+            retained = old_by_cid.get(cid)
+            if retained:
+                old_idx, old_slot, old_proto = retained.pop(0)
+                old_to_new[old_idx] = idx
+                bond_val = max(init_bond, int(old_slot.bond))
+                chain_val = int(old_slot.chain_step)
+                pid_val = old_slot.portrait_id if preserve_prototypes else None
+                if preserve_prototypes and old_proto is not None:
+                    new_prototypes[idx] = old_proto
+            else:
+                bond_val = init_bond
+                chain_val = 0
+                pid_val = None
             new_deck.append(
                 DeckSlotState(
                     slot_index=idx,
                     card_id=cid,
                     lb=lb,
                     card_type=ctype,
-                    bond=init_bond,
+                    bond=bond_val,
+                    chain_step=chain_val,
+                    portrait_id=pid_val,
                     cn_name=cname,
                 )
             )
+
         self.state.deck = new_deck
-        self._slot_prototypes.clear()
+        if preserve_prototypes:
+            self._slot_prototypes = new_prototypes
+        else:
+            self._slot_prototypes.clear()
+
+        if old_deck:
+            old_ids = [int(s.card_id) for s in old_deck]
+            new_ids = [int(s.card_id) for s in new_deck]
+            if old_ids != new_ids:
+                # Remap training_distribution indices by card_id; invalidate any tab referencing removed cards.
+                removed_friend = any(s.card_type == 5 and s.slot_index not in old_to_new for s in old_deck)
+                if removed_friend:
+                    self.state.friend_stage = 0
+                    self.state.friend_outing_unlocked = False
+                    self.state.friend_outing_step = 0
+
+                deck_changed_membership = set(old_ids) != set(new_ids)
+                new_dist = _empty_distribution()
+                for t_name in TRAINING_NAMES:
+                    slot_info = self.state.training_distribution.get(t_name) or {}
+                    old_cards = list(slot_info.get("cards") or [])
+                    old_hints = list(slot_info.get("hint_cards") or [])
+                    old_npcs = list(slot_info.get("npcs") or [])
+                    removed_hit = any(int(oi) not in old_to_new for oi in old_cards) or any(
+                        int(oi) not in old_to_new for oi in old_hints
+                    )
+                    remapped_cards: list[int] = []
+                    for oi in old_cards:
+                        if int(oi) in old_to_new:
+                            ni = old_to_new[int(oi)]
+                            if ni not in remapped_cards:
+                                remapped_cards.append(ni)
+                    remapped_hints: list[int] = []
+                    for oi in old_hints:
+                        if int(oi) in old_to_new:
+                            ni = old_to_new[int(oi)]
+                            if ni in remapped_cards and ni not in remapped_hints:
+                                remapped_hints.append(ni)
+                    new_dist[t_name] = {
+                        "cards": remapped_cards,
+                        "npcs": old_npcs,
+                        "hint_cards": remapped_hints,
+                    }
+                    if removed_hit:
+                        self.state.observed_train_deltas.pop(t_name, None)
+                        self.state.observed_train_rainbows.pop(t_name, None)
+                        self.state.observed_tab_charges.pop(t_name, None)
+                        if t_name in self.state.scanned_tabs:
+                            self.state.scanned_tabs = [x for x in self.state.scanned_tabs if x != t_name]
+                self.state.training_distribution = new_dist
+                if deck_changed_membership and self.state.sync_status == "synced":
+                    self.state.sync_status = "partial"
 
     def get_slot_prototype(self, slot_index: int) -> np.ndarray | None:
         """Return a copy of the stored EMA embedding prototype for ``slot_index``."""
@@ -361,8 +478,10 @@ class StateTracker:
         self.state.uaf_extra = _default_uaf_extra()
         self.state.statuses = []
         self.state.facility_levels = [1, 1, 1, 1, 1]
+        self.state.friend_stage = 0
         self.state.friend_outing_unlocked = False
         self.state.friend_outing_step = 0
+        self.state.consecutive_races = 0
         self.state.expected_final_stats = None
         self.state.expected_final_pt = None
 
@@ -523,6 +642,7 @@ class StateTracker:
                     slot_obj.bond = min(slot_obj.bond, 19)
                 else:
                     slot_obj.bond = est
+        self._maybe_infer_friend_stage()
 
         self.state.training_distribution[tab_name] = {
             "cards": cards,
@@ -667,6 +787,7 @@ class StateTracker:
 
         engine_statuses = [st for st in s.statuses if st in ENGINE_STATUS_KEYS]
 
+        self._sync_friend_flags()
         state_j: dict[str, Any] = {
             "turn": int(s.turn),
             "stats": [int(x) for x in s.stats],
@@ -678,8 +799,10 @@ class StateTracker:
             "fans": int(s.fans),
             "statuses": engine_statuses,
             "facility_levels": [int(x) for x in s.facility_levels],
+            "friend_stage": int(s.friend_stage),
             "friend_outing_unlocked": bool(s.friend_outing_unlocked),
             "friend_outing_step": int(s.friend_outing_step),
+            "consecutive_races": int(max(0, min(10, s.consecutive_races))),
             "deck": [c.to_engine_dict() for c in s.deck[:6]],
             "training_distribution": s.training_distribution,
         }

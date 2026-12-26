@@ -541,6 +541,7 @@ double uaf_level_gain_value(
 
 double uaf_ryoka_outing_level_bonus(const BaseState& s, const UafExtraState& extra) noexcept {
     if (s.turn >= 72) return 0.0;
+    const bool has_t2 = s.turn < 60;
     int rem_turn = (s.turn / 12 + 1) * 12 - s.turn - 1;
     if (s.turn < 12) rem_turn += 12;
     const int rem_turn2 = rem_turn + 12;
@@ -553,9 +554,9 @@ double uaf_ryoka_outing_level_bonus(const BaseState& s, const UafExtraState& ext
     for (int c = 0; c < 3; ++c) {
         for (int t = 0; t < 5; ++t) {
             const int lv = extra.sport_levels[c][t];
-            if (lv == target_lv - 1) bonus += f1 * 2.5;
+            if (lv == target_lv - 1) bonus += f1 * 0.8;
             if (lv < target_lv) bonus += f1 * 0.6;
-            if (lv < target_lv2) bonus += f2 * 0.4;
+            if (has_t2 && lv < target_lv2) bonus += f2 * 0.4;
         }
     }
     return bonus;
@@ -573,9 +574,12 @@ double score_uaf_action_after_consult(
                                    static_cast<double>(s.total_turns);
     const double progress = std::clamp(1.0 - remaining_ratio, 0.0, 1.0);
     const double energy_unit = uaf_marginal_energy_value(s.energy, s.max_energy);
-    const double non_train_bonus = (!s.is_mandatory_race_at(s.turn + 1) && s.turn <= 71)
+    const bool bonus_eligible_turn = !s.is_mandatory_race_at(s.turn + 1) && s.turn <= 71;
+    const double non_train_bonus = (!extra.last_turn_not_train && bonus_eligible_turn)
         ? 90.0 * remaining_ratio
         : 0.0;
+    const bool wastes_non_train_bonus = extra.last_turn_not_train && bonus_eligible_turn;
+    const double waste_penalty = wastes_non_train_bonus ? (90.0 * remaining_ratio + 30.0) : 0.0;
 
     if (a.is_training()) {
         const int t = static_cast<int>(a.kind);
@@ -673,18 +677,19 @@ double score_uaf_action_after_consult(
 
     if (a.kind == ACT_REST) {
         const int space = static_cast<int>(s.max_energy) - static_cast<int>(s.energy);
+        const double rest_waste_pen = (s.energy >= 35) ? waste_penalty : 0.0;
         if (is_summer_camp(s.turn, c)) {
             if (space <= 12 && s.mood >= 5) return -150.0;
             const int eff_gain = std::min(c.summer_rest_energy, space);
             const double mood_val = (s.mood < 5) ? 45.0 : 0.0;
-            return static_cast<double>(eff_gain) * energy_unit + mood_val + non_train_bonus - 20.0;
+            return static_cast<double>(eff_gain) * energy_unit + mood_val + non_train_bonus - rest_waste_pen - 20.0;
         }
         if (space <= 12) return -150.0;
         const double exp_gain =
             c.rest_well_prob * std::min(c.rest_well_energy, space) +
             c.rest_normal_prob * std::min(c.rest_normal_energy, space) +
             (1.0 - c.rest_well_prob - c.rest_normal_prob) * std::min(c.rest_sleep_energy, space);
-        return exp_gain * energy_unit + non_train_bonus - 25.0;
+        return exp_gain * energy_unit + non_train_bonus - rest_waste_pen - 25.0;
     }
 
     if (a.kind == ACT_OUTING) {
@@ -695,11 +700,14 @@ double score_uaf_action_after_consult(
             const double exp_e = std::min(static_cast<int>(35 * s.friend_recovery_mult), space);
             const double mood_val = (s.mood < 5) ? 60.0 : 0.0;
             const double lv_val = uaf_ryoka_outing_level_bonus(s, extra);
-            return exp_e * energy_unit + mood_val + lv_val + non_train_bonus + 45.0;
+            const double full_guard_pen = (space <= 12 && s.mood >= 5) ? 180.0 : 0.0;
+            const double out_waste_pen = (s.energy >= 35 && s.mood >= 3) ? waste_penalty : 0.0;
+            return exp_e * energy_unit + mood_val + lv_val + non_train_bonus - out_waste_pen - full_guard_pen + 45.0;
         }
         if (space <= 12 && s.mood >= 5) return -150.0;
         const double mood_val = (s.mood <= 2) ? 95.0 : (s.mood == 3) ? 55.0 : (s.mood == 4) ? 20.0 : -40.0;
-        return mood_val + std::min(5, space) * energy_unit + non_train_bonus;
+        const double out_waste_pen = (s.mood <= 2 && s.energy < 40) ? 0.0 : waste_penalty;
+        return mood_val + std::min(5, space) * energy_unit + non_train_bonus - out_waste_pen;
     }
 
     if (a.kind == ACT_INFIRMARY) {
@@ -718,12 +726,14 @@ double score_uaf_action_after_consult(
         const RaceData& r = db.races[ridx];
         const int bucket = GameDatabase::optional_grade_bucket(r.grade_name);
         const OptionalRaceReward& rwd = db.ura.optional_rewards[bucket];
+        const int min_race_energy = std::max(15, -rwd.energy);
+        if (s.energy < min_race_energy) return -300.0;
         const double mult = 1.0 + 0.01 * s.race_bonus_sum;
         const int sg = static_cast<int>(std::floor(mult * rwd.all_stats));
         const int pg = static_cast<int>(std::floor(mult * rwd.skill_pt));
         const std::array<int, 5> ds = {sg, sg, sg, sg, sg};
         double val = uaf_score_stat_pt_delta(s, ds, pg, goal, db);
-        val += static_cast<double>(rwd.energy) * energy_unit + non_train_bonus;
+        val += static_cast<double>(rwd.energy) * energy_unit + non_train_bonus - waste_penalty;
 
         const int next_req = (s.turn < 49)
             ? (s.is_dirt_uma ? c.valentine_fans_dirt : c.valentine_fans_turf)
@@ -759,6 +769,8 @@ int parse_color_value(const nlohmann::json& v) {
 using uma::json_helpers::parse_goal_from_json;
 using uma::json_helpers::parse_search_config_from_json;
 
+}  // namespace
+
 bool build_uaf_state_from_json(
     const nlohmann::json& req,
     const GameDatabase& db,
@@ -783,8 +795,61 @@ bool build_uaf_state_from_json(
     if (req.contains("state") && req["state"].is_object()) {
         const auto& st = req["state"];
         json_helpers::apply_common_state_from_json(st, state, extra.ryoka_card_idx);
+
+        // Plan A: When client passes default sentinel fans==1 (or omits fans) after Debut,
+        // estimate fans from completed mandatory races (including card fan_bonus) plus
+        // stage floors grounded in races.json need_fan_count and unique-skill upgrade rules.
+        // Explicit fans==0 or fans>1 are preserved untouched.
+        const bool fans_is_sentinel =
+            !st.contains("fans") || (st["fans"].is_number_integer() && st["fans"].get<int>() == 1);
+        if (fans_is_sentinel && state.turn > db.constants.debut_turn) {
+            const CoreConstants& c = db.constants;
+            state.fans = 1;
+            for (int t = 0; t < static_cast<int>(state.turn); ++t) {
+                if (!state.is_mandatory_race_at(t)) continue;
+                add_fans(state, (t < c.career_turns) ? 5000 : 10000);
+            }
+            int fan_floor = 5000;
+            if (state.turn > c.unique_skill_upgrade_turns[2]) {
+                fan_floor = state.is_dirt_uma ? c.christmas_fans_dirt : c.christmas_fans_turf;
+            } else if (state.turn > c.unique_skill_upgrade_turns[1]) {
+                fan_floor = state.is_dirt_uma ? c.fan_fest_fans_dirt : c.fan_fest_fans_turf;
+            } else if (state.turn > c.unique_skill_upgrade_turns[0]) {
+                fan_floor = state.is_dirt_uma ? c.valentine_fans_dirt : c.valentine_fans_turf;
+            } else if (state.turn >= 36) {
+                fan_floor = state.is_dirt_uma ? 12000 : 25000;
+            } else if (state.turn >= 34) {
+                fan_floor = state.is_dirt_uma ? 5000 : 20000;
+            } else if (state.turn >= 24) {
+                fan_floor = state.is_dirt_uma ? 5000 : 10000;
+            }
+            if (state.fans < fan_floor) {
+                state.fans = fan_floor;
+            }
+        }
+
+        bool has_win_history_mask = false;
         if (st.contains("scenario_extra")) {
-            UafScenario::extra_from_json(st["scenario_extra"], extra);
+            const auto& se = st["scenario_extra"];
+            if (se.is_object() && se.contains("win_history_mask") && se["win_history_mask"].is_array() &&
+                !se["win_history_mask"].empty()) {
+                has_win_history_mask = true;
+            }
+            UafScenario::extra_from_json(se, extra);
+        }
+        if (!has_win_history_mask && state.turn > db.uaf.competitions[0].turn) {
+            for (int comp = 0; comp < 5; ++comp) {
+                const auto& cfg = db.uaf.competitions[comp];
+                if (cfg.turn < state.turn) {
+                    for (int col = 0; col < 3; ++col) {
+                        for (int t = 0; t < 5; ++t) {
+                            if (extra.sport_levels[col][t] >= cfg.required_level) {
+                                extra.set_won(comp, col, t);
+                            }
+                        }
+                    }
+                }
+            }
         }
         state.is_mandatory_race_turn = state.is_mandatory_race_at(state.turn);
         uaf_check_ryoka_unique(state, extra, db);
@@ -809,7 +874,14 @@ bool build_uaf_state_from_json(
                 }
                 if (all_ints && sum_pos > 0) {
                     for (int k = 0; k < 6; ++k) {
-                        const int16_t obs_v = static_cast<int16_t>(std::clamp(arr[k].get<int>(), 0, 200));
+                        const int raw_delta = std::max(0, arr[k].get<int>());
+                        int obs_val = raw_delta;
+                        if (k < 5) {
+                            const int cur_internal = static_cast<int>(state.stats[k]);
+                            const int cur_raw = internal_to_raw_stat(cur_internal);
+                            obs_val = raw_to_internal_stat(cur_raw + raw_delta) - cur_internal;
+                        }
+                        const int16_t obs_v = static_cast<int16_t>(std::clamp(obs_val, 0, 200));
                         state.train_value[t][k] = obs_v;
                         if (extra.train_value_lower[t][k] > obs_v) {
                             extra.train_value_lower[t][k] = obs_v;
@@ -826,6 +898,23 @@ bool build_uaf_state_from_json(
                     const int obs_sh = std::clamp(otr[kTrainKeys[t]].get<int>(), 0, 5);
                     if (obs_sh > static_cast<int>(state.train_shining_num[t])) {
                         state.train_shining_num[t] = static_cast<int8_t>(obs_sh);
+                        int card_num = 0;
+                        int link_num = 0;
+                        for (int h = 0; h < 5; ++h) {
+                            const int pid = state.distribution[t][h];
+                            if (pid < 0) break;
+                            if (pid >= 6) continue;
+                            card_num++;
+                            if ((extra.link_card_mask & (1u << pid)) != 0) {
+                                link_num++;
+                            }
+                        }
+                        const int eff_card_num = std::min(5, std::max(card_num, obs_sh));
+                        int lv_gain = db.uaf.base_level_gain + db.uaf.card_num_level_bonus[eff_card_num];
+                        if (obs_sh > 0) lv_gain *= db.uaf.shining_level_gain_mult;
+                        lv_gain += link_num;
+                        if (extra.last_turn_not_train) lv_gain += db.uaf.non_train_prev_turn_level_bonus;
+                        extra.train_level_gain[t] = static_cast<int8_t>(lv_gain);
                     }
                 }
             }
@@ -833,6 +922,8 @@ bool build_uaf_state_from_json(
     }
     return true;
 }
+
+namespace {
 
 class UafScenarioEngine final : public IScenarioEngine {
 public:
@@ -1162,10 +1253,15 @@ void UafScenario::legal_actions(
         if (has_negative_status(s.statuses)) {
             out.push_back(Action{ACT_INFIRMARY, 0});
         }
-        if (s.turn >= 13 && s.turn < db.constants.career_turns) {
-            const int best_race = db.best_race_index_at_turn(s.turn, s.fans, s.is_dirt_uma);
+        if (s.turn >= 13 && s.turn < db.constants.career_turns && s.energy >= 15) {
+            const int best_race = db.best_race_index_at_turn(
+                s.turn, s.fans, s.is_dirt_uma, s.distance_apt_mask);
             if (best_race >= 0) {
-                out.push_back(Action{ACT_RACE, static_cast<int16_t>(best_race)});
+                const int bucket = GameDatabase::optional_grade_bucket(db.races[best_race].grade_name);
+                const int min_race_energy = std::max(15, -db.ura.optional_rewards[bucket].energy);
+                if (s.energy >= min_race_energy) {
+                    out.push_back(Action{ACT_RACE, static_cast<int16_t>(best_race)});
+                }
             }
         }
     }
@@ -1474,15 +1570,20 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
         extra.last_turn_not_train = true;
     } else if (action.kind == ACT_RACE) {
         int race_idx = static_cast<int>(action.param);
-        if (race_idx <= 0 || race_idx >= static_cast<int>(db.races.size())) {
-            race_idx = db.best_race_index_at_turn(s.turn, s.fans, s.is_dirt_uma);
+        if (race_idx < 0 || race_idx >= static_cast<int>(db.races.size())) {
+            race_idx = db.best_race_index_at_turn(
+                s.turn, s.fans, s.is_dirt_uma, s.distance_apt_mask);
         }
         if (race_idx >= 0) {
             const RaceData& race = db.races[race_idx];
             const int bucket = GameDatabase::optional_grade_bucket(race.grade_name);
             const OptionalRaceReward& rwd = db.ura.optional_rewards[bucket];
+            const int energy_before = static_cast<int>(s.energy);
             apply_race_reward(s, rwd.all_stats, rwd.skill_pt, race.fans_1st);
             add_energy(s, rwd.energy);
+            if (energy_before < -rwd.energy) {
+                add_mood(s, -1);
+            }
             if (rng.bernoulli(0.10)) add_mood(s, 1);
             extra.optional_races_won++;
             s.consecutive_races++;

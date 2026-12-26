@@ -54,6 +54,7 @@ struct UmaData {
     std::array<std::array<int, 5>, 6> initial_stats_by_star{};  // index 1..5
     StaticVec<int8_t, 24> mandatory_race_turns{};
     bool is_dirt_primary = false;
+    std::array<int8_t, 4> distance_apt_scores = {7, 7, 7, 7};  // short, mile, medium, long
 };
 
 struct RaceData {
@@ -364,7 +365,7 @@ public:
     const UmaData* find_uma(int uma_id) const;
     const EventContext* find_event(const std::string& event_id) const;
     const std::vector<int>& races_at_turn(int turn) const;
-    int best_race_index_at_turn(int turn, int current_fans, bool prefer_dirt) const;
+    int best_race_index_at_turn(int turn, int current_fans, bool prefer_dirt, uint8_t distance_mask = 0x0Fu) const;
 
     static int optional_grade_bucket(const std::string& grade_name);
 };

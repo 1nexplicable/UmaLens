@@ -623,6 +623,7 @@ class UmaOverlayWindow(QMainWindow):
         self._watch_error_raised.connect(self._handle_auto_watch_error)
 
         self.drawer.manual_tab.apply_requested.connect(self._on_manual_apply)
+        self.drawer.manual_tab.friend_state_changed.connect(self._on_friend_state_changed)
         self.drawer.deck_tab.apply_requested.connect(self._on_deck_apply)
         self.drawer.deck_tab.read_formation_requested.connect(self.trigger_scan_formation)
         self.drawer.settings_tab.settings_changed.connect(self._on_settings_saved)
@@ -1414,15 +1415,19 @@ class UmaOverlayWindow(QMainWindow):
             self.drawer_toggle_btn.setChecked(True)
         self.drawer.setCurrentIndex(1)
 
-        # Immediately sync matched Uma & deck into tracker + session config while keeping pending crops for correction learning
-        deck_data = self.drawer.deck_tab.collect_deck_and_uma()
-        self.session_cfg.uma_id = deck_data["uma_id"]
-        self.session_cfg.uma_stars = deck_data["uma_stars"]
-        self.session_cfg.deck = deck_data["deck_slots"]
-        with self._tracker_lock:
-            self.tracker.set_uma(int(deck_data["uma_id"]), stars=int(deck_data["uma_stars"]))
-            self.tracker.set_deck_ids([(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_data["cards"]])
-        self.config_store.save_session_config(self.session_cfg)
+        # Only auto-sync & persist when Uma and all 6 support cards matched cleanly.
+        if result.uma_id is not None and result.matched_card_count == 6:
+            deck_data = self.drawer.deck_tab.collect_deck_and_uma()
+            self.session_cfg.uma_id = deck_data["uma_id"]
+            self.session_cfg.uma_stars = deck_data["uma_stars"]
+            self.session_cfg.deck = deck_data["deck_slots"]
+            with self._tracker_lock:
+                self.tracker.set_uma(int(deck_data["uma_id"]), stars=int(deck_data["uma_stars"]))
+                self.tracker.set_deck_ids(
+                    [(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_data["cards"]],
+                    preserve_prototypes=True,
+                )
+            self.config_store.save_session_config(self.session_cfg)
 
         # Deck tab's formation_status_lbl already displays the exact result; avoid duplicating it in the top banner.
         self.hide_notice()
@@ -1738,7 +1743,23 @@ class UmaOverlayWindow(QMainWindow):
     def _on_manual_apply(self, overrides: dict[str, Any]) -> None:
         self.trigger_reinfer(state_overrides=overrides, prefer_event=False)
 
+    def _on_friend_state_changed(self, friend_stage: int, friend_outing_step: int) -> None:
+        with self._tracker_lock:
+            self.tracker.override_friend_state(
+                friend_stage=int(friend_stage),
+                friend_outing_step=int(friend_outing_step),
+            )
+        self.trigger_reinfer(
+            state_overrides={
+                "friend_stage": int(friend_stage),
+                "friend_outing_step": int(friend_outing_step),
+            },
+            prefer_event=False,
+        )
+
     def _on_deck_apply(self, deck_data: dict[str, Any]) -> None:
+        old_ids = [int(s.card_id) for s in self.tracker.state.deck]
+        new_ids = [int(c["card_id"]) for c in deck_data["cards"]]
         self.session_cfg.goal_key = deck_data["goal_key"]
         self.session_cfg.custom_goal = deck_data["custom_goal"]
         self.session_cfg.course = deck_data["course"]
@@ -1747,11 +1768,15 @@ class UmaOverlayWindow(QMainWindow):
         self.session_cfg.deck = deck_data["deck_slots"]
         if deck_data.get("active_preset_name"):
             self.session_cfg.active_preset_name = deck_data["active_preset_name"]
+        self.config_store.save_session_config(self.session_cfg)
+        if old_ids and set(old_ids) != set(new_ids):
+            self.show_notice("卡组已更新并保存；如已在训练回合，建议重按 F6 刷新当前站位。", warn=False)
         self.trigger_reinfer(deck_config={
             "scenario": str(self.scenario_combo.currentData() or "uaf"),
             "uma_id": deck_data["uma_id"],
             "uma_stars": deck_data["uma_stars"],
             "cards": deck_data["cards"],
+            "preserve_prototypes": True,
         })
 
     def _on_settings_saved(self, settings: dict[str, Any]) -> None:

@@ -634,6 +634,10 @@ bool GameDatabase::load_from_dir(const std::string& data_dir, bool load_events, 
                 const int turf = aptitude_rank_score(apt.value("turf", std::string("G")));
                 const int dirt = aptitude_rank_score(apt.value("dirt", std::string("G")));
                 u.is_dirt_primary = (dirt > turf);
+                u.distance_apt_scores[0] = static_cast<int8_t>(aptitude_rank_score(apt.value("short", std::string("G"))));
+                u.distance_apt_scores[1] = static_cast<int8_t>(aptitude_rank_score(apt.value("mile", std::string("G"))));
+                u.distance_apt_scores[2] = static_cast<int8_t>(aptitude_rank_score(apt.value("medium", std::string("G"))));
+                u.distance_apt_scores[3] = static_cast<int8_t>(aptitude_rank_score(apt.value("long", std::string("G"))));
             }
             umas.emplace(u.uma_id, std::move(u));
         }
@@ -764,10 +768,17 @@ const std::vector<int>& GameDatabase::races_at_turn(int turn) const {
     return races_by_turn[turn];
 }
 
-int GameDatabase::best_race_index_at_turn(int turn, int current_fans, bool prefer_dirt) const {
-    (void)current_fans;
+int GameDatabase::best_race_index_at_turn(
+    int turn,
+    int current_fans,
+    bool prefer_dirt,
+    uint8_t distance_mask) const {
     const auto& list = races_at_turn(turn);
     if (list.empty()) return -1;
+
+    // Preserve sentinel default fans==1 used when client hasn't OCR'd fan count;
+    // enforce need_fan_count strictly for fans==0 and all known fan counts (>1).
+    const bool enforce_fans = (current_fans != 1);
 
     int best_idx = -1;
     int best_score = -1000000;
@@ -775,6 +786,11 @@ int GameDatabase::best_race_index_at_turn(int turn, int current_fans, bool prefe
         const RaceData& r = races[idx];
         // Skip Maiden races after debut
         if (r.grade_name == "Maiden") continue;
+        if (enforce_fans && current_fans < r.need_fan_count) continue;
+        const int dist_cat = (r.distance_m <= 1400) ? 0
+                           : (r.distance_m <= 1800) ? 1
+                           : (r.distance_m <= 2400) ? 2 : 3;
+        if (distance_mask != 0u && ((distance_mask >> dist_cat) & 1u) == 0u) continue;
         // Prefer G1 > G2 > G3 > OP > Pre-OP (lower grade code = higher prestige), matching ground if possible.
         const int ground_bonus = (r.ground == (prefer_dirt ? 1 : 0)) ? 100000 : 0;
         const int grade_score = (1000 - r.grade) * 100;

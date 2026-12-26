@@ -39,6 +39,7 @@ struct BaseState {
     int uma_id = 0;
     int8_t uma_stars = 3;
     bool is_dirt_uma = false;
+    uint8_t distance_apt_mask = 0x0Fu;  // bit 0..3: short, mile, medium, long (B+ aptitude)
 
     int8_t turn = 0;
     int8_t total_turns = 78;

@@ -373,8 +373,9 @@ def build_slot_cost_matrix(
                 if d_type != 6 and 0 <= d_type <= 4 and d_type != tab_id:
                     c += rainbow_mismatch_penalty
 
-            # 5) Bond continuity weak tie-breaker
-            if d_bond is not None:
+            # 5) Bond continuity weak tie-breaker (skip on cold start without prototypes so
+            #    mid-run grown bond like 85 never penalizes lower initial_bond=20 vs 30).
+            if d_bond is not None and any_emb_pair:
                 d_b = float(d_bond)
                 if o_bars is not None:
                     bars = int(o_bars)

@@ -500,6 +500,64 @@ def _reconcile_ssr_lb(diamond_count: int, level: int | None) -> int:
     return lb
 
 
+def _anchor_formation_cfg(arr_rgb: np.ndarray, fcfg: dict[str, Any]) -> dict[str, Any]:
+    """Dynamically anchor ``uma_name`` / ``uma_stars`` / ``cards`` Y-coords to green section bars.
+
+    Prevents scenario header banners (e.g. UAF ``Ready GO!``) from shifting ROIs and tap targets
+    onto ``效果一览``; falls back safely to the static layout coordinates if bars are absent.
+    """
+    if arr_rgb.ndim != 3 or arr_rgb.shape[0] < 900 or arr_rgb.shape[1] < 500:
+        return fcfg
+    hsv = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2HSV)
+    gmask = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 65) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 120)
+    # Scan left/mid width (x=40..500) to avoid right-side buttons like 因子一览 / 效果一览.
+    row_frac = gmask[:, 40:500].mean(axis=1)
+    bands: list[tuple[int, int]] = []
+    in_band = False
+    start_y = 0
+    for y in range(100, min(860, len(row_frac))):
+        if row_frac[y] >= 0.35 and not in_band:
+            in_band = True
+            start_y = y
+        elif row_frac[y] < 0.35 and in_band:
+            in_band = False
+            if 14 <= (y - start_y) <= 36:
+                bands.append((start_y, y))
+    if not bands:
+        return fcfg
+
+    uma_bar = next((b for b in bands if 100 <= b[0] <= 340), None)
+    assist_bar = next((b for b in reversed(bands) if 540 <= b[0] <= 840), None)
+    if uma_bar is None and assist_bar is None:
+        return fcfg
+
+    anchored = json.loads(json.dumps(fcfg))
+    if uma_bar is not None:
+        u_bot = uma_bar[1]
+        old_un = anchored["uma_name"]
+        new_un_y0 = u_bot + 40
+        if abs(new_un_y0 - int(old_un[1])) <= 180:
+            un_h = int(old_un[3]) - int(old_un[1])
+            anchored["uma_name"] = [int(old_un[0]), new_un_y0, int(old_un[2]), new_un_y0 + un_h]
+            old_sy0, old_sy1 = int(anchored["uma_stars_y"][0]), int(anchored["uma_stars_y"][1])
+            sy_h = max(16, old_sy1 - old_sy0)
+            new_sy0 = u_bot + 131
+            if abs(new_sy0 - old_sy0) <= 180:
+                anchored["uma_stars_y"] = [new_sy0, new_sy0 + sy_h]
+
+    if assist_bar is not None:
+        ccfg = anchored["cards"]
+        old_y0 = int(ccfg["y0"])
+        dy = (assist_bar[1] + 15) - old_y0
+        if abs(dy) <= 180 and dy != 0:
+            ccfg["y0"] = old_y0 + dy
+            ccfg["y1"] = int(ccfg["y1"]) + dy
+            for k in ("friend_ribbon_y", "diamonds_y_normal", "diamonds_y_friend"):
+                if k in ccfg and len(ccfg[k]) == 2:
+                    ccfg[k] = [int(ccfg[k][0]) + dy, int(ccfg[k][1]) + dy]
+    return anchored
+
+
 def parse_formation_frame(
     image: Image.Image,
     ocr: OcrEngine,
@@ -520,6 +578,7 @@ def parse_formation_frame(
         )
 
     arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    fcfg = _anchor_formation_cfg(arr, fcfg)
     hsv_full = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
 
     # 1) Trained Uma name + ID + stars
