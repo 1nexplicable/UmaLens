@@ -122,7 +122,8 @@ def classify_mood_hsv(
     return (best_label, best_val, round(conf, 4))
 
 
-def _detect_chevron_fast(arr: np.ndarray, tcfg: dict[str, Any]) -> str | None:
+def detect_chevron_tab_from_rgb(arr: np.ndarray, tcfg: dict[str, Any]) -> str | None:
+    """Return the training tab key (or ``ss_match``) displaying the golden ``决定`` chevron."""
     if "decide_chevron_y" not in tcfg or "button_centers_x" not in tcfg:
         return None
     y0, y1 = (int(v) for v in tcfg["decide_chevron_y"])
@@ -138,12 +139,16 @@ def _detect_chevron_fast(arr: np.ndarray, tcfg: dict[str, Any]) -> str | None:
             continue
         hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
         gold_ratio = float(
-            ((hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 200)).mean()
+            ((hsv[:, :, 0] >= 22) & (hsv[:, :, 0] <= 31) & (hsv[:, :, 1] >= 165) & (hsv[:, :, 2] >= 225)).mean()
         )
         if gold_ratio > best_ratio:
             best_ratio = gold_ratio
             best_key = key
     return best_key if best_ratio >= 0.16 else None
+
+
+def _detect_chevron_fast(arr: np.ndarray, tcfg: dict[str, Any]) -> str | None:
+    return detect_chevron_tab_from_rgb(arr, tcfg)
 
 
 def _energy_bar_presence(arr: np.ndarray, layout: dict[str, Any]) -> float:
@@ -316,4 +321,5 @@ __all__ = [
     "FastPageGate",
     "PageGateResult",
     "classify_mood_hsv",
+    "detect_chevron_tab_from_rgb",
 ]

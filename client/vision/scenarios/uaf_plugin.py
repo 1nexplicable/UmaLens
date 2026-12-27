@@ -71,6 +71,10 @@ def _pink_badge_mask(arr_rgb: np.ndarray) -> np.ndarray:
 
 def _parse_button_lv(text: str, *, strict: bool) -> int | None:
     norm = unicodedata.normalize("NFKC", text or "").strip()
+    if not norm or norm.startswith("+"):
+        return None
+    if re.search(r"(?i)lv\s*最大", norm):
+        return 100
     m = _LV_STRICT_RE.search(norm) if strict else _LV_LOOSE_RE.search(norm)
     if m is None:
         return None
@@ -261,12 +265,7 @@ class UafVisionPlugin(ScenarioVisionPlugin):
                     continue
                 if sel_idx is not None and idx == sel_idx and "raised" in bdict:
                     raw = str(ocr.read_line(_crop(img, bdict["raised"]), upscale=2.0) or "")
-                    lv = _parse_button_lv(raw, strict=False)
-                    if lv is None:
-                        lv = normalize_uaf_int(raw)
-                        if lv is not None and not (1 <= lv <= 100):
-                            lv = None
-                    tab_levels[idx] = lv
+                    tab_levels[idx] = _parse_button_lv(raw, strict=False)
                 else:
                     raw_n = str(ocr.read_line(_crop(img, bdict["normal"]), upscale=2.0) or "") if "normal" in bdict else ""
                     lv = _parse_button_lv(raw_n, strict=True)

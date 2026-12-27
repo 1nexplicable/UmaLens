@@ -353,11 +353,17 @@ def test_fast_scanner_uaf_legacy_path_ss_match_and_missing_turn_clear() -> None:
             idx = max(0, min(len(tabs_seq) - 1, (r - 100) // 10))
             tab = tabs_seq[idx]
             self.calls.append((kwargs.get("known_selected_training") or tab, bool(kwargs.get("skip_turn_static"))))
+            tabs = ("speed", "stamina", "power", "guts", "wit")
+            d = [0, 0, 0, 0, 0, 0]
+            if tab in tabs:
+                d[tabs.index(tab)] = 10
+            else:
+                d[0] = 10
             return (
                 CommonFrameParse(
                     page_type="training",
                     header={"turn": None},
-                    training={"selected_training": tab, "deltas": [10, 0, 0, 0, 0, 0]},
+                    training={"selected_training": tab, "deltas": d},
                 ),
                 None,
             )
@@ -388,7 +394,7 @@ def test_fast_scanner_uaf_legacy_path_ss_match_and_missing_turn_clear() -> None:
     assert watcher._last_seq == 6
     assert watcher.feed_packet(_make_pkt(5)) is False
     # Stale guts delta=99 was cleared and replaced by fresh 10.
-    assert larc_tracker.state.observed_train_deltas["guts"] == [10, 0, 0, 0, 0, 0]
+    assert larc_tracker.state.observed_train_deltas["guts"] == [0, 0, 0, 10, 0, 0]
 
 
 def test_state_tracker_detail_epoch_bump_and_multiple_rival_npc() -> None:

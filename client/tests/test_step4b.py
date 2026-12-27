@@ -51,6 +51,12 @@ def _make_training_parse(
     portraits: list[dict[str, Any]] | None = None,
     level: int = 2,
 ) -> CommonFrameParse:
+    tabs = ("speed", "stamina", "power", "guts", "wit")
+    if tab == "speed" or tab not in tabs:
+        deltas = [20, 0, 10, 0, 0, 5]
+    else:
+        deltas = [0, 0, 0, 0, 0, 5]
+        deltas[tabs.index(tab)] = 20
     return CommonFrameParse(
         page_type="training",
         header={
@@ -67,7 +73,7 @@ def _make_training_parse(
             "stats": stats or [238, 176, 305, 192, 163],
             "stat_caps": [1432, 1409, 1425, 1400, 1409],
             "skill_pt": pt,
-            "deltas": [20, 0, 10, 0, 0, 5],
+            "deltas": deltas,
             "fail_rate_pct": 0,
             "portraits": portraits or [],
         },

@@ -11,7 +11,7 @@ from PIL import Image
 from client.core.fast_scanner import FastTurnScanner, detect_tab_chevron_highlight
 from client.core.state_tracker import StateTracker
 from client.device.capture import FramePacket
-from client.vision.common_parser import load_layout_for_scenario
+from client.vision.common_parser import CommonFrameParse, _detect_selected_tab_by_chevron, load_layout_for_scenario
 from client.vision.core.anchor_align import ContentRect
 from client.vision.core.page_gate import FastPageGate
 from client.vision.scenarios.uaf_plugin import UafVisionPlugin
@@ -160,3 +160,103 @@ def test_uaf_chevron_y_ignores_yellow_stamina_card_and_selects_wit() -> None:
     assert gate_res.page_type == "training"
     assert gate_res.selected_tab == "wit"
     assert gate_res.used_ocr is False
+
+
+def test_uaf_chevron_rejects_blonde_hair_and_selects_wit() -> None:
+    layout = load_layout_for_scenario("uaf")
+    tcfg = layout["training"]
+    y0, y1 = (int(v) for v in tcfg["decide_chevron_y"])
+    sta_cx = int(tcfg["button_centers_x"][1])
+    wit_cx = int(tcfg["button_centers_x"][4])
+
+    arr = np.full((1280, 720, 3), (70, 75, 88), dtype=np.uint8)
+    eb = layout["header"]["energy_bar"]
+    arr[eb["y0"] : eb["y1"], eb["x0"] : eb["x1"]] = (55, 205, 85)
+    arr[1184:1236, 18:142] = (248, 248, 248)
+
+    # Measured Neo Universe blonde-hair RGB (H~18.8, S~123, V~225) covering stamina chevron band.
+    arr[y0:y1, sta_cx - 35 : sta_cx + 35] = (225, 185, 117)
+    hair_only_img = Image.fromarray(arr, mode="RGB")
+    assert detect_tab_chevron_highlight(hair_only_img, layout) is None
+    assert _detect_selected_tab_by_chevron(hair_only_img, tcfg) is None
+
+    # Realistic golden 决定 chevron (255, 223, 64; H=26, S=191, V=255) on wit must beat blonde hair on stamina.
+    arr[y0:y1, wit_cx - 32 : wit_cx + 32] = (255, 223, 64)
+    wit_img = Image.fromarray(arr, mode="RGB")
+    assert detect_tab_chevron_highlight(wit_img, layout) == "wit"
+    assert _detect_selected_tab_by_chevron(wit_img, tcfg) == "wit"
+    gate_res = FastPageGate().classify(arr, layout, ocr=None, plugin=UafVisionPlugin())
+    assert gate_res.page_type == "training"
+    assert gate_res.selected_tab == "wit"
+
+
+def test_state_tracker_blocks_mismatched_tab_deltas_unless_capped() -> None:
+    tracker = StateTracker(scenario="uaf")
+    parsed_bad = CommonFrameParse(
+        page_type="training",
+        header={"turn": 68, "energy": 100, "max_energy": 100, "mood": 5},
+        training={
+            "selected_training": "stamina",
+            "facility_level": 1,
+            "stats": [1416, 1156, 995, 839, 673],
+            "stat_caps": [1705, 1557, 1564, 1500, 1307],
+            "skill_pt": 2586,
+            "base_deltas": [3, 0, 0, 6, 36, 25],
+            "deltas": [3, 0, 0, 6, 36, 25],
+            "portraits": [],
+        },
+    )
+    tracker.ingest_frame(parsed_bad)
+    assert "stamina" not in tracker.state.observed_train_deltas
+    assert "stamina" not in tracker.state.scanned_tabs
+    assert tracker.state.stats == [1416, 1156, 995, 839, 673]
+    assert tracker.state.skill_pt == 2586
+
+    # When stamina is at/near cap, zero stamina gain with large cross-stat gain is legitimate.
+    parsed_capped = CommonFrameParse(
+        page_type="training",
+        header={"turn": 68, "energy": 100, "max_energy": 100, "mood": 5},
+        training={
+            "selected_training": "stamina",
+            "facility_level": 1,
+            "stats": [1416, 1557, 995, 839, 673],
+            "stat_caps": [1705, 1557, 1564, 1500, 1307],
+            "skill_pt": 2586,
+            "base_deltas": [3, 0, 0, 6, 36, 25],
+            "deltas": [3, 0, 0, 6, 36, 25],
+            "portraits": [],
+        },
+    )
+    tracker.ingest_frame(parsed_capped)
+    assert tracker.state.observed_train_deltas["stamina"] == [3, 0, 0, 6, 36, 25]
+    assert "stamina" in tracker.state.scanned_tabs
+
+
+def test_uaf_raised_button_rejects_bare_gain_badges_and_keeps_lv() -> None:
+    layout = load_layout_for_scenario("uaf")
+    plugin = UafVisionPlugin()
+    img = Image.new("RGB", (720, 1280), (90, 95, 110))
+
+    for bad_text in ("+4", "41", "+3", "Ki"):
+        ocr = _StubOcr(text=bad_text)
+        st = plugin.parse_training_overlay(
+            img,
+            layout,
+            ocr=ocr,  # type: ignore[arg-type]
+            selected_training="guts",
+            skip_turn_static=True,
+        )
+        assert st.tab_sport_levels[3] is None, f"Expected None for {bad_text!r}"
+        assert st.selected_sport_level is None, f"Expected None for {bad_text!r}"
+
+    for good_text, exp_lv in (("Lv 50", 50), ("Lv 最大", 100)):
+        ocr = _StubOcr(text=good_text)
+        st = plugin.parse_training_overlay(
+            img,
+            layout,
+            ocr=ocr,  # type: ignore[arg-type]
+            selected_training="guts",
+            skip_turn_static=True,
+        )
+        assert st.tab_sport_levels[3] == exp_lv
+        assert st.selected_sport_level == exp_lv

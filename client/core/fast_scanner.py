@@ -31,6 +31,7 @@ from client.vision.common_parser import (
     parse_frame,
 )
 from client.vision.core.anchor_align import ContentRect
+from client.vision.core.page_gate import detect_chevron_tab_from_rgb
 from client.vision.larc_parser import LarcTrainingState, parse_larc_overlay
 from client.vision.ocr import OcrEngine
 from client.vision.portrait_matcher import PortraitMatcher
@@ -191,32 +192,7 @@ def detect_tab_chevron_highlight(image: Image.Image, layout: dict[str, Any]) -> 
     tcfg = layout.get("training") or {}
     if "decide_chevron_y" not in tcfg or "button_centers_x" not in tcfg:
         return None
-    y0, y1 = (int(v) for v in tcfg["decide_chevron_y"])
-    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
-    candidates: list[tuple[str, int]] = list(zip(TRAINING_NAMES, [int(x) for x in tcfg["button_centers_x"]]))
-    if "ss_button_center_x" in tcfg:
-        candidates.append(("ss_match", int(tcfg["ss_button_center_x"])))
-
-    best_key: str | None = None
-    best_ratio = 0.0
-    for key, cx in candidates:
-        x0 = max(0, cx - 35)
-        x1 = min(arr.shape[1], cx + 35)
-        patch = arr[max(0, y0) : min(arr.shape[0], y1), x0:x1]
-        if patch.size == 0:
-            continue
-        hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
-        gold_mask = (
-            (hsv[:, :, 0] >= 18)
-            & (hsv[:, :, 0] <= 34)
-            & (hsv[:, :, 1] >= 120)
-            & (hsv[:, :, 2] >= 200)
-        )
-        gold_ratio = float(gold_mask.mean())
-        if gold_ratio > best_ratio:
-            best_ratio = gold_ratio
-            best_key = key
-    return best_key if best_ratio >= 0.16 else None
+    return detect_chevron_tab_from_rgb(np.asarray(image.convert("RGB"), dtype=np.uint8), tcfg)
 
 
 def _roi_mad(prev_arr: np.ndarray, curr_arr: np.ndarray, box: list[int] | tuple[int, int, int, int]) -> float:

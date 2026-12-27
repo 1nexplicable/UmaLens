@@ -650,6 +650,35 @@ class StateTracker:
             "hint_cards": hint_cards,
         }
 
+    def _is_tab_delta_mismatched(self, tab_name: str, tr: dict[str, Any]) -> bool:
+        """Return True if observed deltas contradict ``tab_name``'s primary stat (unless capped)."""
+        t_idx = TRAINING_NAMES.index(tab_name)
+        check_d: list[int] | None = None
+        base_deltas = tr.get("base_deltas")
+        if isinstance(base_deltas, list) and len(base_deltas) >= 5:
+            cand = [max(0, int(v or 0)) for v in base_deltas[:5]]
+            if sum(cand) > 0:
+                check_d = cand
+        if check_d is None:
+            deltas = tr.get("deltas")
+            if isinstance(deltas, list) and len(deltas) >= 5:
+                cand = [max(0, int(v or 0)) for v in deltas[:5]]
+                if sum(cand) > 0:
+                    check_d = cand
+        if check_d is None:
+            return False
+        at_cap = (
+            len(self.state.stats) == 5
+            and len(self.state.stat_caps) == 5
+            and self.state.stat_caps[t_idx] > 0
+            and self.state.stats[t_idx] >= self.state.stat_caps[t_idx] - 2
+        )
+        if at_cap:
+            return False
+        primary_val = check_d[t_idx]
+        max_other_val = max(check_d[k] for k in range(5) if k != t_idx)
+        return primary_val == 0 and max_other_val >= 8
+
     def ingest_frame(
         self,
         parsed: CommonFrameParse,
@@ -682,7 +711,7 @@ class StateTracker:
             tr = parsed.training
             self._ingest_stats_block(tr)
             sel = tr.get("selected_training")
-            if sel in TRAINING_NAMES:
+            if sel in TRAINING_NAMES and not self._is_tab_delta_mismatched(sel, tr):
                 self.state.selected_training = str(sel)
                 t_idx = TRAINING_NAMES.index(sel)
                 lv = tr.get("facility_level")

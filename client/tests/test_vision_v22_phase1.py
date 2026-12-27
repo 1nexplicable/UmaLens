@@ -95,6 +95,15 @@ def _make_packet(seq: int, img: Image.Image, rect: ContentRect | None = None) ->
 
 
 def _make_training_parse(tab: str, turn: int = 12, deltas: list[int] | None = None) -> CommonFrameParse:
+    tabs = ("speed", "stamina", "power", "guts", "wit")
+    if deltas is None:
+        if tab == "speed" or tab not in tabs:
+            eff_deltas = [20, 0, 10, 0, 0, 5]
+        else:
+            eff_deltas = [0, 0, 0, 0, 0, 5]
+            eff_deltas[tabs.index(tab)] = 20
+    else:
+        eff_deltas = deltas
     return CommonFrameParse(
         page_type="training",
         header={
@@ -110,7 +119,7 @@ def _make_training_parse(tab: str, turn: int = 12, deltas: list[int] | None = No
             "stats": [200, 180, 210, 170, 160],
             "stat_caps": [1400, 1400, 1400, 1400, 1400],
             "skill_pt": 150,
-            "deltas": deltas or [20, 0, 10, 0, 0, 5],
+            "deltas": eff_deltas,
             "fail_rate_pct": 0,
             "portraits": [],
         },
@@ -1150,6 +1159,12 @@ def test_fast_turn_scanner_capture_first_parse_after_and_skip_flags(monkeypatch:
         parse_kwargs_seen.append(dict(kwargs))
         skip_hdr = bool(kwargs.get("skip_header"))
         skip_st = bool(kwargs.get("skip_stats"))
+        tabs = ("speed", "stamina", "power", "guts", "wit")
+        if tab == "speed" or tab not in tabs:
+            d = [10, 0, 5, 0, 0, 8]
+        else:
+            d = [0, 0, 0, 0, 0, 8]
+            d[tabs.index(tab)] = 10
         return CommonFrameParse(
             page_type="training",
             header={} if skip_hdr else {"date_text": "经典级 1月上半月", "turn": 24, "turns_left": 12, "energy_pct": 65.0, "mood": 5},
@@ -1159,7 +1174,7 @@ def test_fast_turn_scanner_capture_first_parse_after_and_skip_flags(monkeypatch:
                 "stats": [] if skip_st else [510, 420, 480, 390, 405],
                 "stat_caps": [] if skip_st else [1500, 1450, 1450, 1400, 1450],
                 "skill_pt": None if skip_st else 388,
-                "deltas": [10, 0, 5, 0, 0, 8],
+                "deltas": d,
                 "fail_rate_pct": 0,
                 "portraits": [],
             },
