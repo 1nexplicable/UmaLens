@@ -538,6 +538,9 @@ def _safe_log_infer(
     req: dict[str, Any] | None,
     resp: dict[str, Any] | None,
     err: str,
+    uaf_detail_synced: bool = False,
+    uaf_detail_sync_ms: float = 0.0,
+    uaf_detail_sync_status: str = "skipped",
 ) -> None:
     if diag_logger is None:
         return
@@ -553,6 +556,9 @@ def _safe_log_infer(
             "taps_performed": int(scan_res.taps_performed) if scan_res is not None else 0,
             "last_timeout_diag": str(last_timeout_diag or ""),
             "sync_status": str(snap.sync_status),
+            "uaf_detail_synced": bool(uaf_detail_synced),
+            "uaf_detail_sync_ms": round(float(uaf_detail_sync_ms), 2),
+            "uaf_detail_sync_status": str(uaf_detail_sync_status or "skipped"),
             "turn_vision_summary": build_turn_vision_summary(tab_summaries, snap),
         }
         diag_logger.log_infer(
@@ -920,6 +926,9 @@ def scan_and_infer_task(
 
         last_timeout_diag = ""
         last_sweep_abort: str | None = None
+        last_uaf_detail_synced = False
+        last_uaf_detail_sync_ms = 0.0
+        last_uaf_detail_sync_status = "skipped"
         tab_summaries: dict[str, dict[str, Any]] = {}
         if scan_mode == "auto_5tab":
             touch: FastTouchClient | None = None
@@ -951,6 +960,9 @@ def scan_and_infer_task(
             )
             last_timeout_diag = scanner.last_timeout_diag
             last_sweep_abort = getattr(scanner, "last_sweep_abort", None)
+            last_uaf_detail_synced = bool(getattr(scanner, "last_uaf_detail_synced", False))
+            last_uaf_detail_sync_ms = float(getattr(scanner, "last_uaf_detail_sync_ms", 0.0))
+            last_uaf_detail_sync_status = str(getattr(scanner, "last_uaf_detail_sync_status", "skipped"))
             tab_summaries = dict(getattr(scanner, "last_tab_summaries", None) or {})
             if diag_logger is not None:
                 try:
@@ -1074,6 +1086,9 @@ def scan_and_infer_task(
                 req=req,
                 resp=resp,
                 err=err,
+                uaf_detail_synced=last_uaf_detail_synced,
+                uaf_detail_sync_ms=last_uaf_detail_sync_ms,
+                uaf_detail_sync_status=last_uaf_detail_sync_status,
             )
             return InferOutcome(
                 mode=mode,

@@ -30,11 +30,15 @@ int npc_bonus_tier(int bond, const std::array<int, 4>& thresholds, const std::ar
 
 int calculate_real_status_gain(const BaseState& s, int stat_idx, int gain) noexcept {
     if (stat_idx == STAT_PT || gain <= 0) return gain;
-    const int cur = s.stats[stat_idx];
+    const int cur = static_cast<int>(s.stats[stat_idx]);
+    const int headroom = std::max(0, static_cast<int>(s.stat_caps[stat_idx]) - cur);
+    if (headroom <= 0) return 0;
     const int next = cur + gain;
-    if (next <= 1200) return gain;
-    if (gain == 1) return 2;
-    return (next / 2) * 2 - cur;
+    int real_gain = gain;
+    if (next > 1200) {
+        real_gain = (gain == 1) ? 2 : ((next / 2) * 2 - cur);
+    }
+    return std::min(real_gain, headroom);
 }
 
 void add_stat(BaseState& s, int idx, int delta) noexcept {

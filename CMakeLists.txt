@@ -18,6 +18,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
 option(UMA_ENABLE_ONNXRUNTIME "Enable ONNX Runtime C++ backend" OFF)
+option(UMA_ENABLE_CUDA "Enable ONNX Runtime CUDA EP" OFF)
 
 add_library(uma_core STATIC
     src/core/database.cpp
@@ -62,6 +63,13 @@ if(UMA_ENABLE_ONNXRUNTIME)
         if(EXISTS "${ORT_INCLUDE_DIR}/dml_provider_factory.h")
             target_compile_definitions(uma_core PUBLIC UMA_ORT_HAS_DIRECTML)
         endif()
+        get_filename_component(ORT_LIB_DIR "${ORT_LIBRARY}" DIRECTORY)
+        if(UMA_ENABLE_CUDA OR EXISTS "${ORT_LIB_DIR}/onnxruntime_providers_cuda.dll" OR EXISTS "${ORT_LIB_DIR}/libonnxruntime_providers_cuda.so")
+            target_compile_definitions(uma_core PUBLIC UMA_ORT_HAS_CUDA)
+        endif()
+        if(WIN32)
+            file(GLOB ORT_RUNTIME_DLLS "${ORT_LIB_DIR}/onnxruntime*.dll")
+        endif()
     else()
         message(WARNING "UMA_ENABLE_ONNXRUNTIME is ON, but ONNX Runtime headers/lib were not found; building pure MCTS fallback.")
     endif()
@@ -90,3 +98,12 @@ enable_testing()
 add_executable(uma_tests tests/test_core_formulas.cpp)
 target_link_libraries(uma_tests PRIVATE uma_core)
 add_test(NAME uma_core_tests COMMAND uma_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+if(WIN32 AND ORT_RUNTIME_DLLS)
+    foreach(_uma_target uma_engine uma_tests)
+        add_custom_command(TARGET ${_uma_target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ORT_RUNTIME_DLLS} "$<TARGET_FILE_DIR:${_uma_target}>"
+            COMMENT "Copying ONNX Runtime DLLs for ${_uma_target}"
+        )
+    endforeach()
+endif()

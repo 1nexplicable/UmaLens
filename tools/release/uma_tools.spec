@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for UmaTools CN Assistant (Windows x64 portable onedir build)."""
+"""PyInstaller spec for Umalens CN Assistant (Windows x64 portable onedir build)."""
 
 from __future__ import annotations
 
@@ -223,7 +223,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="UmaTools",
+    name="Umalens",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -243,5 +243,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="UmaTools",
+    name="Umalens",
 )

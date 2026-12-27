@@ -35,6 +35,8 @@ from client.vision.larc_parser import LarcTrainingState, parse_larc_overlay
 from client.vision.ocr import OcrEngine
 from client.vision.portrait_matcher import PortraitMatcher
 from client.vision.scenarios import ScenarioVisionPlugin, get_scenario_plugin
+from client.vision.scenarios.uaf_plugin import should_sync_uaf_detail
+from client.vision.uaf_parser import UafTrainingState
 
 from .diagnostic_logger import summarize_parsed_frame
 from .state_tracker import ScanResult, StateTracker
@@ -312,6 +314,9 @@ class FastTurnScanner:
         scenario_plugin: ScenarioVisionPlugin | None = None,
         tracker_lock: threading.RLock | None = None,
         watcher: "FrameStabilityWatcher | None" = None,
+        enable_uaf_detail_sync: bool = True,
+        uaf_detail_sync_interval: int = 2,
+        detail_modal_timeout_s: float = DEFAULT_SWITCH_TIMEOUT_S,
     ) -> None:
         self.session = session
         self.touch = touch
@@ -341,6 +346,12 @@ class FastTurnScanner:
         self.last_captured_frames: dict[str, Image.Image] = {}
         self.last_tab_summaries: dict[str, dict[str, Any]] = {}
         self.last_sweep_abort: str | None = None
+        self.enable_uaf_detail_sync: bool = bool(enable_uaf_detail_sync)
+        self.uaf_detail_sync_interval: int = max(1, int(uaf_detail_sync_interval))
+        self.detail_modal_timeout_s: float = float(detail_modal_timeout_s)
+        self.last_uaf_detail_synced: bool = False
+        self.last_uaf_detail_sync_ms: float = 0.0
+        self.last_uaf_detail_sync_status: str = "skipped"
         self._parse_fn = parse_fn
         self._classify_page_fn = classify_page_fn
         self._chevron_fn = chevron_fn or detect_tab_chevron_highlight
@@ -739,6 +750,181 @@ class FastTurnScanner:
                 return (abort, last_pkt, None, None)
         return ("timeout", None, None, None)
 
+    def _sync_uaf_detail_modal(
+        self,
+        current_pkt: FramePacket,
+        *,
+        cancel_event: threading.Event | None,
+        pages_seen: list[str],
+    ) -> tuple[int, FramePacket]:
+        """Tap UAF training ``i`` once, read the 15-sport grid, and tap ``关闭`` once (zero retries)."""
+        t0 = time.monotonic()
+        ucfg = self.layout.get("uaf_training") or {}
+        dcfg = self.layout.get("uaf_detail_grid") or {}
+        info_btn = ucfg.get("detail_info_button")
+        close_btn = dcfg.get("close_button")
+        if not info_btn or not close_btn or self.touch is None:
+            self.last_uaf_detail_sync_status = "skipped"
+            return (0, current_pkt)
+
+        if cancel_event is not None and cancel_event.is_set():
+            self.last_uaf_detail_sync_status = "cancelled"
+            return (0, current_pkt)
+
+        with self.session.burst_mode():
+            # 1) Pre-gate: ensure we are still on training before tapping `i`.
+            cur_page = self._classify_canvas(current_pkt.canvas)
+            if cur_page != "training":
+                self.last_uaf_detail_sync_status = "aborted_page"
+                self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                return (0, current_pkt)
+
+            # 2) Single tap on `i` button (zero retries).
+            ix, iy = int(info_btn[0]), int(info_btn[1])
+            last_seq = max(self.session.latest_seq, current_pkt.seq)
+            self._tap_canvas_safe(ix, iy, current_pkt.rect)
+            taps_added = 1
+            latest_pkt = current_pkt
+
+            # 3) Wait for uaf_detail modal to settle.
+            deadline = time.monotonic() + self.detail_modal_timeout_s
+            modal_pkt: FramePacket | None = None
+            modal_first_seen: float | None = None
+            prev_modal_gray: np.ndarray | None = None
+            stable_modal_count = 0
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.last_uaf_detail_sync_status = "cancelled"
+                    self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                    return (taps_added, latest_pkt)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pkt = self.session.wait_for_frame(after_seq=last_seq, timeout_s=remaining)
+                if pkt is None:
+                    break
+                if pkt.seq <= last_seq:
+                    continue
+                last_seq = pkt.seq
+                latest_pkt = pkt
+
+                page = self._classify_canvas(pkt.canvas)
+                if page in ("event", "uaf_consult", "detail", "formation"):
+                    pages_seen.append(page)
+                    self.last_uaf_detail_sync_status = "aborted_page"
+                    self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                    return (taps_added, pkt)
+                if page == "uaf_detail":
+                    if modal_first_seen is None:
+                        modal_first_seen = time.monotonic()
+                    modal_pkt = pkt
+                    curr_gray = to_watcher_gray(pkt.canvas)
+                    if prev_modal_gray is not None and compute_frame_mad(prev_modal_gray, curr_gray) < 2.0:
+                        stable_modal_count += 1
+                    else:
+                        stable_modal_count = 1
+                    prev_modal_gray = curr_gray
+                    if stable_modal_count >= 2 or (time.monotonic() - modal_first_seen) >= 0.35:
+                        break
+                else:
+                    modal_pkt = None
+                    modal_first_seen = None
+                    prev_modal_gray = None
+                    stable_modal_count = 0
+
+            if modal_pkt is None:
+                self.last_uaf_detail_sync_status = "timeout_open"
+                self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                return (taps_added, latest_pkt)
+
+            pages_seen.append("uaf_detail")
+
+            # 4) Parse 15-sport matrix and write directly via apply_to_tracker (preserve last_page == "training").
+            parsed_ok = False
+            plugin = self.scenario_plugin
+            if plugin is not None and hasattr(plugin, "parse_detail_grid"):
+                dnet = (
+                    self.core_pipeline.digit_net
+                    if (self.core_pipeline is not None and self.core_pipeline.digit_net.available)
+                    else None
+                )
+                levels = plugin.parse_detail_grid(
+                    modal_pkt.canvas,
+                    self.layout,
+                    digit_net=dnet,
+                    ocr=self.ocr,
+                )
+                valid_cells = sum(
+                    1 for row in (levels or {}).values() for v in row if 1 <= int(v or 0) <= 100
+                )
+                if valid_cells >= 10:
+                    detail_state = UafTrainingState(
+                        calibrated=True,
+                        uaf_levels=levels,
+                        detail_grid_parsed=True,
+                    )
+                    if self.tracker_lock is not None:
+                        with self.tracker_lock:
+                            plugin.apply_to_tracker(self.tracker, detail_state)
+                    else:
+                        plugin.apply_to_tracker(self.tracker, detail_state)
+                    parsed_ok = True
+
+            if cancel_event is not None and cancel_event.is_set():
+                self.last_uaf_detail_synced = parsed_ok
+                self.last_uaf_detail_sync_status = "cancelled"
+                self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                return (taps_added, modal_pkt)
+
+            # 5) Single tap on `关闭` button (zero retries), only while still on uaf_detail.
+            if self._classify_canvas(modal_pkt.canvas) != "uaf_detail":
+                self.last_uaf_detail_synced = parsed_ok
+                self.last_uaf_detail_sync_status = "aborted_page" if parsed_ok else "parse_empty"
+                self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                return (taps_added, modal_pkt)
+
+            cx, cy = int(close_btn[0]), int(close_btn[1])
+            close_seq = max(self.session.latest_seq, modal_pkt.seq)
+            self._tap_canvas_safe(cx, cy, modal_pkt.rect)
+            taps_added += 1
+            latest_pkt = modal_pkt
+
+            close_deadline = time.monotonic() + self.detail_modal_timeout_s
+            returned_to_training = False
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.last_uaf_detail_synced = parsed_ok
+                    self.last_uaf_detail_sync_status = "cancelled"
+                    self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+                    return (taps_added, latest_pkt)
+                remaining = close_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pkt = self.session.wait_for_frame(after_seq=close_seq, timeout_s=remaining)
+                if pkt is None:
+                    break
+                if pkt.seq <= close_seq:
+                    continue
+                close_seq = pkt.seq
+                latest_pkt = pkt
+                page = self._classify_canvas(pkt.canvas)
+                if page == "training":
+                    returned_to_training = True
+                    break
+
+            if not parsed_ok:
+                self.last_uaf_detail_synced = False
+                self.last_uaf_detail_sync_status = "parse_empty"
+            elif returned_to_training:
+                self.last_uaf_detail_synced = True
+                self.last_uaf_detail_sync_status = "synced"
+            else:
+                self.last_uaf_detail_synced = True
+                self.last_uaf_detail_sync_status = "timeout_close"
+            self.last_uaf_detail_sync_ms = (time.monotonic() - t0) * 1000.0
+            return (taps_added, latest_pkt)
+
     def _scan_turn_capture_first(
         self,
         *,
@@ -796,11 +982,7 @@ class FastTurnScanner:
                         continue
                     last_seq = pkt.seq
                     current_pkt = pkt
-                    chev = self._chevron_fn(pkt.canvas, self.layout) if has_chevron_roi else None
-                    if chev in TRAINING_NAMES or chev == "ss_match":
-                        page_type = "training"
-                    else:
-                        page_type = self._classify_canvas(pkt.canvas)
+                    page_type = self._classify_canvas(pkt.canvas)
                     pages_seen.append(page_type)
                     abort = self._abort_status_for_page(page_type)
                     if abort is not None:
@@ -966,6 +1148,21 @@ class FastTurnScanner:
                 if parsed.training.get("selected_training") in TRAINING_NAMES:
                     full_training_parsed = True
 
+        if (
+            self.touch is not None
+            and self.enable_uaf_detail_sync
+            and self.tracker.state.scenario == "uaf"
+            and sweep_abort is None
+            and not (cancel_event is not None and cancel_event.is_set())
+            and should_sync_uaf_detail(self.tracker.state, interval_turns=self.uaf_detail_sync_interval)
+        ):
+            detail_taps, current_pkt = self._sync_uaf_detail_modal(
+                current_pkt,
+                cancel_event=cancel_event,
+                pages_seen=pages_seen,
+            )
+            taps += detail_taps
+
         self._sync_watcher_after_scan(current_pkt)
         return ScanResult(sweep_abort or "ok", list(self.tracker.state.scanned_tabs), taps, pages_seen, self.tracker.state)
 
@@ -981,6 +1178,9 @@ class FastTurnScanner:
             self.last_captured_frames = {}
             self.last_tab_summaries = {}
             self.last_sweep_abort = None
+            self.last_uaf_detail_synced = False
+            self.last_uaf_detail_sync_ms = 0.0
+            self.last_uaf_detail_sync_status = "skipped"
             try:
                 if cancel_event is not None and cancel_event.is_set():
                     return ScanResult("aborted_cancelled", list(self.tracker.state.scanned_tabs), 0, [], self.tracker.state)

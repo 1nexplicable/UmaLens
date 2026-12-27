@@ -1,6 +1,7 @@
 # Local temporary artifacts, helper tools, and raw data caches
 .gemini/
 user_data/
+AGENTS.md
 
 # Game databases & copyrighted raw assets (NEVER commit)
 *.mdb

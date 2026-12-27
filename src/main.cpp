@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <iomanip>
@@ -176,7 +177,12 @@ double play_nn_mcts_game(
     int max_depth,
     int leaf_batch,
     uint64_t seed,
-    const IUafEvaluator* eval) {
+    const IUafEvaluator* eval,
+    double c_puct = 2.5,
+    uint8_t root_select_by_visits = 1,
+    double fpu_reduction = 0.8,
+    double pw_c = 0.8,
+    double pw_alpha = 0.35) {
     Rng rng(seed);
     BaseState s;
     typename Scenario::ExtraState extra;
@@ -187,6 +193,11 @@ double play_nn_mcts_game(
     cfg.num_threads = threads;
     cfg.max_depth = max_depth;
     cfg.nn_leaf_batch_size = leaf_batch;
+    cfg.c_puct = c_puct;
+    cfg.fpu_reduction = fpu_reduction;
+    cfg.pw_c = pw_c;
+    cfg.pw_alpha = pw_alpha;
+    cfg.root_select_by_visits = root_select_by_visits;
 
     while (!Scenario::is_terminal(s, extra)) {
         cfg.seed = rng.next_u64();
@@ -203,9 +214,23 @@ int cmd_trace_scenario(
     int sims,
     int threads,
     uint64_t seed,
-    const IUafEvaluator* eval) {
+    GoalMode goal_mode,
+    const IUafEvaluator* eval,
+    double c_puct = 2.5,
+    uint8_t root_select_by_visits = 1,
+    double fpu_reduction = 0.8,
+    double pw_c = 0.8,
+    double pw_alpha = 0.35,
+    int max_depth_override = -1) {
     GoalConfig goal;
-    goal.mode = GoalMode::Rating;
+    goal.mode = goal_mode;
+    if (goal_mode == GoalMode::CustomWeights) {
+        if constexpr (std::is_same_v<Scenario, UafScenario>) {
+            goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
+        } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
+            goal.stat_targets = {1550, 1100, 1250, 1150, 1200};
+        }
+    }
     Rng rng(seed);
     BaseState s;
     typename Scenario::ExtraState extra;
@@ -213,12 +238,27 @@ int cmd_trace_scenario(
 
     SearchConfig cfg;
     cfg.time_budget_ms = 0;
-    cfg.max_simulations = sims;
+    cfg.max_simulations = std::max(0, sims);
     cfg.num_threads = threads;
-    cfg.max_depth = 3;
-    cfg.nn_leaf_batch_size = (eval && eval->is_ready()) ? 4 : 1;
+    cfg.max_depth = (max_depth_override >= 1) ? max_depth_override : 6;
+    cfg.nn_leaf_batch_size = (eval && eval->is_ready() && sims > 0) ? 4 : 1;
+    cfg.c_puct = c_puct;
+    cfg.fpu_reduction = fpu_reduction;
+    cfg.pw_c = pw_c;
+    cfg.pw_alpha = pw_alpha;
+    cfg.root_select_by_visits = root_select_by_visits;
 
-    std::cout << "=== " << label << " Trace (sims=" << sims << ", threads=" << threads
+    const char* mode_label = (goal_mode == GoalMode::CustomWeights) ? "custom" : "rating";
+    const double score_center = ScenarioNnTraits<Scenario>::supported
+        ? (std::is_same_v<Scenario, UafScenario> ? uaf_score_center(goal) : larc_score_center(goal))
+        : 0.0;
+    const double score_scale = ScenarioNnTraits<Scenario>::supported
+        ? ScenarioNnTraits<Scenario>::score_scale(goal)
+        : 1.0;
+
+    std::cout << "=== " << label << " Trace (mode=" << mode_label
+              << ", sims=" << sims << ", threads=" << threads
+              << ", seed=" << seed
               << ", nn=" << (eval && eval->is_ready() ? eval->backend_name() : "none") << ") ===\n";
     while (!Scenario::is_terminal(s, extra)) {
         cfg.seed = rng.next_u64();
@@ -235,13 +275,20 @@ int cmd_trace_scenario(
             std::cout << " " << action_to_string(c.action)
                       << "(p=" << std::fixed << std::setprecision(2) << c.policy_prior
                       << ",v=" << c.visits
-                      << ",q=" << std::setprecision(0) << c.score_mean << ")";
+                      << ",q=" << std::setprecision(0) << c.score_mean
+                      << ",s=" << c.score_std;
+            if constexpr (ScenarioNnTraits<Scenario>::supported) {
+                const double mu_n = (c.score_mean - score_center) / score_scale;
+                const double sg_n = c.score_std / score_scale;
+                std::cout << ",vn=" << std::setprecision(2) << mu_n << "±" << sg_n;
+            }
+            std::cout << ")";
         }
         std::cout << "\n";
         Scenario::step(s, extra, res.best_action, db, rng);
     }
     const double final_score = evaluate_final_score(s, goal, db);
-    std::cout << "Final Rating: " << std::fixed << std::setprecision(1) << final_score
+    std::cout << "Final Score (" << mode_label << "): " << std::fixed << std::setprecision(1) << final_score
               << " | Stats: [" << internal_to_raw_stat(s.stats[0]) << ","
               << internal_to_raw_stat(s.stats[1]) << ","
               << internal_to_raw_stat(s.stats[2]) << ","
@@ -258,45 +305,122 @@ int cmd_compare_scenario(
     int sims,
     int threads,
     const IUafEvaluator* high_eval = nullptr,
-    const IUafEvaluator* bal_eval = nullptr) {
+    const IUafEvaluator* bal_eval = nullptr,
+    double c_puct = 2.5,
+    uint8_t root_select_by_visits = 1,
+    bool skip_baselines = false,
+    double fpu_reduction = 0.8,
+    double pw_c = 0.8,
+    double pw_alpha = 0.35,
+    int max_depth_override = -1) {
+    const int high_depth = (max_depth_override >= 1) ? max_depth_override : 6;
+    const int bal_depth = (max_depth_override >= 1) ? max_depth_override : 6;
     std::cout << "=== " << label << " Policy Comparison (games=" << games << ", mcts_sims=" << sims
-              << ", threads=" << threads << ") ===\n";
+              << ", threads=" << threads << ", c_puct=" << c_puct
+              << ", fpu=" << fpu_reduction << ", pw=" << pw_c << "/" << pw_alpha
+              << ", depth=" << high_depth << "/" << bal_depth
+              << ", root_select=" << (root_select_by_visits ? "visits" : "lcb") << ") ===\n";
+
+    const int workers = std::min(std::max(1, games), std::max(1, threads));
+    const bool has_high = (high_eval && high_eval->is_ready());
+    const bool has_bal = (bal_eval && bal_eval->is_ready());
+    auto paired_diff_stats = [](const std::vector<double>& a, const std::vector<double>& b) -> std::pair<double, double> {
+        const std::size_t n = a.size();
+        if (n == 0) return {0.0, 0.0};
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) sum += (a[i] - b[i]);
+        const double mean = sum / static_cast<double>(n);
+        if (n < 2) return {mean, 0.0};
+        double sq = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double d = (a[i] - b[i]) - mean;
+            sq += d * d;
+        }
+        const double var = sq / static_cast<double>(n - 1);
+        return {mean, std::sqrt(var / static_cast<double>(n))};
+    };
 
     for (int m = 0; m < 2; ++m) {
         GoalConfig goal;
         goal.mode = (m == 0) ? GoalMode::Rating : GoalMode::CustomWeights;
-        if constexpr (std::is_same_v<Scenario, UafScenario>) {
-            goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
-        } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
-            goal.stat_targets = {1550, 1100, 1250, 1150, 1200};
+        if (goal.mode == GoalMode::CustomWeights) {
+            if constexpr (std::is_same_v<Scenario, UafScenario>) {
+                goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
+            } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
+                goal.stat_targets = {1550, 1100, 1250, 1150, 1200};
+            }
+        }
+        std::vector<double> t_rand(static_cast<std::size_t>(workers), 0.0);
+        std::vector<double> t_heur(static_cast<std::size_t>(workers), 0.0);
+        std::vector<double> t_mcts(static_cast<std::size_t>(workers), 0.0);
+        std::vector<double> g_nn_high(has_high ? static_cast<std::size_t>(games) : 0, 0.0);
+        std::vector<double> g_nn_high_direct(has_high ? static_cast<std::size_t>(games) : 0, 0.0);
+        std::vector<double> g_nn_bal(has_bal ? static_cast<std::size_t>(games) : 0, 0.0);
+        std::vector<double> g_nn_direct(has_bal ? static_cast<std::size_t>(games) : 0, 0.0);
+
+        std::atomic<int> next_g{0};
+        auto run_worker = [&](int tid) {
+            while (true) {
+                const int g = next_g.fetch_add(1, std::memory_order_relaxed);
+                if (g >= games) break;
+                const uint64_t seed = 10000ULL + static_cast<uint64_t>(g) * 97ULL + static_cast<uint64_t>(m) * 100000ULL;
+                if (!skip_baselines) {
+                    t_rand[tid] += play_random_game<Scenario>(db, goal, seed);
+                    t_heur[tid] += play_heuristic_game<Scenario>(db, goal, seed);
+                    t_mcts[tid] += play_mcts_game<Scenario>(db, goal, sims, 1, seed);
+                }
+                if (has_high) {
+                    g_nn_high[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, sims, 1, high_depth, 8, seed, high_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
+                    g_nn_high_direct[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, 0, 1, 1, 1, seed, high_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
+                }
+                if (has_bal) {
+                    g_nn_bal[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, std::min(sims, 512), 1, bal_depth, 4, seed, bal_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
+                    g_nn_direct[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, 0, 1, 1, 1, seed, bal_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
+                }
+            }
+        };
+        if (workers == 1) {
+            run_worker(0);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<std::size_t>(workers));
+            for (int t = 0; t < workers; ++t) pool.emplace_back(run_worker, t);
+            for (auto& th : pool) th.join();
         }
         double sum_rand = 0.0, sum_heur = 0.0, sum_mcts = 0.0;
-        double sum_nn_high = 0.0, sum_nn_bal = 0.0, sum_nn_direct = 0.0;
-        for (int g = 0; g < games; ++g) {
-            const uint64_t seed = 10000ULL + static_cast<uint64_t>(g) * 97ULL + static_cast<uint64_t>(m) * 100000ULL;
-            sum_rand += play_random_game<Scenario>(db, goal, seed);
-            sum_heur += play_heuristic_game<Scenario>(db, goal, seed);
-            sum_mcts += play_mcts_game<Scenario>(db, goal, sims, threads, seed);
-            if (high_eval && high_eval->is_ready()) {
-                sum_nn_high += play_nn_mcts_game<Scenario>(db, goal, sims, threads, 4, 8, seed, high_eval);
-            }
-            if (bal_eval && bal_eval->is_ready()) {
-                sum_nn_bal += play_nn_mcts_game<Scenario>(db, goal, std::min(sims, 512), std::min(threads, 4), 3, 4, seed, bal_eval);
-                sum_nn_direct += play_nn_mcts_game<Scenario>(db, goal, 0, 1, 1, 1, seed, bal_eval);
-            }
+        for (int t = 0; t < workers; ++t) {
+            sum_rand += t_rand[t];
+            sum_heur += t_heur[t];
+            sum_mcts += t_mcts[t];
         }
+        double sum_nn_high = 0.0, sum_nn_high_direct = 0.0;
+        double sum_nn_bal = 0.0, sum_nn_direct = 0.0;
+        for (double v : g_nn_high) sum_nn_high += v;
+        for (double v : g_nn_high_direct) sum_nn_high_direct += v;
+        for (double v : g_nn_bal) sum_nn_bal += v;
+        for (double v : g_nn_direct) sum_nn_direct += v;
+
         const double inv = 1.0 / static_cast<double>(games);
         std::cout << std::fixed << std::setprecision(1)
-                  << (m == 0 ? "[Mode A: Rating] " : "[Mode B: CustomWeights] ")
-                  << "Random=" << (sum_rand * inv)
-                  << " | Heuristic=" << (sum_heur * inv)
-                  << " | PureMCTS=" << (sum_mcts * inv);
-        if (high_eval && high_eval->is_ready()) {
-            std::cout << " | NN-High=" << (sum_nn_high * inv);
+                  << (m == 0 ? "[Mode A: Rating] " : "[Mode B: CustomWeights] ");
+        if (!skip_baselines) {
+            std::cout << "Random=" << (sum_rand * inv)
+                      << " | Heuristic=" << (sum_heur * inv)
+                      << " | PureMCTS=" << (sum_mcts * inv);
+        } else {
+            std::cout << "Baselines=skipped";
         }
-        if (bal_eval && bal_eval->is_ready()) {
+        if (has_high) {
+            const auto [d_mean, d_se] = paired_diff_stats(g_nn_high, g_nn_high_direct);
+            std::cout << " | NN-High=" << (sum_nn_high * inv)
+                      << " | NN-High-0S=" << (sum_nn_high_direct * inv)
+                      << " | dHigh=" << std::showpos << d_mean << std::noshowpos << "±" << d_se;
+        }
+        if (has_bal) {
+            const auto [d_mean, d_se] = paired_diff_stats(g_nn_bal, g_nn_direct);
             std::cout << " | NN-Bal=" << (sum_nn_bal * inv)
-                      << " | NN-0Search=" << (sum_nn_direct * inv);
+                      << " | NN-0Search=" << (sum_nn_direct * inv)
+                      << " | dBal=" << std::showpos << d_mean << std::noshowpos << "±" << d_se;
         }
         std::cout << "\n";
     }
@@ -526,6 +650,13 @@ void handle_serve_signal(int /*sig*/) {
     g_serve_stop_requested.store(true, std::memory_order_release);
 }
 
+OnnxBackendPref parse_backend_pref(const std::string& name) {
+    if (name == "cuda" || name == "CUDA") return OnnxBackendPref::Cuda;
+    if (name == "dml" || name == "directml" || name == "DirectML") return OnnxBackendPref::DirectML;
+    if (name == "cpu" || name == "CPU") return OnnxBackendPref::Cpu;
+    return OnnxBackendPref::Auto;
+}
+
 std::shared_ptr<const AsyncBatchedUafEvaluator> make_batched_onnx_eval(
     const std::string& path,
     OnnxBackendPref pref,
@@ -579,9 +710,9 @@ int cmd_serve(
     }
 
     const int bal_intra = std::clamp(static_cast<int>(hw.logical_cores) / 2, 1, 4);
-    auto uaf_high_eval = make_batched_onnx_eval(uaf_high_path, OnnxBackendPref::DirectML, 1, 64, 300);
+    auto uaf_high_eval = make_batched_onnx_eval(uaf_high_path, OnnxBackendPref::Auto, 1, 64, 300);
     auto uaf_bal_eval = make_batched_onnx_eval(uaf_bal_path, OnnxBackendPref::Cpu, bal_intra, 16, 200);
-    auto larc_high_eval = make_batched_onnx_eval(larc_high_path, OnnxBackendPref::DirectML, 1, 64, 300);
+    auto larc_high_eval = make_batched_onnx_eval(larc_high_path, OnnxBackendPref::Auto, 1, 64, 300);
     auto larc_bal_eval = make_batched_onnx_eval(larc_bal_path, OnnxBackendPref::Cpu, bal_intra, 16, 200);
 
     EngineRegistry reg;
@@ -700,7 +831,7 @@ int cmd_bench_nn_for_scenario(
     };
 
     if (!model_high_arg.empty()) {
-        auto high_eval = make_batched_onnx_eval(model_high_arg, OnnxBackendPref::DirectML, 1, 64, 300);
+        auto high_eval = make_batched_onnx_eval(model_high_arg, OnnxBackendPref::Auto, 1, 64, 300);
         if (!high_eval) return 1;
         SearchConfig cfg;
         cfg.time_budget_ms = 250;
@@ -708,7 +839,7 @@ int cmd_bench_nn_for_scenario(
         cfg.num_threads = compute_worker_threads(PerformanceProfile::High, hw.logical_cores);
         cfg.max_depth = 4;
         cfg.nn_leaf_batch_size = 8;
-        run_tier("High (DirectML FP16)", high_eval, cfg);
+        run_tier("High (GPU Auto FP16)", high_eval, cfg);
     }
 
     if (!model_balanced_arg.empty()) {
@@ -759,7 +890,10 @@ int cmd_selfplay(
     int threads,
     uint64_t seed,
     const std::string& out_dir,
-    const std::string& model_path) {
+    const std::string& model_path,
+    const std::string& backend_arg,
+    int concurrent_games_arg,
+    int eval_batch_size_arg) {
     SelfplayConfig cfg;
     cfg.games = games;
     cfg.sims_per_turn = sims;
@@ -773,17 +907,37 @@ int cmd_selfplay(
     if (!model_path.empty()) {
         const bool is_int8 = (model_path.find("int8") != std::string::npos ||
                               model_path.find("INT8") != std::string::npos);
-        const OnnxBackendPref pref = is_int8 ? OnnxBackendPref::Cpu : OnnxBackendPref::Auto;
+        const OnnxBackendPref pref = (backend_arg == "auto")
+            ? (is_int8 ? OnnxBackendPref::Cpu : OnnxBackendPref::Auto)
+            : parse_backend_pref(backend_arg);
         raw_eval = std::make_shared<OnnxUafEvaluator>(model_path, pref, 1);
         if (raw_eval->is_ready()) {
-            if (is_int8) {
+            const std::string_view bname = raw_eval->backend_name();
+            const bool is_cuda = (bname.find("CUDA") != std::string_view::npos);
+            const bool is_cpu = (bname.find("CPU") != std::string_view::npos);
+            if (is_cpu) {
                 // CPU EP Run() is thread-safe and scales linearly across selfplay game threads without batch-worker contention.
                 eval_ptr = raw_eval.get();
-                std::cout << "Selfplay NN backend: " << raw_eval->backend_name() << " [parallel-cpu]\n";
+                if (concurrent_games_arg > 0) cfg.concurrent_games_per_thread = concurrent_games_arg;
+                std::cout << "Selfplay NN backend: " << bname << " [parallel-cpu]\n";
             } else {
-                batched = std::make_shared<AsyncBatchedUafEvaluator>(raw_eval, BatchedEvalConfig{64, 300});
+                const int eff_batch = (eval_batch_size_arg > 0)
+                    ? eval_batch_size_arg
+                    : (is_cuda ? 1024 : 64);
+                const int eff_wait_us = is_cuda ? 350 : 300;
+                if (concurrent_games_arg > 0) {
+                    cfg.concurrent_games_per_thread = concurrent_games_arg;
+                } else if (is_cuda) {
+                    cfg.concurrent_games_per_thread = 24;
+                }
+                batched = std::make_shared<AsyncBatchedUafEvaluator>(
+                    raw_eval, BatchedEvalConfig{eff_batch, eff_wait_us});
                 eval_ptr = batched.get();
-                std::cout << "Selfplay NN backend: " << batched->backend_name() << "\n";
+                std::cout << "Selfplay NN backend: " << batched->backend_name()
+                          << " (max_batch=" << eff_batch
+                          << ", wait_us=" << eff_wait_us
+                          << ", concurrent_games_per_thread=" << cfg.concurrent_games_per_thread
+                          << ", threads=" << cfg.threads << ")\n";
             }
         } else {
             std::cerr << "Warning: --model '" << model_path << "' not active ("
@@ -802,6 +956,11 @@ int cmd_selfplay(
         return 1;
     }
 
+    const double elapsed_s = std::max(1e-6, stats.elapsed_ms / 1000.0);
+    const double total_sims = static_cast<double>(stats.total_records) * static_cast<double>(std::max(1, cfg.sims_per_turn));
+    const double sims_per_s = (cfg.sims_per_turn > 0) ? (total_sims / elapsed_s) : 0.0;
+    const double games_per_s = static_cast<double>(stats.games_completed) / elapsed_s;
+
     if (batched) {
         const BatchedEvalStats bs = batched->stats();
         std::cout << std::fixed << std::setprecision(2)
@@ -816,6 +975,8 @@ int cmd_selfplay(
               << ", Records: " << stats.total_records
               << ", Shards: " << stats.shards_written
               << ", Elapsed: " << stats.elapsed_ms << " ms\n"
+              << "Throughput: " << sims_per_s << " sims/s (" << std::setprecision(2) << games_per_s << " games/s)\n"
+              << std::setprecision(1)
               << "Avg Rating Score: " << stats.avg_rating_score
               << " | Avg Custom Score: " << stats.avg_custom_score << "\n";
     for (const auto& p : stats.shard_paths) {
@@ -836,12 +997,23 @@ int main(int argc, char** argv) {
     bool do_bench_nn = false;
     bool do_trace = false;
     bool json_output = false;
+    bool skip_baselines = false;
     int games = 10000;
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     int sims = 512;
+    int concurrent_games = 0;
+    int eval_batch_size = 0;
+    double c_puct = 2.5;
+    double fpu_reduction = 0.8;
+    double pw_c = 0.8;
+    double pw_alpha = 0.35;
+    int max_depth_override = -1;
+    std::string root_select_arg = "visits";
     uint64_t seed = 20260401ULL;
     std::string data_dir = "data";
     std::string scenario = "ura";
+    std::string backend_arg = "auto";
+    std::string mode_arg = "rating";
     std::string host = "127.0.0.1";
     int port = 18765;
     std::string profile = "auto";
@@ -873,7 +1045,18 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--games" && i + 1 < argc) games = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--threads" && i + 1 < argc) threads = std::max(1, std::atoi(argv[++i]));
-        else if (arg == "--sims" && i + 1 < argc) sims = std::max(16, std::atoi(argv[++i]));
+        else if (arg == "--sims" && i + 1 < argc) sims = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--concurrent-games" && i + 1 < argc) concurrent_games = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--eval-batch-size" && i + 1 < argc) eval_batch_size = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--backend" && i + 1 < argc) backend_arg = argv[++i];
+        else if (arg == "--mode" && i + 1 < argc) mode_arg = argv[++i];
+        else if (arg == "--c-puct" && i + 1 < argc) c_puct = std::max(0.05, std::atof(argv[++i]));
+        else if (arg == "--fpu-reduction" && i + 1 < argc) fpu_reduction = std::max(0.0, std::atof(argv[++i]));
+        else if (arg == "--pw-c" && i + 1 < argc) pw_c = std::max(0.05, std::atof(argv[++i]));
+        else if (arg == "--pw-alpha" && i + 1 < argc) pw_alpha = std::clamp(std::atof(argv[++i]), 0.0, 1.0);
+        else if (arg == "--max-depth" && i + 1 < argc) max_depth_override = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--root-select" && i + 1 < argc) root_select_arg = argv[++i];
+        else if (arg == "--skip-baselines") skip_baselines = true;
         else if (arg == "--seed" && i + 1 < argc) seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (arg == "--out" && i + 1 < argc) selfplay_out = argv[++i];
         else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -916,22 +1099,41 @@ int main(int argc, char** argv) {
         if (scenario == "uaf" || scenario == "all") rc |= cmd_bench_scenario<UafScenario>("UAF", db, games, threads);
         if (scenario == "larc" || scenario == "all") rc |= cmd_bench_scenario<LarcScenario>("L'Arc", db, games, threads);
     }
+    const uint8_t root_select_by_visits = (root_select_arg == "visits" || root_select_arg == "visit") ? 1u : 0u;
     if (do_compare) {
-        const int cmp_games = std::min(games, 100);
-        auto cmp_high = make_batched_onnx_eval(model_high_path, OnnxBackendPref::DirectML, 1, 64, 300);
-        auto cmp_bal = make_batched_onnx_eval(model_balanced_path, OnnxBackendPref::Cpu, 2, 16, 200);
-        if (scenario == "ura" || scenario == "all") rc |= cmd_compare_scenario<UraScenario>("URA", db, cmp_games, sims, threads);
-        if (scenario == "uaf" || scenario == "all") rc |= cmd_compare_scenario<UafScenario>("UAF", db, cmp_games, sims, threads, cmp_high.get(), cmp_bal.get());
-        if (scenario == "larc" || scenario == "all") rc |= cmd_compare_scenario<LarcScenario>("L'Arc", db, cmp_games, sims, threads, cmp_high.get(), cmp_bal.get());
+        const int cmp_games = games;
+        const OnnxBackendPref high_pref = parse_backend_pref(backend_arg);
+        auto cmp_high = make_batched_onnx_eval(model_high_path, high_pref, 1, 256, 300);
+        std::shared_ptr<OnnxUafEvaluator> cmp_bal;
+        if (!model_balanced_path.empty()) {
+            cmp_bal = std::make_shared<OnnxUafEvaluator>(model_balanced_path, OnnxBackendPref::Cpu, 1);
+            if (!cmp_bal->is_ready()) {
+                std::cerr << "Warning: ONNX model '" << model_balanced_path << "' not active ("
+                          << cmp_bal->status_message() << ")\n";
+                cmp_bal.reset();
+            }
+        }
+        if (scenario == "ura" || scenario == "all") rc |= cmd_compare_scenario<UraScenario>("URA", db, cmp_games, std::max(16, sims), threads, nullptr, nullptr, c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        if (scenario == "uaf" || scenario == "all") rc |= cmd_compare_scenario<UafScenario>("UAF", db, cmp_games, std::max(16, sims), threads, cmp_high.get(), cmp_bal.get(), c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        if (scenario == "larc" || scenario == "all") rc |= cmd_compare_scenario<LarcScenario>("L'Arc", db, cmp_games, std::max(16, sims), threads, cmp_high.get(), cmp_bal.get(), c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
     }
     if (do_infer) rc |= cmd_infer_sample(db, scenario);
     if (do_calibrate) rc |= cmd_calibrate(db, calibrate_path, json_output);
-    if (do_selfplay) rc |= cmd_selfplay(db, scenario, games, sims, threads, seed, selfplay_out, model_path);
+    if (do_selfplay) rc |= cmd_selfplay(db, scenario, games, sims, threads, seed, selfplay_out, model_path, backend_arg, concurrent_games, eval_batch_size);
     if (do_trace) {
-        auto tr_eval = make_batched_onnx_eval(model_balanced_path.empty() ? model_path : model_balanced_path, OnnxBackendPref::Cpu, 2, 16, 200);
-        if (scenario == "larc") rc |= cmd_trace_scenario<LarcScenario>("L'Arc", db, sims, threads, seed, tr_eval.get());
-        else if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_eval.get());
-        else rc |= cmd_trace_scenario<UraScenario>("URA", db, sims, threads, seed, nullptr);
+        const GoalMode tr_mode = (mode_arg == "custom" || mode_arg == "custom_weights")
+            ? GoalMode::CustomWeights
+            : GoalMode::Rating;
+        const std::string tr_model = model_balanced_path.empty() ? model_path : model_balanced_path;
+        const bool tr_is_int8 = (tr_model.find("int8") != std::string::npos ||
+                                 tr_model.find("INT8") != std::string::npos);
+        const OnnxBackendPref tr_pref = (backend_arg == "auto")
+            ? (tr_is_int8 ? OnnxBackendPref::Cpu : OnnxBackendPref::Auto)
+            : parse_backend_pref(backend_arg);
+        auto tr_eval = make_batched_onnx_eval(tr_model, tr_pref, 2, 16, 200);
+        if (scenario == "larc") rc |= cmd_trace_scenario<LarcScenario>("L'Arc", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        else if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        else rc |= cmd_trace_scenario<UraScenario>("URA", db, std::max(16, sims), threads, seed, tr_mode, nullptr, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
     }
     if (do_bench_nn) {
         if (scenario == "larc") rc |= cmd_bench_nn_for_scenario<LarcScenario>("L'Arc", db, model_high_path, model_balanced_path);

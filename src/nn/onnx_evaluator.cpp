@@ -79,6 +79,7 @@ struct OnnxUafEvaluator::Impl {
     std::array<std::string, 3> output_names;
     bool input_is_3d = true;
     bool use_dml = false;
+    bool use_cuda = false;
     mutable std::mutex run_mutex;
 #endif
 };
@@ -101,9 +102,33 @@ OnnxUafEvaluator::OnnxUafEvaluator(
         opts.SetIntraOpNumThreads(std::max(1, intra_op_threads));
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
+        bool used_cuda = false;
         bool used_dml = false;
+#ifdef UMA_ORT_HAS_CUDA
+        if (backend_pref == OnnxBackendPref::Auto || backend_pref == OnnxBackendPref::Cuda) {
+            OrtCUDAProviderOptionsV2* cuda_opts = nullptr;
+            OrtStatus* cuda_status = Ort::GetApi().CreateCUDAProviderOptions(&cuda_opts);
+            if (cuda_status == nullptr && cuda_opts != nullptr) {
+                const char* keys[] = {"device_id", "cudnn_conv_algo_search", "do_copy_in_default_stream"};
+                const char* values[] = {"0", "HEURISTIC", "1"};
+                cuda_status = Ort::GetApi().UpdateCUDAProviderOptions(cuda_opts, keys, values, 3);
+                if (cuda_status == nullptr) {
+                    cuda_status = Ort::GetApi().SessionOptionsAppendExecutionProvider_CUDA_V2(opts, cuda_opts);
+                }
+                Ort::GetApi().ReleaseCUDAProviderOptions(cuda_opts);
+            }
+            if (cuda_status == nullptr) {
+                used_cuda = true;
+            } else {
+                Ort::GetApi().ReleaseStatus(cuda_status);
+                opts = Ort::SessionOptions{};
+                opts.SetIntraOpNumThreads(std::max(1, intra_op_threads));
+                opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            }
+        }
+#endif
 #ifdef UMA_ORT_HAS_DIRECTML
-        if (backend_pref == OnnxBackendPref::Auto || backend_pref == OnnxBackendPref::DirectML) {
+        if (!used_cuda && (backend_pref == OnnxBackendPref::Auto || backend_pref == OnnxBackendPref::DirectML)) {
             opts.DisableMemPattern();
             opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
             OrtStatus* dml_status = OrtSessionOptionsAppendExecutionProvider_DML(opts, 0);
@@ -117,9 +142,11 @@ OnnxUafEvaluator::OnnxUafEvaluator(
                 opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
             }
         }
-#else
+#endif
+#if !defined(UMA_ORT_HAS_CUDA) && !defined(UMA_ORT_HAS_DIRECTML)
         (void)backend_pref;
 #endif
+        impl_->use_cuda = used_cuda;
         impl_->use_dml = used_dml;
 
 #ifdef _WIN32
@@ -191,7 +218,8 @@ OnnxUafEvaluator::OnnxUafEvaluator(
         }
         impl_->output_names = {"policy_logits", "value_mu_logstd", "aux_final_panel"};
 
-        backend_name_ = used_dml ? "onnxruntime (DirectML)" : "onnxruntime (CPU EP)";
+        backend_name_ = used_cuda ? "onnxruntime (CUDA)"
+                                  : (used_dml ? "onnxruntime (DirectML)" : "onnxruntime (CPU EP)");
         status_message_ = "Loaded ONNX model successfully";
         ready_ = true;
 
@@ -247,7 +275,7 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
         std::vector<Ort::Value> outputs;
         {
             std::unique_lock<std::mutex> lk(impl_->run_mutex, std::defer_lock);
-            if (impl_->use_dml) {
+            if (impl_->use_dml || impl_->use_cuda) {
                 lk.lock();
             }
             outputs = impl_->session->Run(

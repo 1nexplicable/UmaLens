@@ -57,6 +57,9 @@ bool uaf_encode_tokens(
         }
     }
 
+    static constexpr GoalConfig kCanonicalRatingGoal{};
+    const GoalConfig& feat_goal = (goal.mode == GoalMode::Rating) ? kCanonicalRatingGoal : goal;
+
     // Token 0: Global + Goal-Conditioned (48 floats)
     {
         float* tok = out_tokens.data();
@@ -75,13 +78,13 @@ bool uaf_encode_tokens(
         tok[13] = (s.statuses & STATUS_PRACTICE_PERFECT) != 0 ? 1.0f : 0.0f;
         tok[14] = (s.statuses & STATUS_FAST_LEARNER) != 0 ? 1.0f : 0.0f;
 
-        tok[15] = (goal.mode == GoalMode::CustomWeights) ? 1.0f : 0.0f;
+        tok[15] = (feat_goal.mode == GoalMode::CustomWeights) ? 1.0f : 0.0f;
         for (int i = 0; i < 5; ++i) {
-            tok[16 + i] = static_cast<float>(goal.stat_targets[i]) / 2000.0f;
-            tok[21 + i] = std::clamp(static_cast<float>(goal.weights_below_target[i]), 0.0f, 5.0f);
-            tok[26 + i] = std::clamp(static_cast<float>(goal.weights_above_target[i]), 0.0f, 5.0f);
+            tok[16 + i] = static_cast<float>(feat_goal.stat_targets[i]) / 2000.0f;
+            tok[21 + i] = std::clamp(static_cast<float>(feat_goal.weights_below_target[i]), 0.0f, 5.0f);
+            tok[26 + i] = std::clamp(static_cast<float>(feat_goal.weights_above_target[i]), 0.0f, 5.0f);
         }
-        tok[31] = std::clamp(static_cast<float>(goal.skill_pt_weight), 0.0f, 5.0f);
+        tok[31] = std::clamp(static_cast<float>(feat_goal.skill_pt_weight), 0.0f, 5.0f);
 
         tok[32] = static_cast<float>(extra.consultations_left) / 3.0f;
         for (int c = 0; c < 3; ++c) {
@@ -322,7 +325,7 @@ bool uaf_encode_tokens(
         tok[28] = static_cast<float>(raw_stat) / 2000.0f;
         tok[29] = static_cast<float>(raw_cap) / 2000.0f;
         tok[30] = static_cast<float>(s.growth_rates[t]) / 30.0f;
-        tok[31] = std::clamp(static_cast<float>(goal.stat_targets[t] - raw_stat) / 2000.0f, -1.0f, 1.0f);
+        tok[31] = std::clamp(static_cast<float>(feat_goal.stat_targets[t] - raw_stat) / 2000.0f, -1.0f, 1.0f);
 
         // Per-color competition deficit, effective Lv, and post-consultation summary (slots 32..47)
         for (int c = 0; c < 3; ++c) {

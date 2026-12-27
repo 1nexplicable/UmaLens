@@ -59,7 +59,7 @@ inline SearchConfig parse_search_config_from_json(const nlohmann::json& req) {
     cfg.time_budget_ms = sc.value("time_budget_ms", 250);
     cfg.max_simulations = std::max(0, sc.value("max_simulations", 2048));
     cfg.num_threads = std::max(1, sc.value("num_threads", 4));
-    cfg.max_depth = std::max(1, sc.value("max_depth", 4));
+    cfg.max_depth = std::max(1, sc.value("max_depth", cfg.max_depth));
     cfg.nn_leaf_batch_size = std::clamp(sc.value("nn_leaf_batch_size", 8), 1, 64);
     cfg.risk_lambda = sc.value("risk_lambda", 0.0);
     cfg.seed = sc.value("seed", 42ULL);

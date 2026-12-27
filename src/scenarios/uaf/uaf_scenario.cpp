@@ -53,9 +53,11 @@ void uaf_check_new_heat_buffs(UafExtraState& extra, const UafScenarioData& uaf) 
 }
 
 void uaf_distribute_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& rng) noexcept {
+    Rng card_rng = rng.split();
+    Rng color_rng = rng.split();
     uaf_check_ryoka_unique(s, extra, db);
     const bool yellow_active = extra.heat_buff_charges[UAF_YELLOW] > 0;
-    distribute_cards(s, db, rng, !yellow_active);
+    distribute_cards(s, db, card_rng, !yellow_active);
 
     if (!s.is_mandatory_race_turn && s.turn < s.total_turns) {
         if (yellow_active) {
@@ -70,7 +72,7 @@ void uaf_distribute_turn(BaseState& s, UafExtraState& extra, const GameDatabase&
             }
         }
         for (int t = 0; t < 5; ++t) {
-            extra.turn_colors[t] = static_cast<int8_t>(rng.next_int(3));
+            extra.turn_colors[t] = static_cast<int8_t>(color_rng.next_int(3));
         }
     }
     UafScenario::calculate_training(s, extra, db);
@@ -338,9 +340,9 @@ void resolve_turn_events(BaseState& s, UafExtraState& extra, const GameDatabase&
     }
 }
 
-void advance_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& rng) noexcept {
+void advance_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& event_rng, Rng& dist_rng) noexcept {
     while (s.turn < s.total_turns) {
-        resolve_turn_events(s, extra, db, rng);
+        resolve_turn_events(s, extra, db, event_rng);
         s.turn++;
         if (s.turn >= s.total_turns) {
             s.is_mandatory_race_turn = false;
@@ -353,7 +355,7 @@ void advance_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rn
     }
 
     if (!UafScenario::is_terminal(s, extra)) {
-        uaf_distribute_turn(s, extra, db, rng);
+        uaf_distribute_turn(s, extra, db, dist_rng);
     }
 }
 
@@ -879,7 +881,8 @@ bool build_uaf_state_from_json(
                         if (k < 5) {
                             const int cur_internal = static_cast<int>(state.stats[k]);
                             const int cur_raw = internal_to_raw_stat(cur_internal);
-                            obs_val = raw_to_internal_stat(cur_raw + raw_delta) - cur_internal;
+                            const int headroom = std::max(0, static_cast<int>(state.stat_caps[k]) - cur_internal);
+                            obs_val = std::min(raw_to_internal_stat(cur_raw + raw_delta) - cur_internal, headroom);
                         }
                         const int16_t obs_v = static_cast<int16_t>(std::clamp(obs_val, 0, 200));
                         state.train_value[t][k] = obs_v;
@@ -1461,6 +1464,12 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
     const CoreConstants& c = db.constants;
     const UafScenarioData& uaf = db.uaf;
 
+    // Decouple RNG streams for Common Random Numbers (CRN): action randomness,
+    // turn events, and next-turn distribution draw from independent sub-streams.
+    Rng action_rng = rng.split();
+    Rng event_rng = rng.split();
+    Rng dist_rng = rng.split();
+
     if (action.is_training()) {
         const int t = static_cast<int>(action.kind);
         s.consecutive_races = 0;
@@ -1468,10 +1477,10 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
             uaf_apply_consult(s, extra, action.param, db);
         }
 
-        const bool slacked = (s.statuses & STATUS_SLACKER) != 0 && rng.bernoulli(c.slacker_skip_prob);
+        const bool slacked = (s.statuses & STATUS_SLACKER) != 0 && action_rng.bernoulli(c.slacker_skip_prob);
         if (!slacked) {
-            if (rng.next_int(100) < s.train_fail_rate[t]) {
-                apply_training_failure(s, t, c, rng);
+            if (action_rng.next_int(100) < s.train_fail_rate[t]) {
+                apply_training_failure(s, t, c, action_rng);
             } else {
                 const bool yellow_active = extra.heat_buff_charges[UAF_YELLOW] > 0;
                 for (int i = 0; i < 5; ++i) {
@@ -1519,7 +1528,7 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
                 }
 
                 if (!hint_cards.empty()) {
-                    const int hint_pid = hint_cards[rng.next_int(static_cast<int>(hint_cards.size()))];
+                    const int hint_pid = hint_cards[action_rng.next_int(static_cast<int>(hint_cards.size()))];
                     add_bond(s, hint_pid, c.bond_support_hint, c);
                     const auto& hb = s.persons[hint_pid].card.vals.hint_bonus;
                     const int mult = yellow_active ? 2 : 1;
@@ -1530,7 +1539,7 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
                 }
 
                 if (click_ryoka) {
-                    handle_ryoka_click(s, extra, db, rng);
+                    handle_ryoka_click(s, extra, db, action_rng);
                 }
 
                 const int this_color = extra.turn_colors[t];
@@ -1552,16 +1561,16 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
         extra.last_turn_not_train = false;
     } else if (action.kind == ACT_REST) {
         s.consecutive_races = 0;
-        apply_rest(s, c, rng);
+        apply_rest(s, c, action_rng);
         extra.last_turn_not_train = true;
     } else if (action.kind == ACT_OUTING) {
         s.consecutive_races = 0;
         if (extra.ryoka_card_idx >= 0 &&
             s.persons[extra.ryoka_card_idx].friend_stage >= 2 &&
             s.friend_outing_used < 5) {
-            handle_ryoka_outing(s, extra, db, rng);
+            handle_ryoka_outing(s, extra, db, action_rng);
         } else {
-            apply_normal_outing(s, c, rng);
+            apply_normal_outing(s, c, action_rng);
         }
         extra.last_turn_not_train = true;
     } else if (action.kind == ACT_INFIRMARY) {
@@ -1584,23 +1593,23 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
             if (energy_before < -rwd.energy) {
                 add_mood(s, -1);
             }
-            if (rng.bernoulli(0.10)) add_mood(s, 1);
+            if (action_rng.bernoulli(0.10)) add_mood(s, 1);
             extra.optional_races_won++;
             s.consecutive_races++;
             if (s.consecutive_races >= 3) {
                 // 3rd+ consecutive optional race triggers fatigue/skin-outbreak penalty
                 add_mood(s, -1);
-                if (rng.bernoulli(0.35)) {
+                if (action_rng.bernoulli(0.35)) {
                     s.statuses |= STATUS_SKIN_OUTBREAK;
                 }
             }
         } else {
-            apply_rest(s, c, rng);
+            apply_rest(s, c, action_rng);
         }
         extra.last_turn_not_train = true;
     }
 
-    advance_turn(s, extra, db, rng);
+    advance_turn(s, extra, db, event_rng, dist_rng);
 }
 
 bool UafScenario::is_terminal(const BaseState& s, const ExtraState& extra) noexcept {

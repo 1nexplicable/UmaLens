@@ -214,6 +214,7 @@ def compute_slot_loss(
     bond_level: torch.Tensor,
     has_hint: torch.Tensor,
     rainbow_pos_weight: float = 2.0,
+    return_parts: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     occ_l, ent_l, rbw_l, bnd_l, hnt_l = [t.float() for t in outputs]
     device = occ_l.device
@@ -245,6 +246,8 @@ def compute_slot_loss(
         loss_bnd = zero
 
     total = loss_occ + 1.2 * loss_ent + 1.5 * loss_rbw + 1.0 * loss_bnd + 1.0 * loss_hnt
+    if not return_parts:
+        return total, {}
     parts = {
         "total": float(total.detach().cpu()),
         "occ": float(loss_occ.detach().cpu()),
@@ -438,23 +441,47 @@ def _parse_record_targets(rec: dict[str, Any]) -> tuple[int, int, int, int, int,
 
 
 class SlotDataset(Dataset):
-    def __init__(self, records: Sequence[dict[str, Any]], root_dir: Path, augment: bool = False, seed: int = 0):
+    def __init__(
+        self,
+        records: Sequence[dict[str, Any]],
+        root_dir: Path,
+        augment: bool = False,
+        seed: int = 0,
+        preload: bool = True,
+    ):
         self.records = list(records)
         self.root_dir = Path(root_dir)
         self.augment = bool(augment)
         self.base_seed = int(seed)
+        self._targets = [_parse_record_targets(rec) for rec in self.records]
+        self._images: list[np.ndarray] | None = None
+        if preload and self.records:
+            imgs: list[np.ndarray] = []
+            for rec in self.records:
+                img_ref = str(rec["image"])
+                img_path = Path(img_ref) if Path(img_ref).is_absolute() else (self.root_dir / img_ref)
+                with Image.open(img_path) as im:
+                    arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                if arr.shape[0] != SLOT_INPUT_SIZE or arr.shape[1] != SLOT_INPUT_SIZE:
+                    arr = cv2.resize(arr, (SLOT_INPUT_SIZE, SLOT_INPUT_SIZE), interpolation=cv2.INTER_AREA)
+                imgs.append(arr)
+            self._images = imgs
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, int, int, int, int, bool]:
-        rec = self.records[idx]
-        img_ref = str(rec["image"])
-        img_path = Path(img_ref) if Path(img_ref).is_absolute() else (self.root_dir / img_ref)
-        arr = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
-        if arr.shape[0] != SLOT_INPUT_SIZE or arr.shape[1] != SLOT_INPUT_SIZE:
-            arr = cv2.resize(arr, (SLOT_INPUT_SIZE, SLOT_INPUT_SIZE), interpolation=cv2.INTER_AREA)
-        occ, ent, rbw, bnd, hnt, is_flash = _parse_record_targets(rec)
+        if self._images is not None:
+            arr = self._images[idx]
+        else:
+            rec = self.records[idx]
+            img_ref = str(rec["image"])
+            img_path = Path(img_ref) if Path(img_ref).is_absolute() else (self.root_dir / img_ref)
+            with Image.open(img_path) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            if arr.shape[0] != SLOT_INPUT_SIZE or arr.shape[1] != SLOT_INPUT_SIZE:
+                arr = cv2.resize(arr, (SLOT_INPUT_SIZE, SLOT_INPUT_SIZE), interpolation=cv2.INTER_AREA)
+        occ, ent, rbw, bnd, hnt, is_flash = self._targets[idx]
         if self.augment:
             rng = np.random.default_rng()
             arr = augment_slot_crop(arr, rng, is_rainbow=(rbw == 1))
@@ -733,7 +760,17 @@ def _train_loop(
     ckpt_path: Path | None = None,
     rainbow_pos_weight: float = 2.0,
 ) -> dict[str, Any]:
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        try:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay, fused=True)
+        except Exception:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     total_steps = max(1, epochs * len(train_loader))
     warmup = max(1, int(0.05 * total_steps))
 
@@ -750,7 +787,7 @@ def _train_loop(
 
     for ep in range(1, epochs + 1):
         model.train()
-        loss_sum = 0.0
+        loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         n_steps = 0
         for xs, occ, ent, rbw, bnd, hnt, _is_flash in train_loader:
             xs = xs.to(device, non_blocking=True)
@@ -761,18 +798,20 @@ def _train_loop(
             hnt = hnt.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             outputs = model(xs)
-            loss, _parts = compute_slot_loss(outputs, occ, ent, rbw, bnd, hnt, rainbow_pos_weight=rainbow_pos_weight)
+            loss, _parts = compute_slot_loss(
+                outputs, occ, ent, rbw, bnd, hnt, rainbow_pos_weight=rainbow_pos_weight, return_parts=False
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             scheduler.step()
-            loss_sum += float(loss.detach().cpu())
+            loss_sum += loss.detach()
             n_steps += 1
 
         kpi = evaluate_model(model, val_loader, device)
         score = float(np.mean([v for v in (kpi["occupied_acc"], kpi["entity_acc"], kpi["rainbow_acc"], kpi["bond_acc"], kpi["hint_acc"]) if v is not None]))
         print(
-            f"[ep {ep:02d}/{epochs}] loss={loss_sum/max(1,n_steps):.4f} "
+            f"[ep {ep:02d}/{epochs}] loss={float(loss_sum.item())/max(1,n_steps):.4f} "
             f"occ={kpi['occupied_acc']} ent={kpi['entity_acc']} rbw={kpi['rainbow_acc']} "
             f"flash_rec={kpi['hard_flash_recall']} bnd={kpi['bond_acc']} dir_rep_bnd={kpi['dir_rep_bond_acc']} "
             f"hint={kpi['hint_acc']}",
@@ -841,6 +880,7 @@ def main() -> None:
     ap.add_argument("--rainbow-pos-weight", type=float, default=2.0)
     ap.add_argument("--opset", type=int, default=17)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args()
 
@@ -866,8 +906,23 @@ def main() -> None:
     )
     print(f"[train] run-level split: train={tr_runs} ({len(tr_recs)} slots) | val={va_runs} ({len(va_recs)} slots)", flush=True)
 
-    tr_loader = DataLoader(SlotDataset(tr_recs, root_dir, augment=True, seed=args.seed), batch_size=args.batch_size, shuffle=True)
-    va_loader = DataLoader(SlotDataset(va_recs, root_dir, augment=False), batch_size=args.batch_size, shuffle=False)
+    pin = device.type == "cuda"
+    nw = max(0, int(args.workers))
+    tr_loader = DataLoader(
+        SlotDataset(tr_recs, root_dir, augment=True, seed=args.seed, preload=True),
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=nw,
+        pin_memory=pin,
+        persistent_workers=(nw > 0),
+    )
+    va_loader = DataLoader(
+        SlotDataset(va_recs, root_dir, augment=False, preload=True),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=pin,
+    )
     model = CoreSlotNetModel(width=args.width).to(device)
     if args.resume_ckpt is not None:
         ckpt = torch.load(str(args.resume_ckpt), map_location=device, weights_only=True)

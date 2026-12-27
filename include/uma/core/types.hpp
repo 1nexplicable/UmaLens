@@ -308,12 +308,14 @@ struct SearchConfig {
     int time_budget_ms = 250;
     int max_simulations = 4096;
     int num_threads = 4;
-    int max_depth = 4;
+    int max_depth = 6;
     int nn_leaf_batch_size = 8;
     double risk_lambda = 0.0;
-    double c_puct = 1.4;
-    double pw_c = 1.5;
-    double pw_alpha = 0.5;
+    double c_puct = 2.5;
+    double fpu_reduction = 0.8;
+    double pw_c = 0.8;
+    double pw_alpha = 0.35;
+    uint8_t root_select_by_visits = 1;
     uint64_t seed = 42;
 };
 

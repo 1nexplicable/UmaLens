@@ -38,7 +38,8 @@ public:
 enum class OnnxBackendPref : uint8_t {
     Auto = 0,
     DirectML = 1,
-    Cpu = 2
+    Cpu = 2,
+    Cuda = 3
 };
 
 // ONNX Runtime C++ UAF Evaluator (DirectML for High, CPU EP for Balanced when built with UMA_ENABLE_ONNXRUNTIME;

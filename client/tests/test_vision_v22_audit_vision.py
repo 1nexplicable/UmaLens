@@ -43,7 +43,7 @@ def _make_calibrated_uaf_layout() -> dict[str, Any]:
     cfg = load_layout_for_scenario("uaf")
     raw = json.loads((REPO_ROOT / "client" / "layouts" / "720x1280_uaf.json").read_text(encoding="utf-8"))
     assert raw["calibrated"] is True
-    assert raw["training"]["decide_chevron_y"] == [1100, 1170]
+    assert raw["training"]["decide_chevron_y"] == [1146, 1176]
     return cfg
 
 

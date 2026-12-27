@@ -11,9 +11,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mutex>
 #include <span>
@@ -218,6 +220,394 @@ std::string make_shard_filename(const std::string& out_dir, int shard_idx) {
     return (fs::path(out_dir) / oss.str()).string();
 }
 
+template <typename NormalizeScoreFn>
+void populate_root_q_target(
+    SelfplayRecord& rec,
+    const SearchResult& sr,
+    const GoalConfig& goal,
+    NormalizeScoreFn&& normalize_score_fn) {
+    double w_sum = 0.0;
+    double q_sum = 0.0;
+    for (const auto& c : sr.candidates) {
+        if (c.visits > 0 && std::isfinite(c.score_mean)) {
+            const double w = static_cast<double>(c.visits);
+            w_sum += w;
+            q_sum += w * c.score_mean;
+        }
+    }
+    if (w_sum > 0.0) {
+        const double root_q_raw = q_sum / w_sum;
+        if (std::isfinite(root_q_raw)) {
+            const float root_q_norm = static_cast<float>(normalize_score_fn(root_q_raw, goal));
+            if (std::isfinite(root_q_norm)) {
+                rec.root_q_target = root_q_norm;
+                rec.flags |= kSelfplayFlagHasRootQ;
+            }
+        }
+    }
+}
+
+template <typename ActionList>
+Action choose_uaf_selfplay_action(
+    const BaseState& s,
+    const ActionList& legal,
+    const SearchResult& sr,
+    int game_idx,
+    int& cf_count,
+    Rng& rng) {
+    Action chosen = sr.candidates.empty() ? legal[0] : sr.best_action;
+    if (!sr.candidates.empty() && s.turn < 14) {
+        const double u = rng.next_double();
+        double acc = 0.0;
+        for (const auto& c : sr.candidates) {
+            acc += c.visit_ratio;
+            if (u <= acc) {
+                chosen = c.action;
+                break;
+            }
+        }
+        return chosen;
+    }
+
+    const bool explore_game = (game_idx % 3 == 0);
+    if (explore_game && s.turn >= 14 && s.turn < 70 && cf_count < 2 &&
+        !sr.candidates.empty() && rng.bernoulli(0.06)) {
+        bool has_rest = false;
+        Action rest_act{ACT_REST, 0};
+        bool has_outing = false;
+        Action outing_act{ACT_OUTING, 0};
+        bool found_pref_outing = false;
+        for (std::size_t i = 0; i < legal.size(); ++i) {
+            const Action& a = legal[i];
+            if (a.kind == ACT_REST) {
+                has_rest = true;
+                rest_act = a;
+            } else if (a.kind == ACT_OUTING) {
+                if (!has_outing || (!found_pref_outing && a.param == 0)) {
+                    has_outing = true;
+                    outing_act = a;
+                    if (a.param == 0) found_pref_outing = true;
+                }
+            }
+        }
+
+        const double p = rng.next_double();
+        if (p < 0.35 && s.energy >= 60 && has_rest) {
+            chosen = rest_act;
+            cf_count++;
+        } else if (p >= 0.35 && p < 0.65 && has_outing) {
+            if (chosen.kind == ACT_OUTING) {
+                bool found_train = false;
+                for (const auto& c : sr.candidates) {
+                    if (c.action.kind <= ACT_TRAIN_WIT) {
+                        chosen = c.action;
+                        found_train = true;
+                        break;
+                    }
+                }
+                if (!found_train) {
+                    for (std::size_t i = 0; i < legal.size(); ++i) {
+                        if (legal[i].kind <= ACT_TRAIN_WIT) {
+                            chosen = legal[i];
+                            found_train = true;
+                            break;
+                        }
+                    }
+                }
+                if (found_train) cf_count++;
+            } else {
+                chosen = outing_act;
+                cf_count++;
+            }
+        } else if (sr.candidates.size() >= 2) {
+            const std::size_t max_idx = std::min<std::size_t>(sr.candidates.size(), 6);
+            const std::size_t idx = 1 + static_cast<std::size_t>(rng.next_int(static_cast<int>(max_idx - 1)));
+            chosen = sr.candidates[idx].action;
+            cf_count++;
+        }
+    }
+    return chosen;
+}
+
+template <typename Scenario, typename InitGameFn, typename SampleGoalFn, typename EncodeMaskFn, typename NormalizeScoreFn>
+void run_interleaved_selfplay_worker(
+    const GameDatabase& db,
+    const SelfplayConfig& cfg,
+    const IUafEvaluator* eval,
+    int early_explore_turns,
+    bool use_uaf_cf,
+    InitGameFn&& init_game_fn,
+    SampleGoalFn&& sample_goal_fn,
+    EncodeMaskFn&& encode_mask_fn,
+    NormalizeScoreFn&& normalize_score_fn,
+    std::atomic<int>& next_game,
+    std::atomic<bool>& io_failed,
+    std::mutex& io_mutex,
+    SelfplayStats& stats,
+    std::vector<SelfplayRecord>& pending_records,
+    int shard_cap,
+    double& rating_sum,
+    int& rating_count,
+    double& custom_sum,
+    int& custom_count,
+    const std::function<void(std::vector<SelfplayRecord>&)>& flush_shard_locked) {
+    using ExtraState = typename Scenario::ExtraState;
+    using ActionList = typename Scenario::ActionList;
+    using Wctx = typename StochasticMcts<Scenario>::WorkerContext;
+
+    struct GameSlot {
+        bool active = false;
+        int game_idx = -1;
+        int cf_count = 0;
+        Rng rng{1};
+        BaseState s{};
+        ExtraState extra{};
+        GoalConfig goal{};
+        ActionList legal{};
+        std::vector<SelfplayRecord> game_records;
+        Wctx wctx{1};
+        bool root_ready = false;
+        int root_batch_slot = -1;
+        SearchConfig scfg{};
+        std::vector<typename Wctx::PendingSim> pending_sims;
+    };
+
+    const int n_slots = std::max(1, cfg.concurrent_games_per_thread);
+    const int leaf_batch = std::max(1, cfg.leaf_batch_size);
+    std::vector<GameSlot> slots(static_cast<std::size_t>(n_slots));
+    for (auto& sl : slots) {
+        sl.game_records.reserve(80);
+        sl.pending_sims.reserve(static_cast<std::size_t>(leaf_batch));
+    }
+
+    auto claim_new_game = [&](GameSlot& sl) -> bool {
+        while (!io_failed.load(std::memory_order_acquire)) {
+            const int g = next_game.fetch_add(1, std::memory_order_relaxed);
+            if (g >= cfg.games) {
+                sl.active = false;
+                return false;
+            }
+            sl.game_idx = g;
+            sl.rng = Rng(cfg.seed ^ (static_cast<uint64_t>(g + 1) * 0x9E3779B97F4A7C15ULL));
+            sl.goal = sample_goal_fn(sl.rng);
+            if (init_game_fn(sl.s, sl.extra, sl.rng)) {
+                sl.game_records.clear();
+                sl.cf_count = 0;
+                sl.root_ready = false;
+                sl.root_batch_slot = -1;
+                sl.active = true;
+                return true;
+            }
+        }
+        sl.active = false;
+        return false;
+    };
+
+    auto finish_game = [&](GameSlot& sl) {
+        const double raw_score = evaluate_final_score(sl.s, sl.goal, db);
+        const float norm_val = static_cast<float>(normalize_score_fn(raw_score, sl.goal));
+        std::array<float, 5> final_stats{};
+        for (int i = 0; i < 5; ++i) {
+            const int capped = std::min(static_cast<int>(sl.s.stats[i]), static_cast<int>(sl.s.stat_caps[i]));
+            final_stats[i] = static_cast<float>(internal_to_raw_stat(capped));
+        }
+        const float final_pt = static_cast<float>(sl.s.skill_pt);
+        for (auto& rec : sl.game_records) {
+            rec.value_target = norm_val;
+            rec.final_raw_score = static_cast<float>(raw_score);
+            for (int i = 0; i < 5; ++i) rec.final_stats[i] = final_stats[i];
+            rec.final_pt = final_pt;
+        }
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (!io_failed.load(std::memory_order_acquire)) {
+            stats.games_completed++;
+            stats.total_records += sl.game_records.size();
+            if (sl.goal.mode == GoalMode::Rating) {
+                rating_sum += raw_score;
+                rating_count++;
+            } else {
+                custom_sum += raw_score;
+                custom_count++;
+            }
+            for (const auto& rec : sl.game_records) {
+                pending_records.push_back(rec);
+                if (static_cast<int>(pending_records.size()) >= shard_cap) {
+                    flush_shard_locked(pending_records);
+                    if (io_failed.load(std::memory_order_acquire)) break;
+                }
+            }
+        }
+        sl.active = false;
+    };
+
+    auto advance_until_decision = [&](GameSlot& sl) {
+        while (sl.active && !io_failed.load(std::memory_order_acquire)) {
+            if (Scenario::is_terminal(sl.s, sl.extra)) {
+                finish_game(sl);
+                if (!claim_new_game(sl)) break;
+                continue;
+            }
+            Scenario::legal_actions(sl.s, sl.extra, db, sl.legal);
+            if (sl.legal.empty()) {
+                Scenario::step(sl.s, sl.extra, Action{ACT_REST, 0}, db, sl.rng);
+                continue;
+            }
+            break;
+        }
+    };
+
+    auto record_and_step = [&](GameSlot& sl, const SearchResult& sr) {
+        SelfplayRecord rec{};
+        ScenarioNnTraits<Scenario>::encode_tokens(sl.s, sl.extra, sl.goal, db, rec.tokens);
+        encode_mask_fn(sl.legal, rec.legal_mask);
+        rec.goal_mode = static_cast<uint8_t>(sl.goal.mode);
+
+        double sum_p = 0.0;
+        for (const auto& c : sr.candidates) {
+            const int pidx = ScenarioNnTraits<Scenario>::action_to_policy_index(c.action);
+            if (pidx >= 0 && pidx < kUafPolicySize && rec.legal_mask[pidx] != 0) {
+                const float p = static_cast<float>(std::max(0.0, c.visit_ratio));
+                rec.policy_target[pidx] = p;
+                sum_p += p;
+            }
+        }
+        if (sum_p > 1e-8) {
+            const float inv = static_cast<float>(1.0 / sum_p);
+            for (int k = 0; k < kUafPolicySize; ++k) rec.policy_target[k] *= inv;
+        } else {
+            const float uniform = 1.0f / static_cast<float>(sl.legal.size());
+            for (std::size_t i = 0; i < sl.legal.size(); ++i) {
+                const int pidx = ScenarioNnTraits<Scenario>::action_to_policy_index(sl.legal[i]);
+                if (pidx >= 0 && pidx < kUafPolicySize) rec.policy_target[pidx] = uniform;
+            }
+        }
+        populate_root_q_target(rec, sr, sl.goal, normalize_score_fn);
+        sl.game_records.push_back(rec);
+
+        Action chosen = sr.candidates.empty() ? sl.legal[0] : sr.best_action;
+        if (use_uaf_cf) {
+            chosen = choose_uaf_selfplay_action(sl.s, sl.legal, sr, sl.game_idx, sl.cf_count, sl.rng);
+        } else {
+            const bool explore_game = (sl.game_idx % 5 == 0);
+            if (!sr.candidates.empty() && sl.s.turn < early_explore_turns) {
+                const double u = sl.rng.next_double();
+                double acc = 0.0;
+                for (const auto& c : sr.candidates) {
+                    acc += c.visit_ratio;
+                    if (u <= acc) {
+                        chosen = c.action;
+                        break;
+                    }
+                }
+            } else if (explore_game && !sr.candidates.empty() && sl.rng.bernoulli(0.08)) {
+                const std::size_t k_pool = std::min<std::size_t>(sr.candidates.size(), 4);
+                chosen = sr.candidates[sl.rng.next_int(static_cast<int>(k_pool))].action;
+            }
+        }
+        Scenario::step(sl.s, sl.extra, chosen, db, sl.rng);
+        sl.root_ready = false;
+    };
+
+    for (auto& sl : slots) {
+        if (claim_new_game(sl)) {
+            advance_until_decision(sl);
+        }
+    }
+
+    std::vector<float> shared_tokens;
+    shared_tokens.reserve(static_cast<std::size_t>(n_slots) * static_cast<std::size_t>(leaf_batch) * static_cast<std::size_t>(kUafInputFloats));
+    std::vector<UafEvalOutput> shared_out;
+    shared_out.reserve(static_cast<std::size_t>(n_slots) * static_cast<std::size_t>(leaf_batch));
+
+    while (!io_failed.load(std::memory_order_acquire)) {
+        bool any_active = false;
+        shared_tokens.clear();
+        int global_slot = 0;
+
+        for (auto& sl : slots) {
+            if (!sl.active) continue;
+            any_active = true;
+            if (!sl.root_ready) {
+                sl.scfg = SearchConfig{};
+                sl.scfg.time_budget_ms = 0;
+                sl.scfg.max_simulations = std::max(0, cfg.sims_per_turn);
+                sl.scfg.num_threads = 1;
+                sl.scfg.max_depth = cfg.max_depth;
+                sl.scfg.nn_leaf_batch_size = leaf_batch;
+                sl.scfg.seed = sl.rng.next_u64();
+                sl.wctx.reset(sl.scfg.seed);
+
+                std::array<float, kUafInputFloats> tok{};
+                if (ScenarioNnTraits<Scenario>::encode_tokens(sl.s, sl.extra, sl.goal, db, tok)) {
+                    sl.root_batch_slot = global_slot++;
+                    shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
+                } else {
+                    sl.root_batch_slot = -1;
+                }
+            } else {
+                const int bk = std::min(leaf_batch, std::max(1, cfg.sims_per_turn - sl.wctx.sims_run));
+                sl.wctx.collect_root_batch_nn(
+                    bk, sl.s, sl.extra, sl.goal, sl.scfg, db, 0,
+                    shared_tokens, global_slot, sl.pending_sims, nullptr);
+            }
+        }
+        if (!any_active) break;
+
+        bool nn_ok = false;
+        if (global_slot > 0) {
+            shared_out.resize(static_cast<std::size_t>(global_slot));
+            nn_ok = eval->evaluate_batch(shared_tokens.data(), global_slot, shared_out.data());
+        }
+
+        for (auto& sl : slots) {
+            if (!sl.active) continue;
+            if (!sl.root_ready) {
+                const bool has_root_nn =
+                    nn_ok && sl.root_batch_slot >= 0 && sl.root_batch_slot < global_slot;
+                const auto* root_nn = has_root_nn
+                    ? &shared_out[static_cast<std::size_t>(sl.root_batch_slot)]
+                    : nullptr;
+                const std::array<float, kUafPolicySize>* root_logits =
+                    root_nn ? &root_nn->policy_logits : nullptr;
+                const double root_value_mu = root_nn
+                    ? ScenarioNnTraits<Scenario>::denormalize_score(root_nn->value_mu, sl.goal)
+                    : 0.0;
+                const double* root_val_ptr = root_nn ? &root_value_mu : nullptr;
+                sl.wctx.create_decision_node(
+                    sl.s, sl.extra, sl.goal, db, nullptr, root_logits, true, root_val_ptr);
+                sl.root_ready = true;
+                if (cfg.sims_per_turn <= 0) {
+                    SearchResult sr;
+                    const auto& root0 = sl.wctx.d_nodes[0];
+                    sr.candidates.reserve(root0.actions.size());
+                    for (std::size_t i = 0; i < root0.actions.size(); ++i) {
+                        CandidateStats cs;
+                        cs.action = root0.actions[i];
+                        cs.policy_prior = root0.priors[i];
+                        cs.visit_ratio = root0.priors[i];
+                        sr.candidates.push_back(cs);
+                    }
+                    std::sort(sr.candidates.begin(), sr.candidates.end(),
+                        [](const CandidateStats& a, const CandidateStats& b) {
+                            return a.policy_prior > b.policy_prior;
+                        });
+                    if (!sr.candidates.empty()) sr.best_action = sr.candidates.front().action;
+                    record_and_step(sl, sr);
+                    advance_until_decision(sl);
+                }
+            } else {
+                sl.wctx.finish_root_batch_nn(sl.pending_sims, shared_out.data(), global_slot, nn_ok, sl.goal, db);
+                sl.wctx.sims_run += static_cast<int>(sl.pending_sims.size());
+                if (sl.wctx.sims_run >= cfg.sims_per_turn) {
+                    const SearchResult sr = sl.wctx.finalize_result(sl.scfg, sl.goal, true);
+                    record_and_step(sl, sr);
+                    advance_until_decision(sl);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool write_selfplay_shard(
@@ -305,6 +695,31 @@ bool generate_uaf_selfplay_shards(
     };
 
     auto worker_fn = [&](int /*tid*/) {
+        if (cfg.concurrent_games_per_thread > 1 && eval != nullptr && eval->is_ready()) {
+            auto init_uaf = [&](BaseState& s, UafExtraState& extra, Rng& rng) -> bool {
+                const int uma_id = sample_uma_id(cat, rng);
+                const UmaData* uma_data = db.find_uma(uma_id);
+                const int trainee_chara_id = uma_data ? uma_data->chara_id : 0;
+                const int uma_stars = 3 + rng.next_int(3);
+                std::array<int, 6> deck{};
+                std::array<int, 6> lbs{};
+                sample_deck(cat, db, trainee_chara_id, rng, deck, lbs);
+                std::array<int, 5> inh_blue{};
+                std::array<int16_t, 6> inh_extra{};
+                sample_inheritance(rng, inh_blue, inh_extra);
+                return init_uaf_game(s, extra, db, rng, uma_id, uma_stars, deck, lbs, inh_blue, inh_extra);
+            };
+            run_interleaved_selfplay_worker<UafScenario>(
+                db, cfg, eval, 14, true,
+                init_uaf,
+                [](Rng& r) { return sample_goal_config(r); },
+                [](const UafScenario::ActionList& l, std::span<uint8_t> m) { return uaf_encode_legal_mask(l, m); },
+                [](double sc, const GoalConfig& g) { return uaf_normalize_score(sc, g); },
+                next_game, io_failed, io_mutex, stats, pending_records, shard_cap,
+                rating_sum, rating_count, custom_sum, custom_count, flush_shard_locked);
+            return;
+        }
+
         std::vector<SelfplayRecord> game_records;
         game_records.reserve(78);
 
@@ -333,6 +748,7 @@ bool generate_uaf_selfplay_shards(
             }
 
             game_records.clear();
+            int cf_count = 0;
             UafScenario::ActionList legal;
 
             while (!UafScenario::is_terminal(s, extra)) {
@@ -377,27 +793,14 @@ bool generate_uaf_selfplay_shards(
                         if (pidx >= 0 && pidx < kUafPolicySize) rec.policy_target[pidx] = uniform;
                     }
                 }
+                populate_root_q_target(
+                    rec, sr, goal, [](double sc, const GoalConfig& g) { return uaf_normalize_score(sc, g); });
                 game_records.push_back(rec);
 
-                // Pick next move: explore early turns proportional to visit ratio;
-                // on 20% of games at turn >= 16, inject controlled causal contrast (prob=0.08, Top-4)
-                // so Value Head sees real consequences of alternative moves while keeping policy_target clean.
-                Action chosen = sr.candidates.empty() ? legal[0] : sr.best_action;
-                const bool explore_game = (g % 5 == 0);
-                if (!sr.candidates.empty() && s.turn < 16) {
-                    const double u = rng.next_double();
-                    double acc = 0.0;
-                    for (const auto& c : sr.candidates) {
-                        acc += c.visit_ratio;
-                        if (u <= acc) {
-                            chosen = c.action;
-                            break;
-                        }
-                    }
-                } else if (explore_game && !sr.candidates.empty() && rng.bernoulli(0.08)) {
-                    const std::size_t k_pool = std::min<std::size_t>(sr.candidates.size(), 4);
-                    chosen = sr.candidates[rng.next_int(static_cast<int>(k_pool))].action;
-                }
+                // Pick next move: explore early turns (turn < 14) proportional to visit ratio;
+                // on explore_game (g % 3 == 0) in [14, 70), inject up to 2 targeted counterfactual
+                // perturbations (prob=0.06) while keeping rec.policy_target 100% clean.
+                const Action chosen = choose_uaf_selfplay_action(s, legal, sr, g, cf_count, rng);
                 UafScenario::step(s, extra, chosen, db, rng);
             }
 
@@ -648,6 +1051,31 @@ bool generate_larc_selfplay_shards(
     };
 
     auto worker_fn = [&](int /*tid*/) {
+        if (cfg.concurrent_games_per_thread > 1 && eval != nullptr && eval->is_ready()) {
+            auto init_larc = [&](BaseState& s, LarcExtraState& extra, Rng& rng) -> bool {
+                const int uma_id = sample_uma_id(cat, rng);
+                const UmaData* uma_data = db.find_uma(uma_id);
+                const int trainee_chara_id = uma_data ? uma_data->chara_id : 0;
+                const int uma_stars = 3 + rng.next_int(3);
+                std::array<int, 6> deck{};
+                std::array<int, 6> lbs{};
+                sample_larc_deck(cat, db, trainee_chara_id, rng, deck, lbs);
+                std::array<int, 5> inh_blue{};
+                std::array<int16_t, 6> inh_extra{};
+                sample_inheritance(rng, inh_blue, inh_extra);
+                return init_larc_game(s, extra, db, rng, uma_id, uma_stars, deck, lbs, inh_blue, inh_extra);
+            };
+            run_interleaved_selfplay_worker<LarcScenario>(
+                db, cfg, eval, 14, false,
+                init_larc,
+                [](Rng& r) { return sample_larc_goal_config(r); },
+                [](const LarcScenario::ActionList& l, std::span<uint8_t> m) { return larc_encode_legal_mask(l, m); },
+                [](double sc, const GoalConfig& g) { return larc_normalize_score(sc, g); },
+                next_game, io_failed, io_mutex, stats, pending_records, shard_cap,
+                rating_sum, rating_count, custom_sum, custom_count, flush_shard_locked);
+            return;
+        }
+
         std::vector<SelfplayRecord> game_records;
         game_records.reserve(67);
 
@@ -720,6 +1148,8 @@ bool generate_larc_selfplay_shards(
                         if (pidx >= 0 && pidx < kLarcPolicySize) rec.policy_target[pidx] = uniform;
                     }
                 }
+                populate_root_q_target(
+                    rec, sr, goal, [](double sc, const GoalConfig& g) { return larc_normalize_score(sc, g); });
                 game_records.push_back(rec);
 
                 Action chosen = sr.candidates.empty() ? legal[0] : sr.best_action;

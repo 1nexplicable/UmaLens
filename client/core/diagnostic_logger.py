@@ -210,6 +210,8 @@ def build_turn_vision_summary(
             "heat_counters": dict(ux.get("heat_counters") or {}),
             "color_level_totals": color_totals,
             "last_turn_not_train": bool(ux.get("last_turn_not_train", False)),
+            "last_detail_sync_turn": ux.get("_last_detail_sync_turn"),
+            "uaf_levels": ux.get("uaf_levels"),
         }
 
     return {

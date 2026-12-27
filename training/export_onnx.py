@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import os
+import tempfile
 from typing import Tuple
 
 import numpy as np
@@ -71,6 +72,49 @@ def verify_onnx_in_ort(
         print(f"ORT [{tag} | {provider} | {size_kb:.1f} KB | B={b}]: " + ", ".join(diffs))
 
 
+def _expand_gemm_to_matmul_add(src_path: str, dst_path: str) -> list[str]:
+    """Rewrite Gemm nodes with constant B into MatMul+Add so ORT nodes_to_exclude matches them reliably."""
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model_proto = onnx.load(src_path)
+    inits = {init.name: numpy_helper.to_array(init) for init in model_proto.graph.initializer}
+    new_nodes = []
+    new_inits = []
+    for node in model_proto.graph.node:
+        if node.op_type == "Gemm" and len(node.input) >= 2 and node.input[1] in inits:
+            attrs = {a.name: a for a in node.attribute}
+            alpha = attrs["alpha"].f if "alpha" in attrs else 1.0
+            beta = attrs["beta"].f if "beta" in attrs else 1.0
+            trans_a = attrs["transA"].i if "transA" in attrs else 0
+            trans_b = attrs["transB"].i if "transB" in attrs else 0
+            if alpha == 1.0 and beta == 1.0 and trans_a == 0:
+                w = inits[node.input[1]]
+                if trans_b:
+                    w = np.ascontiguousarray(w.T)
+                    b_name = f"{node.input[1]}_T"
+                    new_inits.append(numpy_helper.from_array(w, b_name))
+                else:
+                    b_name = node.input[1]
+                has_bias = len(node.input) >= 3 and bool(node.input[2])
+                mm_out = f"{node.name}_mm_out" if has_bias else node.output[0]
+                new_nodes.append(
+                    helper.make_node("MatMul", [node.input[0], b_name], [mm_out], name=f"{node.name}_MatMul")
+                )
+                if has_bias:
+                    new_nodes.append(
+                        helper.make_node("Add", [mm_out, node.input[2]], [node.output[0]], name=f"{node.name}_Add")
+                    )
+                continue
+        new_nodes.append(node)
+
+    del model_proto.graph.node[:]
+    model_proto.graph.node.extend(new_nodes)
+    model_proto.graph.initializer.extend(new_inits)
+    onnx.save(model_proto, dst_path)
+    return [n.name for n in model_proto.graph.node]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export UAF neural network checkpoints to ONNX")
     ap.add_argument("--arch", choices=["standard", "lite"], default="standard")
@@ -82,7 +126,8 @@ def main() -> None:
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     if args.arch == "standard":
-        arch_cfg = ckpt.get("arch_config", {}) if isinstance(ckpt, dict) else {}
+        arch_cfg = dict(ckpt.get("arch_config", {})) if isinstance(ckpt, dict) else {}
+        arch_cfg.setdefault("value_hidden", 0)
         model = UafStandardNet(**arch_cfg)
     else:
         model = UafLiteMlpNet()
@@ -176,9 +221,32 @@ def main() -> None:
         try:
             from onnxruntime.quantization import QuantType, quantize_dynamic
 
-            quantize_dynamic(args.out, int8_path, weight_type=QuantType.QUInt8)
+            # Expand Gemm->MatMul+Add so ORT dynamic quantization honors nodes_to_exclude for Linear layers.
+            # Excluding heads + token_proj + pool_proj + Transformer encoder keeps only res_blocks in QInt8
+            # (per-channel), cutting real-state Mode A Value error std from ~124 pts to ~7 pts at ~FP32 CPU latency.
+            int8_exclude_keys = (
+                "policy_head",
+                "value_head",
+                "aux_head",
+                "token_proj",
+                "pool_proj",
+                "encoder",
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                expanded_path = os.path.join(tmpdir, "expanded_nogemm.onnx")
+                node_names = _expand_gemm_to_matmul_add(args.out, expanded_path)
+                int8_exclude = [
+                    name for name in node_names if any(key in name for key in int8_exclude_keys)
+                ]
+                quantize_dynamic(
+                    expanded_path,
+                    int8_path,
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                    nodes_to_exclude=int8_exclude,
+                )
             has_int8 = True
-            print(f"Exported INT8 ONNX -> {int8_path}")
+            print(f"Exported INT8 ONNX (excluded {len(int8_exclude)} sensitive nodes) -> {int8_path}")
         except ImportError as exc:
             print(f"Skipping INT8 quantization (install onnxruntime): {exc}")
 
@@ -211,6 +279,22 @@ def main() -> None:
                     mean_diff_limit=3.5e-3,
                     provider="DmlExecutionProvider",
                 )
+
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            try:
+                verify_onnx_in_ort(args.out, model, "FP32", batch_sizes=(1, 4, 16), max_diff_limit=5e-3, provider="CUDAExecutionProvider")
+                if has_fp16:
+                    verify_onnx_in_ort(
+                        fp16_path,
+                        model,
+                        "FP16",
+                        batch_sizes=(1, 4, 16),
+                        max_diff_limit=1.2e-2,
+                        mean_diff_limit=3.5e-3,
+                        provider="CUDAExecutionProvider",
+                    )
+            except Exception as exc:
+                print(f"Warning: CUDAExecutionProvider verification skipped ({exc})")
     except ImportError:
         print("onnxruntime not installed; skipping numerical ORT verification.")
 

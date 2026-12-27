@@ -298,7 +298,7 @@ class FastPageGate:
             return _ret("event", f"event_banner({ev_sat:.2f})+pills({ev_pills})")
 
         # 6) Home screen: visible energy bar + bright white action buttons + no event banner / training bar
-        if ebar_presence >= 0.65 and bottom_white >= 0.14 and bottom_green < 0.18 and ev_pills < 2 and ev_sat < 0.45:
+        if ebar_presence >= 0.65 and bottom_white >= 0.14 and bottom_green < 0.18 and ev_pills < 2:
             return _ret("home", f"home_strip(w={bottom_white:.2f},eb={ebar_presence:.2f})")
 
         # 7) Safe OCR fallback on ambiguous frames so accuracy never regresses

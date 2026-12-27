@@ -10,7 +10,7 @@ INPUT_FLOATS = NUM_TOKENS * TOKEN_DIM  # 576
 POLICY_SIZE = 54
 
 
-def estimate_parameter_counts() -> Dict[str, int]:
+def estimate_parameter_counts(value_hidden: int = 128) -> Dict[str, int]:
     """Exact theoretical parameter counts matching UafStandardNet and UafLiteMlpNet."""
     # UafStandardNet (d_model=128, nhead=4, num_layers=3, ff=384, res_hidden=320, res_blocks=3):
     # token_proj: 48*128 + 128 = 6272; token_norm: 2*128 = 256; token_pos_emb: 12*128 = 1536
@@ -19,8 +19,11 @@ def estimate_parameter_counts() -> Dict[str, int]:
     #            = 66048 + 98816 + 512 = 165376 -> 3 layers = 496128
     # pool_proj: Linear(256,320)+LN(320) = 82240 + 640 = 82880
     # 3x ResBlock(320): 3 * (2 * (320*320 + 320 + 640)) = 620160
-    # heads(320 -> 54, 2, 6): (320*54+54) + (320*2+2) + (320*6+6) = 17334 + 642 + 1926 = 19902
-    standard_total = 6272 + 256 + 1536 + 496128 + 82880 + 620160 + 19902  # 1,227,134
+    # policy_head: 320*54+54 = 17334; aux_head: 320*6+6 = 1926
+    # value_head: Linear(320,2)=642 if value_hidden<=0 else Linear(320,vh)+LN(vh)+Linear(vh,2)
+    vh = int(value_hidden)
+    value_params = (320 * 2 + 2) if vh <= 0 else ((320 * vh + vh) + (2 * vh) + (vh * 2 + 2))
+    standard_total = 6272 + 256 + 1536 + 496128 + 82880 + 620160 + 17334 + value_params + 1926
 
     # UafLiteMlpNet (optional/legacy pure-MLP student, 576 -> 256 -> 192 -> 128 + heads):
     # (576*256+256+512) + (256*192+192+384) + (192*128+128+256) + (128*62+62)
@@ -76,6 +79,7 @@ if HAS_TORCH:
             dim_feedforward: int = 384,
             res_hidden: int = 320,
             num_res_blocks: int = 3,
+            value_hidden: int = 128,
         ) -> None:
             super().__init__()
             self._arch_config = {
@@ -85,6 +89,7 @@ if HAS_TORCH:
                 "dim_feedforward": dim_feedforward,
                 "res_hidden": res_hidden,
                 "num_res_blocks": num_res_blocks,
+                "value_hidden": int(value_hidden),
             }
             self.token_proj = nn.Linear(TOKEN_DIM, d_model)
             self.token_norm = nn.LayerNorm(d_model)
@@ -106,7 +111,15 @@ if HAS_TORCH:
             self.res_blocks = nn.ModuleList([_ResBlock(res_hidden) for _ in range(num_res_blocks)])
 
             self.policy_head = nn.Linear(res_hidden, POLICY_SIZE)
-            self.value_head = nn.Linear(res_hidden, 2)
+            if int(value_hidden) > 0:
+                self.value_head = nn.Sequential(
+                    nn.Linear(res_hidden, int(value_hidden)),
+                    nn.LayerNorm(int(value_hidden)),
+                    nn.SiLU(),
+                    nn.Linear(int(value_hidden), 2),
+                )
+            else:
+                self.value_head = nn.Linear(res_hidden, 2)
             self.aux_head = nn.Linear(res_hidden, 6)
 
             nn.init.normal_(self.token_pos_emb, mean=0.0, std=0.02)

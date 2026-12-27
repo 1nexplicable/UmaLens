@@ -1808,6 +1808,7 @@ UMA_TEST(UafSelfplayShardExport) {
     std::filesystem::remove_all(out_dir, ec);
 
     SelfplayConfig cfg;
+    EXPECT_EQ(cfg.max_depth, 6);
     cfg.games = 2;
     cfg.sims_per_turn = 16;
     cfg.threads = 2;
@@ -1815,6 +1816,9 @@ UMA_TEST(UafSelfplayShardExport) {
     cfg.records_per_shard = 4096;
     cfg.seed = 98765ULL;
     cfg.out_dir = out_dir;
+
+    const nlohmann::json empty_sc_req = {{"search_config", nlohmann::json::object()}};
+    EXPECT_EQ(json_helpers::parse_search_config_from_json(empty_sc_req).max_depth, 6);
 
     SelfplayStats stats;
     std::string err;
@@ -1824,24 +1828,26 @@ UMA_TEST(UafSelfplayShardExport) {
     EXPECT_EQ(stats.shards_written, 1);
     EXPECT_EQ(stats.shard_paths.size(), static_cast<std::size_t>(1));
 
-    // Read binary shard back and verify exact layout & contents
+    // Read binary shard back and verify exact v2 layout & contents
     std::ifstream ifs(stats.shard_paths[0], std::ios::binary);
     EXPECT_TRUE(ifs.is_open());
     SelfplayShardHeader hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     EXPECT_TRUE(ifs.good());
     EXPECT_EQ(std::string(hdr.magic, 7), std::string("UAFSP01"));
-    EXPECT_EQ(hdr.version, 1u);
+    EXPECT_EQ(hdr.version, 2u);
     EXPECT_EQ(hdr.num_tokens, 12u);
     EXPECT_EQ(hdr.token_dim, 48u);
     EXPECT_EQ(hdr.policy_size, 54u);
     EXPECT_EQ(hdr.num_records, static_cast<uint32_t>(stats.total_records));
     EXPECT_EQ(hdr.record_bytes, static_cast<uint32_t>(sizeof(SelfplayRecord)));
+    EXPECT_EQ(sizeof(SelfplayRecord), static_cast<std::size_t>(2612));
 
     std::vector<SelfplayRecord> recs(hdr.num_records);
     ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
     EXPECT_TRUE(ifs.good());
 
+    int root_q_count = 0;
     for (const auto& r : recs) {
         int legal_n = 0;
         float pol_sum = 0.0f;
@@ -1852,8 +1858,11 @@ UMA_TEST(UafSelfplayShardExport) {
         EXPECT_GT(legal_n, 0);
         EXPECT_NEAR(pol_sum, 1.0f, 1e-4);
         EXPECT_TRUE(std::isfinite(r.value_target));
+        EXPECT_TRUE(std::isfinite(r.root_q_target));
+        if ((r.flags & kSelfplayFlagHasRootQ) != 0) root_q_count++;
         EXPECT_GT(r.final_stats[0], 100.0f);
     }
+    EXPECT_EQ(root_q_count, static_cast<int>(recs.size()));
 
     std::filesystem::remove_all(out_dir, ec);
 }
@@ -3275,6 +3284,200 @@ UMA_TEST(PlanAFanEstimationFromSentinel) {
         EXPECT_TRUE(build_uaf_state_from_json(make_req(104601, 36, 1), db, s, e));
         const int expected_per_career = static_cast<int>(std::floor((1.0 + 0.01 * s.fan_bonus_sum) * 5000.0));
         EXPECT_EQ(s.fans, std::max(12000, 1 + 2 * expected_per_career));
+    }
+}
+
+// 42. ModeARatingFeatureCanonicalization
+UMA_TEST(ModeARatingFeatureCanonicalization) {
+    const auto& db = get_db();
+    const std::array<int, 6> uaf_deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> larc_deck = {30161, 30134, 30152, 30147, 30160, 30107};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    const GoalConfig rating_default;
+    GoalConfig rating_perturbed;
+    rating_perturbed.mode = GoalMode::Rating;
+    rating_perturbed.stat_targets = {1650, 1100, 1250, 1150, 1200};
+    rating_perturbed.weights_below_target = {1.8, 1.5, 1.3, 0.4, 1.4};
+    rating_perturbed.weights_above_target = {0.6, 0.5, 0.4, 0.1, 0.3};
+    rating_perturbed.skill_pt_weight = 0.9;
+
+    GoalConfig custom_perturbed = rating_perturbed;
+    custom_perturbed.mode = GoalMode::CustomWeights;
+
+    // UAF
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(202642ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, uaf_deck, lbs));
+        s.turn = 25;
+        UafScenario::calculate_training(s, e, db);
+
+        std::array<float, kUafInputFloats> tok_def{};
+        std::array<float, kUafInputFloats> tok_pert{};
+        std::array<float, kUafInputFloats> tok_cust{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, rating_default, db, tok_def));
+        EXPECT_TRUE(uaf_encode_tokens(s, e, rating_perturbed, db, tok_pert));
+        EXPECT_TRUE(uaf_encode_tokens(s, e, custom_perturbed, db, tok_cust));
+        EXPECT_EQ(std::memcmp(tok_def.data(), tok_pert.data(), tok_def.size() * sizeof(float)), 0);
+        EXPECT_NE(std::memcmp(tok_def.data(), tok_cust.data(), tok_def.size() * sizeof(float)), 0);
+        EXPECT_NEAR(tok_cust[15], 1.0f, 1e-6);
+        EXPECT_NEAR(tok_cust[16], 1650.0f / 2000.0f, 1e-6);
+        EXPECT_NEAR(tok_cust[31], 0.9f, 1e-6);
+    }
+
+    // L'Arc
+    {
+        BaseState s;
+        LarcExtraState e;
+        Rng rng(202643ULL);
+        EXPECT_TRUE(init_larc_game(s, e, db, rng, 100101, 3, larc_deck, lbs));
+        s.turn = 25;
+        LarcScenario::calculate_training(s, e, db);
+
+        std::array<float, kLarcInputFloats> tok_def{};
+        std::array<float, kLarcInputFloats> tok_pert{};
+        std::array<float, kLarcInputFloats> tok_cust{};
+        EXPECT_TRUE(larc_encode_tokens(s, e, rating_default, db, tok_def));
+        EXPECT_TRUE(larc_encode_tokens(s, e, rating_perturbed, db, tok_pert));
+        EXPECT_TRUE(larc_encode_tokens(s, e, custom_perturbed, db, tok_cust));
+        EXPECT_EQ(std::memcmp(tok_def.data(), tok_pert.data(), tok_def.size() * sizeof(float)), 0);
+        EXPECT_NE(std::memcmp(tok_def.data(), tok_cust.data(), tok_def.size() * sizeof(float)), 0);
+        EXPECT_NEAR(tok_cust[15], 1.0f, 1e-6);
+        EXPECT_NEAR(tok_cust[16], 1650.0f / 2000.0f, 1e-6);
+        EXPECT_NEAR(tok_cust[31], 0.9f, 1e-6);
+    }
+}
+
+// 43. UafCrnDecoupledStreams
+UMA_TEST(UafCrnDecoupledStreams) {
+    const auto& db = get_db();
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // Across multiple turns/seeds (including yellow heat active vs inactive),
+    // taking completely different actions under the same step RNG must yield
+    // identical next-turn facility colors.
+    for (int k = 0; k < 20; ++k) {
+        BaseState s_base;
+        UafExtraState e_base;
+        Rng init_rng(20264300ULL + static_cast<uint64_t>(k));
+        EXPECT_TRUE(init_uaf_game(s_base, e_base, db, init_rng, 100101, 3, deck, lbs));
+        s_base.turn = static_cast<int8_t>(14 + k);
+        s_base.mandatory_race_mask = {0, 0};
+        s_base.is_mandatory_race_turn = false;
+        s_base.energy = 60;
+        if (k % 2 == 1) {
+            e_base.heat_buff_charges[UAF_YELLOW] = 1;
+        }
+        UafScenario::calculate_training(s_base, e_base, db);
+
+        BaseState s1 = s_base;
+        UafExtraState e1 = e_base;
+        Rng r1(987654321ULL + static_cast<uint64_t>(k));
+        UafScenario::step(s1, e1, Action{ACT_TRAIN_SPD, 0}, db, r1);
+
+        BaseState s2 = s_base;
+        UafExtraState e2 = e_base;
+        Rng r2(987654321ULL + static_cast<uint64_t>(k));
+        UafScenario::step(s2, e2, Action{ACT_REST, 0}, db, r2);
+
+        EXPECT_EQ(s1.turn, s2.turn);
+        for (int t = 0; t < 5; ++t) {
+            EXPECT_EQ(e1.turn_colors[t], e2.turn_colors[t]);
+        }
+    }
+}
+
+// 44. StatCapClampsDisplayedTrainingGain
+UMA_TEST(StatCapClampsDisplayedTrainingGain) {
+    const auto& db = get_db();
+    const GoalConfig goal;
+
+    // 1) Direct calculate_real_status_gain clamping semantics
+    {
+        BaseState s;
+        s.stat_caps = {1750, 1500, 1500, 1500, 1300};
+        s.stats[STAT_SPD] = 1750;
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 72), 0);
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 1), 0);
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_PT, 25), 25);  // Skill PT unaffected
+
+        s.stats[STAT_SPD] = 1756;  // Already above cap
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 10), 0);
+
+        s.stats[STAT_SPD] = 1748;  // Partial headroom (2 internal pts)
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 15), 2);
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 1), 2);
+
+        s.stats[STAT_SPD] = 1200;  // Even-step parity above 1200 preserved
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 1), 2);
+        EXPECT_EQ(calculate_real_status_gain(s, STAT_SPD, 11), 10);
+    }
+
+    // 2) UafScenario::calculate_training and uaf_encode_tokens clamp displayed speed gain to 0 at cap
+    {
+        BaseState s;
+        UafExtraState e;
+        const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+        const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+        Rng rng(202644ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = 40;
+        s.stat_caps[STAT_SPD] = 1750;
+        s.stats[STAT_SPD] = 1750;
+        e.heat_buff_charges[UAF_RED] = 1;
+        e.heat_buff_charges[UAF_BLUE] = 1;
+        UafScenario::calculate_training(s, e, db);
+        for (int t = 0; t < 5; ++t) {
+            EXPECT_EQ(s.train_value[t][STAT_SPD], 0);
+            EXPECT_EQ(e.train_value_lower[t][STAT_SPD], 0);
+        }
+
+        std::array<float, kUafInputFloats> tokens{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        for (int t = 0; t < 5; ++t) {
+            const float* tok = tokens.data() + (7 + t) * kUafTokenDim;
+            EXPECT_NEAR(tok[8 + STAT_SPD], 0.0f, 1e-6);
+        }
+        // Speed facility token (t=0): post-consultation best_primary[0][c] must also be 0
+        const float* spd_tok = tokens.data() + 7 * kUafTokenDim;
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_NEAR(spd_tok[38 + c], 0.0f, 1e-6);
+        }
+    }
+
+    // 3) build_uaf_state_from_json clamps observed_train_deltas against stat_caps
+    {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["stat_caps"] = nlohmann::json::array({1475, 1350, 1350, 1350, 1250});  // raw 1475 -> internal 1750
+        req["state"]["stats"] = nlohmann::json::array({1475, 700, 700, 700, 700});
+        req["state"]["observed_train_deltas"] = {
+            {"speed", nlohmann::json::array({60, 0, 20, 0, 0, 15})}
+        };
+        BaseState s;
+        UafExtraState e;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.stats[STAT_SPD], s.stat_caps[STAT_SPD]);
+        EXPECT_EQ(s.train_value[0][STAT_SPD], 0);
+        EXPECT_EQ(e.train_value_lower[0][STAT_SPD], 0);
+        EXPECT_GT(s.train_value[0][STAT_POW], 0);
+        EXPECT_EQ(s.train_value[0][STAT_PT], 15);
+
+        std::array<float, kUafInputFloats> tokens{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tokens));
+        const float* spd_tok = tokens.data() + 7 * kUafTokenDim;
+        EXPECT_NEAR(spd_tok[8 + STAT_SPD], 0.0f, 1e-6);
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_NEAR(spd_tok[38 + c], 0.0f, 1e-6);
+        }
+
+        // Partial headroom: 2 raw pts below raw cap (internal headroom = 4)
+        req["state"]["stats"] = nlohmann::json::array({1473, 700, 700, 700, 700});
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.stat_caps[STAT_SPD] - s.stats[STAT_SPD], 4);
+        EXPECT_EQ(s.train_value[0][STAT_SPD], 4);
     }
 }
 

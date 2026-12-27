@@ -131,6 +131,8 @@ public:
         std::array<bool, kMaxActions> warmup_eligible{};
         int total_visits = 0;
         int total_virtual_loss = 0;
+        double node_value = 0.0;
+        bool has_node_value = false;
 
         DecisionNode() {
             priors.fill(0.0);
@@ -156,10 +158,22 @@ public:
         int pending_batch_slot = -1;
         int next_sibling = -1;
         bool has_cached_nn = false;
+        double cached_value_mu = 0.0;
         std::array<float, kUafPolicySize> cached_policy_logits{};
     };
 
     struct WorkerContext {
+        struct PendingSim {
+            std::vector<std::pair<int, int>> path_edges;
+            std::vector<int> path_chances;
+            int leaf_c_idx = -1;
+            BaseState leaf_s{};
+            ExtraState leaf_e{};
+            bool needs_nn = false;
+            int batch_slot = -1;
+            RolloutResult res{};
+        };
+
         std::vector<DecisionNode> d_nodes;
         std::vector<ChanceNode> c_nodes;
         std::vector<uint64_t> visit_seeds;
@@ -172,11 +186,25 @@ public:
             visit_seeds.reserve(256);
         }
 
+        void reset(uint64_t seed) {
+            d_nodes.clear();
+            c_nodes.clear();
+            visit_seeds.clear();
+            sims_run = 0;
+            rng = Rng(seed);
+        }
+
         uint64_t get_visit_seed(int k) {
             while (static_cast<int>(visit_seeds.size()) <= k) {
                 visit_seeds.push_back(rng.next_u64());
             }
             return visit_seeds[k];
+        }
+
+        uint64_t get_depth_chance_seed(int depth, int c_ord) {
+            uint64_t z = get_visit_seed(c_ord) ^
+                         (static_cast<uint64_t>(depth + 1) * 0x9E3779B97F4A7C15ULL);
+            return Rng::splitmix64(z);
         }
 
         static void fill_priors_from_logits(
@@ -210,7 +238,8 @@ public:
             const GameDatabase& db,
             const IUafEvaluator* eval = nullptr,
             const std::array<float, kUafPolicySize>* cached_logits = nullptr,
-            bool is_root = false) {
+            bool is_root = false,
+            const double* cached_value_mu = nullptr) {
             const int idx = static_cast<int>(d_nodes.size());
             d_nodes.emplace_back();
             DecisionNode& node = d_nodes[idx];
@@ -234,6 +263,10 @@ public:
             if constexpr (ScenarioNnTraits<Scenario>::supported) {
                 if (cached_logits != nullptr) {
                     fill_priors_from_logits(node, *cached_logits);
+                    if (cached_value_mu != nullptr) {
+                        node.node_value = *cached_value_mu;
+                        node.has_node_value = true;
+                    }
                     used_nn = true;
                 } else if (eval != nullptr && eval->is_ready()) {
                     std::array<float, kUafInputFloats> tokens{};
@@ -241,12 +274,15 @@ public:
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
                         eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
                         fill_priors_from_logits(node, nn_out.policy_logits);
+                        node.node_value = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
+                        node.has_node_value = true;
                         used_nn = true;
                     }
                 }
             } else {
                 (void)eval;
                 (void)cached_logits;
+                (void)cached_value_mu;
             }
 
             if (!used_nn) {
@@ -289,7 +325,11 @@ public:
             return idx;
         }
 
-        int select_action(const DecisionNode& node, const SearchConfig& cfg, int min_warmup) const noexcept {
+        int select_action(
+            const DecisionNode& node,
+            const SearchConfig& cfg,
+            int min_warmup,
+            double nn_score_scale = 0.0) const noexcept {
             const std::size_t n = node.actions.size();
             if (n == 0) return -1;
 
@@ -331,16 +371,41 @@ public:
 
             const int dof = node.total_visits - visited_actions;
             const double sample_var = (dof > 0) ? std::max(0.0, sum_m2 / static_cast<double>(dof)) : 0.0;
-            const double mean_res_var = (node.total_visits > 0)
-                ? (sum_res_var / static_cast<double>(node.total_visits))
-                : 0.0;
-            const double total_std = std::sqrt(std::max(0.0, sample_var + mean_res_var));
-            const double fallback_scale = std::max(1.0, std::abs(avg_q) * 0.08);
-            const bool have_std = (mean_res_var > 1e-6) ? (node.total_visits >= 1) : (dof >= 4);
-            const double scale = (have_std && total_std > 1e-6)
-                ? std::max(total_std, fallback_scale * 0.25)
-                : fallback_scale;
-            const double fpu = avg_q - 0.25 * scale;
+
+            double scale = 1.0;
+            double fpu = 0.0;
+            if (nn_score_scale > 0.0) {
+                // Decouple PUCT exploration scale from terminal residual variance (kept only in CandidateStats::score_std).
+                const double nn_base_scale = std::max(1.0, 0.04 * nn_score_scale);
+                const double min_scale = 0.25 * nn_base_scale;
+                const double max_scale = 2.0 * nn_base_scale;
+                scale = (dof >= 4 && sample_var > 1e-6)
+                    ? std::clamp(std::sqrt(sample_var), min_scale, max_scale)
+                    : nn_base_scale;
+
+                double visited_policy_mass = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (node.visits[i] + node.virtual_loss[i] > 0) {
+                        visited_policy_mass += node.priors[i];
+                    }
+                }
+                visited_policy_mass = std::clamp(visited_policy_mass, 0.0, 1.0);
+                const double base_q = (node.total_visits > 0)
+                    ? avg_q
+                    : (node.has_node_value ? node.node_value : 0.0);
+                fpu = base_q - cfg.fpu_reduction * std::sqrt(visited_policy_mass) * scale;
+            } else {
+                const double mean_res_var = (node.total_visits > 0)
+                    ? (sum_res_var / static_cast<double>(node.total_visits))
+                    : 0.0;
+                const double total_std = std::sqrt(std::max(0.0, sample_var + mean_res_var));
+                const double fallback_scale = std::max(1.0, std::abs(avg_q) * 0.08);
+                const bool have_std = (mean_res_var > 1e-6) ? (node.total_visits >= 1) : (dof >= 4);
+                scale = (have_std && total_std > 1e-6)
+                    ? std::max(total_std, fallback_scale * 0.25)
+                    : fallback_scale;
+                fpu = avg_q - 0.25 * scale;
+            }
             const double c_scale = cfg.c_puct * 0.5 * scale;
 
             int best_i = 0;
@@ -388,12 +453,14 @@ public:
                     UafEvalOutput nn_out{};
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
                         eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
+                        const double denorm_mu = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
                         if (cache_target != nullptr) {
                             cache_target->cached_policy_logits = nn_out.policy_logits;
+                            cache_target->cached_value_mu = denorm_mu;
                             cache_target->has_cached_nn = true;
                         }
                         RolloutResult r;
-                        r.score = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
+                        r.score = denorm_mu;
                         const double sigma_raw = std::max(
                             0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal));
                         r.residual_var = sigma_raw * sigma_raw;
@@ -411,6 +478,17 @@ public:
             return HeuristicPolicy<Scenario>::rollout_to_end(s, extra, goal, db, active_rng);
         }
 
+        static double get_nn_score_scale(const GoalConfig& goal, const IUafEvaluator* eval) noexcept {
+            if constexpr (ScenarioNnTraits<Scenario>::supported) {
+                if (eval != nullptr && eval->is_ready()) {
+                    return ScenarioNnTraits<Scenario>::score_scale(goal);
+                }
+            }
+            (void)goal;
+            (void)eval;
+            return 0.0;
+        }
+
         RolloutResult simulate_root(
             const BaseState& s,
             const ExtraState& extra,
@@ -419,7 +497,8 @@ public:
             const GameDatabase& db,
             int warmup,
             const IUafEvaluator* eval = nullptr) {
-            const int a_idx = select_action(d_nodes[0], cfg, warmup);
+            const double nn_score_scale = get_nn_score_scale(goal, eval);
+            const int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale);
             if (a_idx < 0) {
                 return evaluate_leaf(s, extra, goal, db, rng, eval);
             }
@@ -442,7 +521,8 @@ public:
                 return evaluate_leaf(s, extra, goal, db, active_rng, eval);
             }
 
-            const int a_idx = select_action(d_nodes[d_idx], cfg, 0);
+            const double nn_score_scale = get_nn_score_scale(goal, eval);
+            const int a_idx = select_action(d_nodes[d_idx], cfg, 0, nn_score_scale);
             if (a_idx < 0) {
                 return evaluate_leaf(s, extra, goal, db, active_rng, eval);
             }
@@ -469,12 +549,14 @@ public:
             int c_idx = -1;
             bool was_new = false;
             if (d_nodes[d_idx].chance_count[a_idx] < max_chance) {
+                const int c_ord = d_nodes[d_idx].chance_count[a_idx];
+                Rng step_rng(get_depth_chance_seed(depth, c_ord));
                 c_idx = static_cast<int>(c_nodes.size());
                 c_nodes.emplace_back();
                 ChanceNode& cn = c_nodes[c_idx];
                 cn.state = s;
                 cn.extra = extra;
-                Scenario::step(cn.state, cn.extra, chosen, db, active_rng);
+                Scenario::step(cn.state, cn.extra, chosen, db, step_rng);
                 cn.next_sibling = d_nodes[d_idx].first_chance_idx[a_idx];
                 d_nodes[d_idx].first_chance_idx[a_idx] = c_idx;
                 d_nodes[d_idx].chance_count[a_idx]++;
@@ -500,8 +582,10 @@ public:
                 if (c_nodes[c_idx].decision_node_idx < 0) {
                     const std::array<float, kUafPolicySize>* cached_ptr =
                         c_nodes[c_idx].has_cached_nn ? &c_nodes[c_idx].cached_policy_logits : nullptr;
+                    const double* cached_val_ptr =
+                        c_nodes[c_idx].has_cached_nn ? &c_nodes[c_idx].cached_value_mu : nullptr;
                     c_nodes[c_idx].decision_node_idx = create_decision_node(
-                        c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, eval, cached_ptr);
+                        c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, eval, cached_ptr, false, cached_val_ptr);
                 }
                 const int child_d = c_nodes[c_idx].decision_node_idx;
                 const BaseState child_s = c_nodes[c_idx].state;
@@ -531,7 +615,7 @@ public:
             return res;
         }
 
-        void simulate_root_batch_nn(
+        void collect_root_batch_nn(
             int batch_k,
             const BaseState& s,
             const ExtraState& extra,
@@ -539,44 +623,26 @@ public:
             const SearchConfig& cfg,
             const GameDatabase& db,
             int warmup,
-            const IUafEvaluator* eval) {
+            std::vector<float>& shared_tokens,
+            int& io_global_slot,
+            std::vector<PendingSim>& out_sims,
+            const IUafEvaluator* fallback_eval = nullptr) {
+            out_sims.clear();
             if constexpr (!ScenarioNnTraits<Scenario>::supported) {
-                for (int k = 0; k < batch_k; ++k) {
-                    (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
-                }
+                (void)batch_k; (void)s; (void)extra; (void)goal; (void)cfg; (void)db;
+                (void)warmup; (void)shared_tokens; (void)io_global_slot; (void)fallback_eval;
                 return;
             } else {
-                if (batch_k <= 1 || eval == nullptr || !eval->is_ready()) {
-                    for (int k = 0; k < batch_k; ++k) {
-                        (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
-                    }
-                    return;
-                }
-
-                struct PendingSim {
-                    std::vector<std::pair<int, int>> path_edges;
-                    std::vector<int> path_chances;
-                    int leaf_c_idx = -1;
-                    BaseState leaf_s{};
-                    ExtraState leaf_e{};
-                    bool needs_nn = false;
-                    int batch_slot = -1;
-                    RolloutResult res{};
-                };
-
-                std::vector<PendingSim> sims(static_cast<std::size_t>(batch_k));
-                std::vector<float> batch_tokens;
-                batch_tokens.reserve(static_cast<std::size_t>(batch_k) * static_cast<std::size_t>(kUafInputFloats));
-                int pending_n = 0;
-
+                const double nn_score_scale = ScenarioNnTraits<Scenario>::score_scale(goal);
+                out_sims.resize(static_cast<std::size_t>(batch_k));
                 for (int k = 0; k < batch_k; ++k) {
-                    PendingSim& ps = sims[static_cast<std::size_t>(k)];
+                    PendingSim& ps = out_sims[static_cast<std::size_t>(k)];
                     int cur_d = 0;
                     BaseState cur_s = s;
                     ExtraState cur_e = extra;
                     int depth = 0;
 
-                    int a_idx = select_action(d_nodes[0], cfg, warmup);
+                    int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale);
                     if (a_idx < 0) {
                         ps.leaf_s = cur_s;
                         ps.leaf_e = cur_e;
@@ -601,12 +667,14 @@ public:
                         int c_idx = -1;
                         bool was_new = false;
                         if (d_nodes[cur_d].chance_count[a_idx] < max_chance) {
+                            const int c_ord = d_nodes[cur_d].chance_count[a_idx];
+                            Rng step_rng(get_depth_chance_seed(depth, c_ord));
                             c_idx = static_cast<int>(c_nodes.size());
                             c_nodes.emplace_back();
                             ChanceNode& cn = c_nodes[c_idx];
                             cn.state = cur_s;
                             cn.extra = cur_e;
-                            Scenario::step(cn.state, cn.extra, chosen, db, active_rng);
+                            Scenario::step(cn.state, cn.extra, chosen, db, step_rng);
                             cn.next_sibling = d_nodes[cur_d].first_chance_idx[a_idx];
                             d_nodes[cur_d].first_chance_idx[a_idx] = c_idx;
                             d_nodes[cur_d].chance_count[a_idx]++;
@@ -642,9 +710,9 @@ public:
                                 std::array<float, kUafInputFloats> tok{};
                                 if (ScenarioNnTraits<Scenario>::encode_tokens(ps.leaf_s, ps.leaf_e, goal, db, tok)) {
                                     ps.needs_nn = true;
-                                    ps.batch_slot = pending_n++;
+                                    ps.batch_slot = io_global_slot++;
                                     c_nodes[c_idx].pending_batch_slot = ps.batch_slot;
-                                    batch_tokens.insert(batch_tokens.end(), tok.begin(), tok.end());
+                                    shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
                                 } else {
                                     ps.res = HeuristicPolicy<Scenario>::rollout_to_end(
                                         ps.leaf_s, ps.leaf_e, goal, db, active_rng);
@@ -656,15 +724,17 @@ public:
                         if (c_nodes[c_idx].decision_node_idx < 0) {
                             const std::array<float, kUafPolicySize>* cached_ptr =
                                 c_nodes[c_idx].has_cached_nn ? &c_nodes[c_idx].cached_policy_logits : nullptr;
+                            const double* cached_val_ptr =
+                                c_nodes[c_idx].has_cached_nn ? &c_nodes[c_idx].cached_value_mu : nullptr;
                             c_nodes[c_idx].decision_node_idx = create_decision_node(
-                                c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, eval, cached_ptr);
+                                c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, fallback_eval, cached_ptr, false, cached_val_ptr);
                         }
                         cur_d = c_nodes[c_idx].decision_node_idx;
                         cur_s = c_nodes[c_idx].state;
                         cur_e = c_nodes[c_idx].extra;
                         depth++;
 
-                        a_idx = select_action(d_nodes[cur_d], cfg, 0);
+                        a_idx = select_action(d_nodes[cur_d], cfg, 0, nn_score_scale);
                         if (a_idx < 0) {
                             ps.leaf_c_idx = c_idx;
                             ps.leaf_s = cur_s;
@@ -674,23 +744,34 @@ public:
                         }
                     }
                 }
+            }
+        }
 
-                std::vector<UafEvalOutput> batch_out;
-                bool nn_ok = false;
-                if (pending_n > 0) {
-                    batch_out.resize(static_cast<std::size_t>(pending_n));
-                    nn_ok = eval->evaluate_batch(batch_tokens.data(), pending_n, batch_out.data());
-                }
-
+        void finish_root_batch_nn(
+            std::vector<PendingSim>& sims,
+            const UafEvalOutput* global_batch_out,
+            int global_batch_size,
+            bool nn_ok,
+            const GoalConfig& goal,
+            const GameDatabase& db) {
+            if constexpr (!ScenarioNnTraits<Scenario>::supported) {
+                (void)sims; (void)global_batch_out; (void)global_batch_size;
+                (void)nn_ok; (void)goal; (void)db;
+                return;
+            } else {
                 for (auto& ps : sims) {
                     if (!ps.needs_nn) continue;
-                    if (nn_ok) {
-                        const UafEvalOutput& nn_out = batch_out[static_cast<std::size_t>(ps.batch_slot)];
+                    const bool valid_slot = nn_ok && global_batch_out != nullptr &&
+                                            ps.batch_slot >= 0 && ps.batch_slot < global_batch_size;
+                    if (valid_slot) {
+                        const UafEvalOutput& nn_out = global_batch_out[static_cast<std::size_t>(ps.batch_slot)];
+                        const double denorm_mu = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
                         if (ps.leaf_c_idx >= 0) {
                             c_nodes[ps.leaf_c_idx].cached_policy_logits = nn_out.policy_logits;
+                            c_nodes[ps.leaf_c_idx].cached_value_mu = denorm_mu;
                             c_nodes[ps.leaf_c_idx].has_cached_nn = true;
                         }
-                        ps.res.score = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
+                        ps.res.score = denorm_mu;
                         const double sigma_raw = std::max(
                             0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal));
                         ps.res.residual_var = sigma_raw * sigma_raw;
@@ -740,6 +821,51 @@ public:
                     }
                 }
             }
+        }
+
+        void simulate_root_batch_nn(
+            int batch_k,
+            const BaseState& s,
+            const ExtraState& extra,
+            const GoalConfig& goal,
+            const SearchConfig& cfg,
+            const GameDatabase& db,
+            int warmup,
+            const IUafEvaluator* eval) {
+            if constexpr (!ScenarioNnTraits<Scenario>::supported) {
+                for (int k = 0; k < batch_k; ++k) {
+                    (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
+                }
+                return;
+            } else {
+                if (batch_k <= 1 || eval == nullptr || !eval->is_ready()) {
+                    for (int k = 0; k < batch_k; ++k) {
+                        (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
+                    }
+                    return;
+                }
+
+                std::vector<PendingSim> sims;
+                std::vector<float> batch_tokens;
+                batch_tokens.reserve(static_cast<std::size_t>(batch_k) * static_cast<std::size_t>(kUafInputFloats));
+                int pending_n = 0;
+                collect_root_batch_nn(
+                    batch_k, s, extra, goal, cfg, db, warmup, batch_tokens, pending_n, sims, eval);
+
+                std::vector<UafEvalOutput> batch_out;
+                bool nn_ok = false;
+                if (pending_n > 0) {
+                    batch_out.resize(static_cast<std::size_t>(pending_n));
+                    nn_ok = eval->evaluate_batch(batch_tokens.data(), pending_n, batch_out.data());
+                }
+
+                finish_root_batch_nn(sims, batch_out.data(), pending_n, nn_ok, goal, db);
+            }
+        }
+
+        SearchResult finalize_result(const SearchConfig& cfg, const GoalConfig& goal, bool use_nn) const {
+            return StochasticMcts<Scenario>::build_search_result_from_workers(
+                this, 1, cfg, goal, use_nn, std::chrono::steady_clock::now());
         }
     };
 
@@ -977,6 +1103,138 @@ private:
         }
     }
 
+    static SearchResult build_search_result_from_workers(
+        const WorkerContext* workers,
+        std::size_t num_workers,
+        const SearchConfig& cfg,
+        const GoalConfig& goal,
+        bool use_nn,
+        std::chrono::steady_clock::time_point t_start) {
+        SearchResult out;
+        if (workers == nullptr || num_workers == 0 || workers[0].d_nodes.empty()) {
+            return out;
+        }
+
+        const DecisionNode& root0 = workers[0].d_nodes[0];
+        const std::size_t n_actions = root0.actions.size();
+        if (n_actions == 0) return out;
+
+        int total_sims = 0;
+        for (std::size_t wi = 0; wi < num_workers; ++wi) {
+            total_sims += workers[wi].sims_run;
+        }
+
+        out.simulations_run = total_sims;
+        out.candidates.reserve(n_actions);
+
+        for (std::size_t a = 0; a < n_actions; ++a) {
+            int n_tot = 0;
+            double mean_tot = 0.0;
+            double m2_tot = 0.0;
+            double sum_res_var = 0.0;
+            std::array<double, 5> sum_stats = {0, 0, 0, 0, 0};
+            double sum_pt = 0.0;
+
+            for (std::size_t wi = 0; wi < num_workers; ++wi) {
+                const DecisionNode& r = workers[wi].d_nodes[0];
+                const int n_b = r.visits[a];
+                if (n_b == 0) continue;
+
+                const double mean_b = r.mean_score[a];
+                const double m2_b = r.m2_score[a];
+                if (n_tot == 0) {
+                    n_tot = n_b;
+                    mean_tot = mean_b;
+                    m2_tot = m2_b;
+                } else {
+                    const double delta = mean_b - mean_tot;
+                    const double n_a_d = static_cast<double>(n_tot);
+                    const double n_b_d = static_cast<double>(n_b);
+                    const double n_ab_d = n_a_d + n_b_d;
+                    mean_tot += delta * (n_b_d / n_ab_d);
+                    m2_tot += m2_b + delta * delta * (n_a_d * n_b_d / n_ab_d);
+                    n_tot += n_b;
+                }
+
+                sum_res_var += r.sum_residual_var[a];
+                for (int k = 0; k < 5; ++k) sum_stats[k] += r.sum_final_stats[a][k];
+                sum_pt += r.sum_final_pt[a];
+            }
+
+            CandidateStats cs;
+            cs.action = root0.actions[a];
+            cs.policy_prior = root0.priors[a];
+            cs.visits = n_tot;
+            cs.visit_ratio = total_sims > 0 ? static_cast<double>(n_tot) / static_cast<double>(total_sims) : 0.0;
+            cs.score_mean = mean_tot;
+            const double sample_var = (n_tot > 1) ? std::max(0.0, m2_tot / static_cast<double>(n_tot - 1)) : 0.0;
+            const double mean_res_var = (n_tot > 0) ? (sum_res_var / static_cast<double>(n_tot)) : 0.0;
+            cs.score_std = std::sqrt(std::max(0.0, sample_var + mean_res_var));
+            if (cs.action.kind == ACT_RACE && goal.optional_race_bias != 0.0) {
+                cs.score_mean += goal.optional_race_bias;
+            }
+            cs.risk_adjusted_score = cs.score_mean + cfg.risk_lambda * cs.score_std;
+            if (n_tot > 0) {
+                const double inv_n = 1.0 / static_cast<double>(n_tot);
+                for (int k = 0; k < 5; ++k) cs.expected_final_stats[k] = sum_stats[k] * inv_n;
+                cs.expected_final_pt = sum_pt * inv_n;
+            }
+            out.candidates.push_back(cs);
+        }
+
+        int max_visits = 0;
+        for (const auto& cs : out.candidates) max_visits = std::max(max_visits, cs.visits);
+        if (use_nn) {
+            if (cfg.root_select_by_visits != 0 && std::abs(cfg.risk_lambda) < 1e-6) {
+                std::sort(out.candidates.begin(), out.candidates.end(),
+                    [](const CandidateStats& a, const CandidateStats& b) {
+                        if (a.visits != b.visits) return a.visits > b.visits;
+                        if (std::abs(a.score_mean - b.score_mean) > 1e-9) return a.score_mean > b.score_mean;
+                        return a.policy_prior > b.policy_prior;
+                    });
+            } else {
+                const int min_reliable_visits = std::max(16, max_visits / 4);
+                const double se_z = (std::abs(cfg.risk_lambda) < 1e-6) ? 0.75 : 0.50;
+                auto lcb_key = [se_z](const CandidateStats& cs) noexcept -> double {
+                    const double n_d = static_cast<double>(std::max(1, cs.visits));
+                    const double se = cs.score_std / std::sqrt(n_d);
+                    return cs.risk_adjusted_score - se_z * se;
+                };
+                std::sort(out.candidates.begin(), out.candidates.end(),
+                    [min_reliable_visits, lcb_key](const CandidateStats& a, const CandidateStats& b) {
+                        const bool a_rel = a.visits >= min_reliable_visits;
+                        const bool b_rel = b.visits >= min_reliable_visits;
+                        if (a_rel != b_rel) return a_rel > b_rel;
+                        if (a_rel) {
+                            const double ka = lcb_key(a);
+                            const double kb = lcb_key(b);
+                            if (std::abs(ka - kb) > 1e-9) return ka > kb;
+                            if (a.visits != b.visits) return a.visits > b.visits;
+                            return a.policy_prior > b.policy_prior;
+                        }
+                        if (a.visits != b.visits) return a.visits > b.visits;
+                        return a.risk_adjusted_score > b.risk_adjusted_score;
+                    });
+            }
+        } else {
+            const int min_reliable_visits = std::max(1, max_visits / 3);
+            std::sort(out.candidates.begin(), out.candidates.end(),
+                [min_reliable_visits](const CandidateStats& a, const CandidateStats& b) {
+                    const bool a_rel = a.visits >= min_reliable_visits;
+                    const bool b_rel = b.visits >= min_reliable_visits;
+                    if (a_rel != b_rel) return a_rel > b_rel;
+                    return a.risk_adjusted_score > b.risk_adjusted_score;
+                });
+        }
+
+        if (!out.candidates.empty()) {
+            out.best_action = out.candidates.front().action;
+        }
+        const auto t_end = std::chrono::steady_clock::now();
+        out.latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        return out;
+    }
+
     static SearchResult search_internal(
         const BaseState& root_state,
         const ExtraState& root_extra,
@@ -1073,110 +1331,8 @@ private:
             for (auto& th : threads) th.join();
         }
 
-        int total_sims = 0;
-        for (const auto& w : workers) total_sims += w.sims_run;
-
-        out.simulations_run = total_sims;
-        out.candidates.reserve(n_actions);
-
-        const DecisionNode& root0 = workers[0].d_nodes[0];
-        for (std::size_t a = 0; a < n_actions; ++a) {
-            int n_tot = 0;
-            double mean_tot = 0.0;
-            double m2_tot = 0.0;
-            double sum_res_var = 0.0;
-            std::array<double, 5> sum_stats = {0, 0, 0, 0, 0};
-            double sum_pt = 0.0;
-
-            for (const auto& w : workers) {
-                const DecisionNode& r = w.d_nodes[0];
-                const int n_b = r.visits[a];
-                if (n_b == 0) continue;
-
-                const double mean_b = r.mean_score[a];
-                const double m2_b = r.m2_score[a];
-                if (n_tot == 0) {
-                    n_tot = n_b;
-                    mean_tot = mean_b;
-                    m2_tot = m2_b;
-                } else {
-                    const double delta = mean_b - mean_tot;
-                    const double n_a_d = static_cast<double>(n_tot);
-                    const double n_b_d = static_cast<double>(n_b);
-                    const double n_ab_d = n_a_d + n_b_d;
-                    mean_tot += delta * (n_b_d / n_ab_d);
-                    m2_tot += m2_b + delta * delta * (n_a_d * n_b_d / n_ab_d);
-                    n_tot += n_b;
-                }
-
-                sum_res_var += r.sum_residual_var[a];
-                for (int k = 0; k < 5; ++k) sum_stats[k] += r.sum_final_stats[a][k];
-                sum_pt += r.sum_final_pt[a];
-            }
-
-            CandidateStats cs;
-            cs.action = root0.actions[a];
-            cs.policy_prior = root0.priors[a];
-            cs.visits = n_tot;
-            cs.visit_ratio = total_sims > 0 ? static_cast<double>(n_tot) / static_cast<double>(total_sims) : 0.0;
-            cs.score_mean = mean_tot;
-            const double sample_var = (n_tot > 1) ? std::max(0.0, m2_tot / static_cast<double>(n_tot - 1)) : 0.0;
-            const double mean_res_var = (n_tot > 0) ? (sum_res_var / static_cast<double>(n_tot)) : 0.0;
-            cs.score_std = std::sqrt(std::max(0.0, sample_var + mean_res_var));
-            if (cs.action.kind == ACT_RACE && goal.optional_race_bias != 0.0) {
-                cs.score_mean += goal.optional_race_bias;
-            }
-            cs.risk_adjusted_score = cs.score_mean + cfg.risk_lambda * cs.score_std;
-            if (n_tot > 0) {
-                const double inv_n = 1.0 / static_cast<double>(n_tot);
-                for (int k = 0; k < 5; ++k) cs.expected_final_stats[k] = sum_stats[k] * inv_n;
-                cs.expected_final_pt = sum_pt * inv_n;
-            }
-            out.candidates.push_back(cs);
-        }
-
-        int max_visits = 0;
-        for (const auto& cs : out.candidates) max_visits = std::max(max_visits, cs.visits);
-        if (use_nn) {
-            const int min_reliable_visits = std::max(16, max_visits / 4);
-            const double se_z = (std::abs(cfg.risk_lambda) < 1e-6) ? 0.75 : 0.50;
-            auto lcb_key = [se_z](const CandidateStats& cs) noexcept -> double {
-                const double n_d = static_cast<double>(std::max(1, cs.visits));
-                const double se = cs.score_std / std::sqrt(n_d);
-                return cs.risk_adjusted_score - se_z * se;
-            };
-            std::sort(out.candidates.begin(), out.candidates.end(),
-                [min_reliable_visits, lcb_key](const CandidateStats& a, const CandidateStats& b) {
-                    const bool a_rel = a.visits >= min_reliable_visits;
-                    const bool b_rel = b.visits >= min_reliable_visits;
-                    if (a_rel != b_rel) return a_rel > b_rel;
-                    if (a_rel) {
-                        const double ka = lcb_key(a);
-                        const double kb = lcb_key(b);
-                        if (std::abs(ka - kb) > 1e-9) return ka > kb;
-                        if (a.visits != b.visits) return a.visits > b.visits;
-                        return a.policy_prior > b.policy_prior;
-                    }
-                    if (a.visits != b.visits) return a.visits > b.visits;
-                    return a.risk_adjusted_score > b.risk_adjusted_score;
-                });
-        } else {
-            const int min_reliable_visits = std::max(1, max_visits / 3);
-            std::sort(out.candidates.begin(), out.candidates.end(),
-                [min_reliable_visits](const CandidateStats& a, const CandidateStats& b) {
-                    const bool a_rel = a.visits >= min_reliable_visits;
-                    const bool b_rel = b.visits >= min_reliable_visits;
-                    if (a_rel != b_rel) return a_rel > b_rel;
-                    return a.risk_adjusted_score > b.risk_adjusted_score;
-                });
-        }
-
-        if (!out.candidates.empty()) {
-            out.best_action = out.candidates.front().action;
-        }
-        const auto t_end = std::chrono::steady_clock::now();
-        out.latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-        return out;
+        return build_search_result_from_workers(
+            workers.data(), workers.size(), cfg, goal, use_nn, t_start);
     }
 
 public:

@@ -1,11 +1,11 @@
-"""Build a clean, self-contained Windows x64 portable release package for UmaTools.
+"""Build a clean, self-contained Windows x64 portable release package for Umalens.
 
 Usage (from repo root, using the client Python environment with PyInstaller installed):
-    python tools/release/build_portable.py --version 0.1.0
+    python tools/release/build_portable.py --version 0.1.3
 
 Outputs (under ``.gemini/release_dist/`` by default):
-    - ``UmaTools-v<version>-win64/``           staged portable directory
-    - ``UmaTools-v<version>-win64.zip``        distributable archive
+    - ``Umalens-v<version>-win64/``           staged portable directory
+    - ``Umalens-v<version>-win64.zip``        distributable archive
     - ``SHA256SUMS.txt``                       SHA-256 checksums for release assets
     - ``RELEASE_NOTES_v<version>.md``          GitHub Release notes draft
 """
@@ -124,9 +124,9 @@ def run_pyinstaller(work_dir: Path, dist_dir: Path, console: bool) -> Path:
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"PyInstaller failed with exit code {proc.returncode}")
-    out_dir = dist_dir / "UmaTools"
-    if not (out_dir / "UmaTools.exe").is_file():
-        raise RuntimeError(f"Expected frozen executable missing: {out_dir / 'UmaTools.exe'}")
+    out_dir = dist_dir / "Umalens"
+    if not (out_dir / "Umalens.exe").is_file():
+        raise RuntimeError(f"Expected frozen executable missing: {out_dir / 'Umalens.exe'}")
     return out_dir
 
 
@@ -343,7 +343,7 @@ def write_checksums_and_notes(
         )
 
     engine_list = ", ".join(f"`bin/{p.name}`" for p in engine_files)
-    notes = f"""# UmaTools CN Assistant v{version}
+    notes = f"""# Umalens CN Assistant v{version}
 
 国服《闪耀！优俊少女》离线育成只读 AI 助手（Windows x64 便携版）。
 
@@ -353,14 +353,18 @@ def write_checksums_and_notes(
 
 1. 下载下方 **`{zip_path.name}`**（{format_mb(zip_size)}）并解压到任意常规目录。
 2. 将雷电 9 或 MuMu 12 模拟器分辨率设置为 **`720×1280`**（DPI `320`）并开启 ADB 调试。
-3. 双击 **`UmaTools.exe`** 启动，程序会自动拉起本地引擎并自动加载 `models/` 下对应剧本权重。
+3. 双击 **`Umalens.exe`** 启动，程序会自动拉起本地引擎并自动加载 `models/` 下对应剧本权重。
 4. 游戏「编成信息」界面可按 `F6` 或点击「从编成信息读取」导入卡组；育成过程中可开启「自动跟随」或按 `F6` 触发只读 5 页签扫描。
+5. 如遇识别偏差或推荐异常，点击界面右下角 **「导出诊断包」** 可一键打包当前局日志、脱敏配置与最近一次扫描截图（`.zip`，平时零图片落盘）。
 
-## 本版本亮点
+## v{version} 核心更新
 
-- **多剧本本地 C++20 决策引擎**：支持凯旋门（Project L'Arc）、UAF、URA；内置 `High`（独显 DirectML FP16）与 `Balanced`（CPU INT8 / 0 搜索直出）两档硬件自适应，支持事件分支 CRN 成对 Rollout 评估。
-- **Vision v2.2 轻量视觉与极速只读扫描**：支持雷电 9（快速窗口捕获 + `MaaTouch`）、MuMu 12（IPC）与 ADB 回退；本地 ONNX 视觉模型 + 离线 RapidOCR，支持 Auto-Watch 静默跟随与全局 `F6` 热键。
-- **低负担浅色悬浮窗**：支持多关键字搜索马娘/SSR 支援卡、「编成信息」混合读取与本地卡图自学习、Mode A/B 目标预设、自主出赛偏好、风险滑块以及 `uma-skill-optimizer` JSON 导出。
+- **UAF 15 项运动每 2 回合自动校对**：主动 5 页签扫描每 2 回合及大赛前关键回合（`T22/34/46/58/70`）自动只读打开详情弹窗校对 15 项运动等级并关闭，全程零重试、异常即止，`Auto-Watch` 零点击，并同步写入诊断日志追踪字段。
+- **CUDA 13 双轨交错自博弈与 G3/CRN/动态 FPU/PW 搜索重构**：新增 `CUDAExecutionProvider` 双轨引擎与每线程多局交错大批次自博弈（UAF FP16 吞吐约 `40 万+ sims/s`）；引入真 CRN 随机流拆分、KataGo 风格动态 FPU（`0.8`）、收紧 Progressive Widening（`pw_c=0.8, pw_alpha=0.35`）、加深搜索树（`max_depth=6, c_puct=2.5`）与 `visits` 根选择（G3 默认参数）。
+- **纯净 R6+AWR-C2 线上 UAF 权重全面消除 Mode A/B 倒挂**：引入 Shard v2 `root_q` 混合目标、`value_head(128)` 2 层 MLP 与靶向反事实探索，经纯净 R5/R6（12,000 局）及一档离线 AWR+KL 微调（C2）晋升上线。300 局 `512 sims` 下 Mode A FP16 **`36,349.2`（`+137.0±56.6, +2.42 SE`）** / INT8 **`36,383.7`（`+213.9±57.3, +3.73 SE`）**，Mode B FP16 **`8,241.0`（`+12.8±4.6, +2.78 SE`）** / INT8 **`8,246.7`（`+18.4±4.7, +3.91 SE`）**；100 局 `2048 sims` 下双模式达成 `0 → 512 → 2048` 单调正扩展（Mode A **`36,301.1`, `+200.9±103.4`** / Mode B **`8,257.3`, `+23.3±7.8`**）。
+- **Mode A 特征 OOD 修复与 INT8 头层全 FP32 量化**：规范化 `GoalMode::Rating` 目标特征消除 Mode A OOD 偏移；ONNX 动态 INT8 量化前展开 `Gemm` 并排除全部头层与编码器（`value_head` 权重及节点 100% 保持 FP32），实态量化误差压低至 Mode A `std=7.49 pts` / Mode B `std=1.32 pts`。
+- **前端主界面漏扫与黄色设施箭头劫持修复**：移除 `home → training` 等待循环中绕过页面门控的裸 `decide_chevron` 捷径；移除 `FastPageGate` 主界面门控中多余的高饱和天空否决项；将 UAF `decide_chevron_y` 精调至 `[1146, 1176]`，彻底消除未选中黄色 `stamina` 设施卡与金色 `连携` 徽章对选中 `wit` 箭头的劫持。
+- **满上限属性训练增量截断修复**：`calculate_real_status_gain()` 与 `observed_train_deltas` 覆盖路径统一按 `stat_caps - stats` 余量截断（保留 1200+ 偶步与技能点豁免），消除满上限后仍显示虚假正增量并误导神经网络决策的问题。
 
 ## 随包分发组件与权重清单
 
@@ -386,7 +390,7 @@ def write_checksums_and_notes(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Build UmaTools Windows x64 portable release package.")
+    p = argparse.ArgumentParser(description="Build Umalens Windows x64 portable release package.")
     p.add_argument("--version", default=read_default_version(), help="Release version (without leading 'v')")
     p.add_argument("--engine-dir", type=Path, default=None, help="Directory containing uma_engine.exe + ORT/DirectML DLLs")
     p.add_argument("--models-dir", type=Path, default=REPO_ROOT / "models", help="Directory containing exported ONNX models")
@@ -416,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pyi_out = run_pyinstaller(pyi_work, pyi_dist, console=bool(args.console))
 
-    release_name = f"UmaTools-v{version}-win64"
+    release_name = f"Umalens-v{version}-win64"
     stage_dir = out_dir / release_name
     if stage_dir.exists():
         shutil.rmtree(stage_dir)

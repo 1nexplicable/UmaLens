@@ -24,10 +24,27 @@ _UAF_COLORS: tuple[str, ...] = ("blue", "red", "yellow")
 _TRAINING_NAMES: tuple[str, ...] = ("speed", "stamina", "power", "guts", "wit")
 _UAF_COMP_TURNS: tuple[int, ...] = (23, 35, 47, 59, 71)
 _UAF_COMP_REQ_LV: tuple[int, ...] = (10, 20, 30, 40, 50)
+_UAF_PRE_COMP_TURNS: frozenset[int] = frozenset({22, 34, 46, 58, 70})
 _UAF_FINALE_RACE_TURNS: frozenset[int] = frozenset({73, 75, 77})
 _LV_STRICT_RE = re.compile(r"Lv\s*(\d+)")
 _LV_LOOSE_RE = re.compile(r"(?i)lv\s*(\d+)")
 _HEAT_RE = re.compile(r"剩余\s*(\d+)\s*次?")
+
+
+def should_sync_uaf_detail(state: Any, *, interval_turns: int = 2) -> bool:
+    """Return True when the UAF 15-sport detail modal should be synced on this turn."""
+    if getattr(state, "scenario", "") != "uaf":
+        return False
+    ux = getattr(state, "uaf_extra", None) or {}
+    last_sync = ux.get("_last_detail_sync_turn")
+    if not isinstance(last_sync, int):
+        return True
+    cur_turn = int(getattr(state, "turn", 0))
+    if cur_turn < last_sync:
+        return True
+    if cur_turn in _UAF_PRE_COMP_TURNS and last_sync != cur_turn:
+        return True
+    return (cur_turn - last_sync) >= max(1, int(interval_turns))
 
 
 def _crop(img: Image.Image, box: list[int] | tuple[int, int, int, int]) -> Image.Image:
@@ -451,7 +468,17 @@ class UafVisionPlugin(ScenarioVisionPlugin):
                 prev_levels[c_name] = [max(0, int(v or 0)) for v in row[:5]]
 
         if detail_parsed:
-            cur["uaf_levels"] = prev_levels
+            has_nonzero = any(int(v or 0) > 0 for row in prev_levels.values() for v in row)
+            if has_nonzero:
+                cur_turn = int(getattr(tracker.state, "turn", 0))
+                cur["uaf_levels"] = prev_levels
+                cur["_last_detail_sync_turn"] = cur_turn
+                cur["_detail_synced_turn"] = cur_turn
+                if not isinstance(cur.get("_observed_color_totals"), dict):
+                    cur["_observed_color_totals"] = {
+                        c_name: sum(int(v or 0) for v in prev_levels[c_name][:5])
+                        for c_name in _UAF_COLORS
+                    }
             cur.setdefault("turn_facility_colors", list(prev.get("turn_facility_colors") or ["blue"] * 5)[:5])
             cur.setdefault("consultations_left", int(prev.get("consultations_left", 0) or 0))
             cur.setdefault("heat_counters", dict(prev.get("heat_counters") or {"blue": 0, "red": 0, "yellow": 0}))
@@ -468,61 +495,64 @@ class UafVisionPlugin(ScenarioVisionPlugin):
                 prev_colors[i] = str(raw_colors[i])
         cur["turn_facility_colors"] = prev_colors[:5]
 
-        # Write all 5 observed tab_sport_levels into (turn_facility_colors[idx], idx) slots.
-        observed_slots_by_color: dict[str, set[int]] = {c_name: set() for c_name in _UAF_COLORS}
-        raw_tab_lvs = getattr(overlay_state, "tab_sport_levels", None) or []
-        for idx in range(min(5, len(raw_tab_lvs))):
-            lv_val = raw_tab_lvs[idx]
-            tab_color = cur["turn_facility_colors"][idx]
-            if lv_val is not None and tab_color in _UAF_COLORS:
-                prev_levels[tab_color][idx] = max(1, min(100, int(lv_val)))
-                observed_slots_by_color[tab_color].add(idx)
-
-        # Backfill observed sport_level_badge into the matching (color, tab_idx) slot.
-        sel_tab = getattr(overlay_state, "selected_training", None)
-        sel_lv = getattr(overlay_state, "selected_sport_level", None)
-        if sel_tab in _TRAINING_NAMES and sel_lv is not None:
-            t_idx = _TRAINING_NAMES.index(sel_tab)
-            tab_color = cur["turn_facility_colors"][t_idx]
-            if tab_color in _UAF_COLORS:
-                prev_levels[tab_color][t_idx] = max(1, min(100, int(sel_lv)))
-                observed_slots_by_color[tab_color].add(t_idx)
-
-        # Reconcile unseen sport level slots against observed left-side color totals
-        # so Heat countdown and competition deficit match the live game exactly.
+        cur_turn = int(getattr(tracker.state, "turn", 0))
+        synced_same_turn = prev.get("_detail_synced_turn") == cur_turn
         cur_totals = getattr(overlay_state, "color_level_totals", None) or {}
-        if not skip_static:
-            for c_name in _UAF_COLORS:
-                total_val = cur_totals.get(c_name)
-                if total_val is None:
-                    continue
-                target_total = max(5, min(500, int(total_val)))
-                row = [max(1, min(100, int(v or 1))) for v in prev_levels[c_name][:5]]
-                while len(row) < 5:
-                    row.append(1)
-                adjustable = [i for i in range(5) if i not in observed_slots_by_color[c_name]]
-                while adjustable:
-                    cur_sum = sum(row)
-                    if cur_sum == target_total:
-                        break
-                    if cur_sum < target_total:
-                        cands = [i for i in adjustable if row[i] < 100]
-                        if not cands:
+
+        if not synced_same_turn:
+            # Write all 5 observed tab_sport_levels into (turn_facility_colors[idx], idx) slots.
+            observed_slots_by_color: dict[str, set[int]] = {c_name: set() for c_name in _UAF_COLORS}
+            raw_tab_lvs = getattr(overlay_state, "tab_sport_levels", None) or []
+            for idx in range(min(5, len(raw_tab_lvs))):
+                lv_val = raw_tab_lvs[idx]
+                tab_color = cur["turn_facility_colors"][idx]
+                if lv_val is not None and tab_color in _UAF_COLORS:
+                    prev_levels[tab_color][idx] = max(1, min(100, int(lv_val)))
+                    observed_slots_by_color[tab_color].add(idx)
+
+            # Backfill observed sport_level_badge into the matching (color, tab_idx) slot.
+            sel_tab = getattr(overlay_state, "selected_training", None)
+            sel_lv = getattr(overlay_state, "selected_sport_level", None)
+            if sel_tab in _TRAINING_NAMES and sel_lv is not None:
+                t_idx = _TRAINING_NAMES.index(sel_tab)
+                tab_color = cur["turn_facility_colors"][t_idx]
+                if tab_color in _UAF_COLORS:
+                    prev_levels[tab_color][t_idx] = max(1, min(100, int(sel_lv)))
+                    observed_slots_by_color[tab_color].add(t_idx)
+
+            # Reconcile unseen sport level slots against observed left-side color totals
+            # so Heat countdown and competition deficit match the live game exactly.
+            if not skip_static:
+                for c_name in _UAF_COLORS:
+                    total_val = cur_totals.get(c_name)
+                    if total_val is None:
+                        continue
+                    target_total = max(5, min(500, int(total_val)))
+                    row = [max(1, min(100, int(v or 1))) for v in prev_levels[c_name][:5]]
+                    while len(row) < 5:
+                        row.append(1)
+                    adjustable = [i for i in range(5) if i not in observed_slots_by_color[c_name]]
+                    while adjustable:
+                        cur_sum = sum(row)
+                        if cur_sum == target_total:
                             break
-                        best_i = min(cands, key=lambda i: (row[i], i))
-                        row[best_i] += 1
-                    else:
-                        cands = [i for i in adjustable if row[i] > 1]
-                        if not cands:
-                            break
-                        best_i = max(cands, key=lambda i: (row[i], -i))
-                        row[best_i] -= 1
-                prev_levels[c_name] = row
+                        if cur_sum < target_total:
+                            cands = [i for i in adjustable if row[i] < 100]
+                            if not cands:
+                                break
+                            best_i = min(cands, key=lambda i: (row[i], i))
+                            row[best_i] += 1
+                        else:
+                            cands = [i for i in adjustable if row[i] > 1]
+                            if not cands:
+                                break
+                            best_i = max(cands, key=lambda i: (row[i], -i))
+                            row[best_i] -= 1
+                    prev_levels[c_name] = row
         cur["uaf_levels"] = prev_levels
 
         # Track last_turn_not_train (+3 level bonus on next training) via total-level deltas,
         # mandatory/finale race turns, Ryoka capped outings, and mood/pt checks.
-        cur_turn = int(getattr(tracker.state, "turn", 0))
         cur_energy = int(getattr(tracker.state, "energy", 0))
         cur_mood = int(getattr(tracker.state, "mood", 3))
         cur_pt = int(getattr(tracker.state, "skill_pt", 0))
@@ -631,4 +661,4 @@ class UafVisionPlugin(ScenarioVisionPlugin):
         tracker.state.uaf_extra = cur
 
 
-__all__ = ["UafVisionPlugin"]
+__all__ = ["UafVisionPlugin", "should_sync_uaf_detail"]

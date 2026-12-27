@@ -640,6 +640,11 @@ def train(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
     print(f"[train] device={device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})", flush=True)
 
     synth_tr = _synth.load_or_generate("train", args.synth_train, args.synth_seed, args.synth_dir, args.workers)
@@ -671,12 +676,14 @@ def train(args: argparse.Namespace) -> None:
 
     train_ds = ArrayDigitDataset(tr_data["images"], tr_data["labels"], tr_data["styles"], augment=True)
     val_ds = ArrayDigitDataset(synth_va["images"], synth_va["labels"], synth_va["styles"], augment=False)
+    lw = max(0, int(getattr(args, "loader_workers", 0)))
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=0,
+        num_workers=lw,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(lw > 0),
         collate_fn=ctc_collate,
         drop_last=False,
     )
@@ -700,7 +707,13 @@ def train(args: argparse.Namespace) -> None:
         print(f"[train] resumed weights from {args.resume_ckpt}", flush=True)
 
     criterion = nn.CTCLoss(blank=BLANK_INDEX, reduction="mean", zero_infinity=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if device.type == "cuda":
+        try:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
+        except Exception:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     total_steps = max(1, args.epochs * len(train_loader))
     warmup_steps = max(1, int(0.05 * total_steps))
 
@@ -720,7 +733,7 @@ def train(args: argparse.Namespace) -> None:
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        loss_sum = 0.0
+        loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         n_steps = 0
         e0 = time.perf_counter()
         for xs, targets, target_lengths, _labels, _styles in train_loader:
@@ -737,15 +750,16 @@ def train(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             scheduler.step()
-            loss_sum += float(loss.detach().cpu())
+            loss_sum += loss.detach()
             n_steps += 1
 
+        avg_loss = float(loss_sum.item()) / max(1, n_steps)
         if epoch == 1 or epoch % args.eval_every == 0 or epoch == args.epochs:
             stats = evaluate(model, val_loader, device)
             dt = time.perf_counter() - e0
             lr_now = scheduler.get_last_lr()[0]
             print(
-                f"[ep {epoch:02d}/{args.epochs}] loss={loss_sum/max(1,n_steps):.4f} "
+                f"[ep {epoch:02d}/{args.epochs}] loss={avg_loss:.4f} "
                 f"val_exact={stats['exact_acc']:.2f}% short={stats['short_acc']:.2f}% "
                 f"lr={lr_now:.2e} {dt:.1f}s | {stats['per_style']}",
                 flush=True,
@@ -756,7 +770,7 @@ def train(args: argparse.Namespace) -> None:
                 torch.save({"model": model.state_dict(), "epoch": epoch, "val": stats, "gru_hidden": args.gru_hidden}, str(best_path))
         else:
             dt = time.perf_counter() - e0
-            print(f"[ep {epoch:02d}/{args.epochs}] loss={loss_sum/max(1,n_steps):.4f} {dt:.1f}s", flush=True)
+            print(f"[ep {epoch:02d}/{args.epochs}] loss={avg_loss:.4f} {dt:.1f}s", flush=True)
 
     print(
         f"[train] finished in {time.perf_counter() - t_start:.1f}s | "
@@ -791,6 +805,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--synth-seed", type=int, default=20261219)
     ap.add_argument("--val-seed", type=int, default=777)
     ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--loader-workers", type=int, default=0)
     ap.add_argument("--real-dir", type=Path, default=None)
     ap.add_argument("--real-ratio", type=float, default=0.2)
     ap.add_argument("--val-runs", type=str, default="")

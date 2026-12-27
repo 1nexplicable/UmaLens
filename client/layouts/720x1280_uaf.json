@@ -86,7 +86,7 @@
     },
     "button_centers_x": [104, 231, 359, 486, 614],
     "button_tap_y": 1070,
-    "decide_chevron_y": [1100, 1170],
+    "decide_chevron_y": [1146, 1176],
     "button_hint_y_ranges": {
       "raised": [958, 1000],
       "normal": [978, 1018]
@@ -137,6 +137,7 @@
     "sport_name_banner": [90, 232, 330, 276],
     "sport_type_banner": [90, 198, 280, 236],
     "is_summer_camp_roi": [242, 194, 412, 234],
+    "detail_info_button": [166, 326],
     "facility_color_pills": [
       [56, 1048, 74, 1080],
       [183, 1048, 201, 1080],
@@ -165,6 +166,7 @@
   },
   "uaf_detail_grid": {
     "modal_anchor": [220, 40, 500, 92],
+    "close_button": [360, 1181],
     "sport_levels_matrix": {
       "blue": [
         [278, 204, 344, 236],
