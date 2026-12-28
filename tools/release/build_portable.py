@@ -1,7 +1,7 @@
 """Build a clean, self-contained Windows x64 portable release package for Umalens.
 
 Usage (from repo root, using the client Python environment with PyInstaller installed):
-    python tools/release/build_portable.py --version 0.1.3
+    python tools/release/build_portable.py --version 0.1.4
 
 Outputs (under ``.gemini/release_dist/`` by default):
     - ``Umalens-v<version>-win64/``           staged portable directory
@@ -359,12 +359,11 @@ def write_checksums_and_notes(
 
 ## v{version} 核心更新
 
-- **UAF 15 项运动每 2 回合自动校对**：主动 5 页签扫描每 2 回合及大赛前关键回合（`T22/34/46/58/70`）自动只读打开详情弹窗校对 15 项运动等级并关闭，全程零重试、异常即止，`Auto-Watch` 零点击，并同步写入诊断日志追踪字段。
-- **CUDA 13 双轨交错自博弈与 G3/CRN/动态 FPU/PW 搜索重构**：新增 `CUDAExecutionProvider` 双轨引擎与每线程多局交错大批次自博弈（UAF FP16 吞吐约 `40 万+ sims/s`）；引入真 CRN 随机流拆分、KataGo 风格动态 FPU（`0.8`）、收紧 Progressive Widening（`pw_c=0.8, pw_alpha=0.35`）、加深搜索树（`max_depth=6, c_puct=2.5`）与 `visits` 根选择（G3 默认参数）。
-- **纯净 R6+AWR-C2 线上 UAF 权重全面消除 Mode A/B 倒挂**：引入 Shard v2 `root_q` 混合目标、`value_head(128)` 2 层 MLP 与靶向反事实探索，经纯净 R5/R6（12,000 局）及一档离线 AWR+KL 微调（C2）晋升上线。300 局 `512 sims` 下 Mode A FP16 **`36,349.2`（`+137.0±56.6, +2.42 SE`）** / INT8 **`36,383.7`（`+213.9±57.3, +3.73 SE`）**，Mode B FP16 **`8,241.0`（`+12.8±4.6, +2.78 SE`）** / INT8 **`8,246.7`（`+18.4±4.7, +3.91 SE`）**；100 局 `2048 sims` 下双模式达成 `0 → 512 → 2048` 单调正扩展（Mode A **`36,301.1`, `+200.9±103.4`** / Mode B **`8,257.3`, `+23.3±7.8`**）。
-- **Mode A 特征 OOD 修复与 INT8 头层全 FP32 量化**：规范化 `GoalMode::Rating` 目标特征消除 Mode A OOD 偏移；ONNX 动态 INT8 量化前展开 `Gemm` 并排除全部头层与编码器（`value_head` 权重及节点 100% 保持 FP32），实态量化误差压低至 Mode A `std=7.49 pts` / Mode B `std=1.32 pts`。
-- **前端主界面漏扫与黄色设施箭头劫持修复**：移除 `home → training` 等待循环中绕过页面门控的裸 `decide_chevron` 捷径；移除 `FastPageGate` 主界面门控中多余的高饱和天空否决项；将 UAF `decide_chevron_y` 精调至 `[1146, 1176]`，彻底消除未选中黄色 `stamina` 设施卡与金色 `连携` 徽章对选中 `wit` 箭头的劫持。
-- **满上限属性训练增量截断修复**：`calculate_real_status_gain()` 与 `observed_train_deltas` 覆盖路径统一按 `stat_caps - stats` 余量截断（保留 1200+ 偶步与技能点豁免），消除满上限后仍显示虚假正增量并误导神经网络决策的问题。
+- **残局叶子直通终局（P0.1）**：非根叶子剩余回合 `<= 3`（UAF `T76` / L'Arc `T65`）直接 `HeuristicPolicy::rollout_to_end` 且不再展开为 `DecisionNode`，消除二次访问的同步 `batch=1` NN 调用，同时保留根完整展开。
+- **物理面板钳位与全链路 NaN/Inf 保护（P0.2）**：统一 `clamp_aux_final_panel`（消除 `cur > cap` 时 `std::clamp` UB，`T54+` 严格锁死当前上限，`T0~T53` 预留剩余继承上限增量至 `2800` internal，`std::isfinite` 先于 `std::lround`）；ONNX 输出解码提取 `decode_uaf_eval_outputs` 并在全部 5 处 MCTS NN 调用点透传/拦截非有限值及输出限频 `[uma_onnx]`/`[uma_mcts]` 诊断日志；`visits == 0` 候选保持 0 标记并统一按 `policy_prior` 降序破平局。
+- **`sims==0` 保护与两级兜底（P0.3）**：将 trivially-copyable `RootEvalCache` 挂载至 `WorkerContext`；`tid == 0 && w.sims_run == 0` 同步豁免外层与两处内层 `dispatch_deadline` 检查；极端 `total_sims == 0` 时按有/无根 NN 缓存两级兜底并统一按 `policy_prior` 降序排序（修复 LCB `risk_lambda != 0` 回退缺陷），保留 NN `max_simulations == 0` 直出与终局/必跑赛空动作边界。
+- **实机日志回放与强度延迟验收（零重训、零模型变化）**：沿用 `v0.1.3` 线上 UAF R6+AWR-C2 权重。230 条实机日志 OOD 回放 `sims == 0` 由 `5` 降至 `0`、已访问属性倒扣由 `29`（最大 `-148.25`）降至 `0`、`time_budget_ms = 1` 强制超时压测 `5/5` 稳定完成 `sims = 8`；同预算 `sims=512` 300 局强度持平略升（Mode A `+2.3 / +11.6`，Mode B `+1.5 / -0.4`），ORT/CUDA 延迟变动 `≤ +0.71%`。
+- **视觉识别稳定性修复（`d218136`）**：收紧 UAF 选中箭头 HSV 判定、防护页签不匹配时的增量写回，并修复抬起按钮 `+N` 等级误读。
 
 ## 随包分发组件与权重清单
 

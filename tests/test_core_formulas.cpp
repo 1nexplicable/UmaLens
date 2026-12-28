@@ -20,12 +20,16 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -3478,6 +3482,747 @@ UMA_TEST(StatCapClampsDisplayedTrainingGain) {
         EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
         EXPECT_EQ(s.stat_caps[STAT_SPD] - s.stats[STAT_SPD], 4);
         EXPECT_EQ(s.train_value[0][STAT_SPD], 4);
+    }
+}
+
+namespace uma {
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch);
+}  // namespace uma
+
+namespace {
+
+class ScopedCerrCapture {
+public:
+    ScopedCerrCapture() : old_buf_(std::cerr.rdbuf(oss_.rdbuf())) {}
+    ~ScopedCerrCapture() { std::cerr.rdbuf(old_buf_); }
+    std::string str() const { return oss_.str(); }
+
+private:
+    std::ostringstream oss_;
+    std::streambuf* old_buf_;
+};
+
+class ConfigurableMockEvaluator final : public IUafEvaluator {
+public:
+    mutable std::atomic<int> batch_calls{0};
+    mutable std::atomic<int> batch1_calls{0};
+    mutable std::atomic<int> total_items{0};
+    mutable std::atomic<int> endgame_t76_items{0};
+
+    int preferred_policy_idx = 50;  // ACT_REST (not train_speed)
+    float value_mu = 0.4f;
+    float value_sigma = 0.15f;
+    std::array<float, 5> aux_final_stats = {1600.0f, 1100.0f, 1200.0f, 1100.0f, 1150.0f};
+    float aux_final_pt = 2500.0f;
+    bool inject_bad_logit = false;
+    bool fail_calls = false;
+    int sleep_ms = 0;
+
+    bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+        if (!tokens_batch || !out_batch || batch_size <= 0) return false;
+        batch_calls.fetch_add(1, std::memory_order_relaxed);
+        if (batch_size == 1) {
+            batch1_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        total_items.fetch_add(batch_size, std::memory_order_relaxed);
+        if (sleep_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        }
+        if (fail_calls) return false;
+
+        for (int b = 0; b < batch_size; ++b) {
+            const float* tok = tokens_batch + static_cast<std::size_t>(b) * kUafInputFloats;
+            // tok[0] = turn / total_turns (for UAF: 76 / 78 ~= 0.974359)
+            if (tok[0] >= 75.5f / 78.0f && tok[0] < 77.5f / 78.0f) {
+                endgame_t76_items.fetch_add(1, std::memory_order_relaxed);
+            }
+            UafEvalOutput& out = out_batch[b];
+            out.policy_logits.fill(0.0f);
+            if (preferred_policy_idx >= 0 && preferred_policy_idx < kUafPolicySize) {
+                out.policy_logits[preferred_policy_idx] = 6.0f;
+            }
+            if (inject_bad_logit) {
+                out.policy_logits[0] = std::numeric_limits<float>::quiet_NaN();
+            }
+            out.value_mu = value_mu;
+            out.value_sigma = value_sigma;
+            out.aux_final_stats = aux_final_stats;
+            out.aux_final_pt = aux_final_pt;
+        }
+        return true;
+    }
+
+    std::string_view backend_name() const noexcept override { return "configurable_mock_nn"; }
+    bool is_ready() const noexcept override { return true; }
+};
+
+void assert_json_all_finite(const nlohmann::json& j) {
+    if (j.is_null()) {
+        throw std::runtime_error("unexpected JSON null");
+    }
+    if (j.is_number_float()) {
+        const double v = j.get<double>();
+        if (!std::isfinite(v)) {
+            throw std::runtime_error("unexpected non-finite JSON float");
+        }
+    } else if (j.is_array()) {
+        for (const auto& el : j) assert_json_all_finite(el);
+    } else if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it) assert_json_all_finite(it.value());
+    }
+}
+
+nlohmann::json serialize_search_result_for_check(const SearchResult& sr) {
+    nlohmann::json cands = nlohmann::json::array();
+    for (const auto& c : sr.candidates) {
+        cands.push_back({
+            {"action", action_to_string(c.action)},
+            {"policy_prior", c.policy_prior},
+            {"visits", c.visits},
+            {"visit_ratio", c.visit_ratio},
+            {"score_mean", c.score_mean},
+            {"score_std", c.score_std},
+            {"risk_adjusted_score", c.risk_adjusted_score},
+            {"expected_final_stats", c.expected_final_stats},
+            {"expected_final_pt", c.expected_final_pt}
+        });
+    }
+    return {
+        {"best_action", action_to_string(sr.best_action)},
+        {"simulations_run", sr.simulations_run},
+        {"candidates", cands}
+    };
+}
+
+}  // namespace
+
+// 45. V014EndgameLeafTerminalRollout
+UMA_TEST(V014EndgameLeafTerminalRollout) {
+    using UafMcts = StochasticMcts<UafScenario>;
+    using LarcMcts = StochasticMcts<LarcScenario>;
+    EXPECT_EQ(UafMcts::kTerminalRolloutRemTurns, 3);
+    EXPECT_EQ(LarcMcts::kTerminalRolloutRemTurns, 3);
+
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> uaf_deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> larc_deck = {30161, 30134, 30152, 30147, 30160, 30107};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // 1) UAF evaluate_leaf turn boundary: T72 (rem 6) -> NN, T74 (rem 4) -> NN, T76 (rem 2) -> rollout
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264501ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, uaf_deck, lbs));
+        s.mandatory_race_mask = {0, 0};
+        s.is_mandatory_race_turn = false;
+        s.energy = 80;
+        ConfigurableMockEvaluator eval;
+        UafMcts::WorkerContext wc(12345ULL);
+
+        s.turn = 72;  // rem = 6
+        UafScenario::calculate_training(s, e, db);
+        const RolloutResult r72 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
+        EXPECT_EQ(eval.batch_calls.load(), 1);
+        EXPECT_GT(r72.residual_var, 0.0);
+
+        s.turn = 74;  // rem = 4
+        UafScenario::calculate_training(s, e, db);
+        const RolloutResult r74 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
+        EXPECT_EQ(eval.batch_calls.load(), 2);
+        EXPECT_GT(r74.residual_var, 0.0);
+
+        // Custom overload threshold=4 triggers rollout on T74
+        const RolloutResult r74_t4 = wc.evaluate_leaf(s, e, goal, db, rng, &eval, nullptr, true, 4);
+        EXPECT_EQ(eval.batch_calls.load(), 2);
+        EXPECT_NEAR(r74_t4.residual_var, 0.0, 1e-12);
+
+        // Default threshold=3 triggers rollout on T76 (rem = 2)
+        s.turn = 76;
+        UafScenario::calculate_training(s, e, db);
+        UafMcts::ChanceNode cn76;
+        const RolloutResult r76 = wc.evaluate_leaf(s, e, goal, db, rng, &eval, &cn76);
+        EXPECT_EQ(eval.batch_calls.load(), 2);
+        EXPECT_TRUE(!cn76.has_cached_nn);
+        EXPECT_NEAR(r76.residual_var, 0.0, 1e-12);
+        EXPECT_TRUE(std::isfinite(r76.score));
+    }
+
+    // 2) L'Arc evaluate_leaf turn boundary (total_turns=67): T63 (rem 4) -> NN, T65 (rem 2) -> rollout
+    {
+        BaseState s;
+        LarcExtraState e;
+        Rng rng(20264502ULL);
+        EXPECT_TRUE(init_larc_game(s, e, db, rng, 100101, 3, larc_deck, lbs));
+        s.mandatory_race_mask = {0, 0};
+        s.is_mandatory_race_turn = false;
+        s.energy = 80;
+        ConfigurableMockEvaluator eval;
+        LarcMcts::WorkerContext wc(54321ULL);
+
+        s.turn = 63;  // rem = 4
+        LarcScenario::calculate_training(s, e, db);
+        const RolloutResult r63 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
+        EXPECT_EQ(eval.batch_calls.load(), 1);
+        EXPECT_GT(r63.residual_var, 0.0);
+
+        s.turn = 65;  // rem = 2
+        LarcScenario::calculate_training(s, e, db);
+        const RolloutResult r65 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
+        EXPECT_EQ(eval.batch_calls.load(), 1);
+        EXPECT_NEAR(r65.residual_var, 0.0, 1e-12);
+        EXPECT_TRUE(std::isfinite(r65.score));
+    }
+
+    // 3) Re-visited T76 leaf from T74 root: zero NN calls & zero re-expansion in BOTH
+    //    simulate_with_action (batch=1) and collect_root_batch_nn (batch>1)
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264503ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, uaf_deck, lbs));
+        s.turn = 74;
+        s.mandatory_race_mask = {0, 0};
+        s.set_mandatory_race_at(73);
+        s.set_mandatory_race_at(75);
+        s.set_mandatory_race_at(77);
+        s.is_mandatory_race_turn = false;
+        s.energy = 80;
+        UafScenario::calculate_training(s, e, db);
+
+        SearchConfig cfg;
+        cfg.max_depth = 6;
+        cfg.pw_c = 0.01;     // Force single chance child per action so repeat visits hit was_new == false
+        cfg.pw_alpha = 0.0;
+        cfg.time_budget_ms = 0;
+
+        // 3a) Single-sim path (simulate_with_action)
+        {
+            ConfigurableMockEvaluator eval;
+            UafMcts::WorkerContext wc(7771ULL);
+            wc.create_decision_node(s, e, goal, db, &eval, nullptr, true);
+            const int calls_after_root = eval.batch_calls.load();
+            EXPECT_EQ(calls_after_root, 1);
+
+            for (int k = 0; k < 4; ++k) {
+                Rng sim_rng(9000ULL + static_cast<uint64_t>(k));
+                const RolloutResult rr = wc.simulate_with_action(0, 0, s, e, 0, goal, cfg, db, sim_rng, &eval);
+                EXPECT_NEAR(rr.residual_var, 0.0, 1e-12);
+                EXPECT_TRUE(std::isfinite(rr.score));
+            }
+            EXPECT_EQ(eval.batch_calls.load(), calls_after_root);
+            EXPECT_EQ(eval.endgame_t76_items.load(), 0);
+            EXPECT_EQ(wc.c_nodes.size(), static_cast<std::size_t>(1));
+            EXPECT_EQ(wc.c_nodes[0].state.turn, 76);
+            EXPECT_EQ(wc.c_nodes[0].decision_node_idx, -1);
+            EXPECT_TRUE(!wc.c_nodes[0].has_cached_nn);
+            EXPECT_EQ(wc.c_nodes[0].visits, 4);
+        }
+
+        // 3b) Batched path (collect_root_batch_nn + finish_root_batch_nn)
+        {
+            ConfigurableMockEvaluator eval;
+            UafMcts::WorkerContext wc(7772ULL);
+            wc.create_decision_node(s, e, goal, db, &eval, nullptr, true);
+            const int calls_after_root = eval.batch_calls.load();
+
+            for (int round = 0; round < 3; ++round) {
+                std::vector<float> tokens;
+                std::vector<UafMcts::WorkerContext::PendingSim> sims;
+                int pending_n = 0;
+                wc.collect_root_batch_nn(4, s, e, goal, cfg, db, 0, tokens, pending_n, sims, &eval);
+                EXPECT_EQ(pending_n, 0);
+                EXPECT_TRUE(tokens.empty());
+                wc.finish_root_batch_nn(sims, nullptr, 0, true, goal, db);
+            }
+            EXPECT_EQ(eval.batch_calls.load(), calls_after_root);
+            EXPECT_EQ(eval.endgame_t76_items.load(), 0);
+            EXPECT_TRUE(!wc.c_nodes.empty());
+            for (const auto& cn : wc.c_nodes) {
+                if (cn.state.turn == 76) {
+                    EXPECT_EQ(cn.decision_node_idx, -1);
+                    EXPECT_TRUE(!cn.has_cached_nn);
+                }
+            }
+        }
+    }
+
+    // 4) T76 root is NOT short-circuited: expands all legal actions and reaches T78 terminal
+    {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264504ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, uaf_deck, lbs));
+        s.turn = 76;
+        s.mandatory_race_mask = {0, 0};
+        s.set_mandatory_race_at(77);
+        s.is_mandatory_race_turn = false;
+        s.energy = 80;
+        UafScenario::calculate_training(s, e, db);
+
+        UafScenario::ActionList legal;
+        UafScenario::legal_actions(s, e, db, legal);
+        EXPECT_GT(legal.size(), static_cast<std::size_t>(1));
+
+        ConfigurableMockEvaluator eval;
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 24;
+        cfg.num_threads = 1;
+        cfg.nn_leaf_batch_size = 4;
+        cfg.seed = 20264504ULL;
+
+        const SearchResult sr = UafMcts::search_with_nn(s, e, goal, cfg, db, &eval);
+        EXPECT_EQ(sr.simulations_run, 24);
+        EXPECT_EQ(sr.candidates.size(), legal.size());
+        EXPECT_EQ(eval.batch_calls.load(), 1);  // Only the T76 root eval!
+        for (const auto& c : sr.candidates) {
+            if (c.visits > 0) {
+                EXPECT_TRUE(std::isfinite(c.score_mean));
+                EXPECT_TRUE(std::isfinite(c.score_std));
+            }
+        }
+    }
+}
+
+// 46. V014AuxClampAndNanInfProtection
+UMA_TEST(V014AuxClampAndNanInfProtection) {
+    using UafMcts = StochasticMcts<UafScenario>;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // 1) decode_uaf_eval_outputs must NOT silently zero NaN/Inf aux or swallow Inf logstd
+    {
+        ScopedCerrCapture cap;
+        std::array<float, kUafPolicySize> logits{};
+        logits.fill(0.1f);
+        logits[3] = qnan;
+        const std::array<float, 2> val_nan = {qnan, qnan};
+        const std::array<float, 6> aux_bad = {qnan, pinf, ninf, 1e38f, -0.2f, qnan};
+        UafEvalOutput out{};
+        uma::decode_uaf_eval_outputs(logits.data(), val_nan.data(), aux_bad.data(), 1, &out);
+
+        EXPECT_TRUE(std::isnan(out.policy_logits[3]));
+        EXPECT_TRUE(std::isnan(out.value_mu));
+        EXPECT_TRUE(std::isnan(out.value_sigma));
+        EXPECT_TRUE(std::isnan(out.aux_final_stats[0]));
+        EXPECT_TRUE(!std::isfinite(out.aux_final_stats[1]) && out.aux_final_stats[1] > 0.0f);
+        EXPECT_TRUE(!std::isfinite(out.aux_final_stats[2]) && out.aux_final_stats[2] < 0.0f);
+        EXPECT_TRUE(!std::isfinite(out.aux_final_stats[3]));
+        EXPECT_NEAR(out.aux_final_stats[4], 0.0f, 1e-6);  // Normal finite negative still clamps to 0
+        EXPECT_TRUE(std::isnan(out.aux_final_pt));
+
+        // +Inf / -Inf logstd must also stay non-finite
+        const std::array<float, 2> val_pinf = {pinf, pinf};
+        const std::array<float, 6> aux_ninf_pt = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, ninf};
+        uma::decode_uaf_eval_outputs(logits.data(), val_pinf.data(), aux_ninf_pt.data(), 1, &out);
+        EXPECT_TRUE(!std::isfinite(out.value_mu));
+        EXPECT_TRUE(!std::isfinite(out.value_sigma));
+        EXPECT_TRUE(!std::isfinite(out.aux_final_pt));
+
+        const std::array<float, 2> val_ninf = {ninf, ninf};
+        uma::decode_uaf_eval_outputs(logits.data(), val_ninf.data(), aux_ninf_pt.data(), 1, &out);
+        EXPECT_TRUE(!std::isfinite(out.value_mu));
+        EXPECT_TRUE(!std::isfinite(out.value_sigma));
+
+        EXPECT_TRUE(cap.str().find("[uma_onnx]") != std::string::npos);
+    }
+
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // 2) clamp_aux_final_panel: cur > cap, cur == cap, cur < cap, T<=53 vs T54+, Pt, NaN/Inf
+    {
+        ScopedCerrCapture cap;
+        BaseState s{};
+        s.turn = 54;  // rem_inh = 0 (strict cap)
+        s.stats = {2300, 2200, 1000, 1000, 1000};
+        s.stat_caps = {2200, 2200, 1800, 1800, 1400};  // raw caps: 1700, 1700, 1500, 1500, 1300
+        s.skill_pt = 900;
+
+        const std::array<float, 5> pred_over = {1900.0f, 1800.0f, 1600.0f, 500.0f, 1200.0f};
+        std::array<int, 5> out_s{};
+        int out_pt = 0;
+        uma::detail::clamp_aux_final_panel(s, db.constants, pred_over, 500.0f, out_s, out_pt, "unit");
+        EXPECT_EQ(out_s[0], 1700);  // cur > cap converges to cap_raw without UB
+        EXPECT_EQ(out_s[1], 1700);  // cur == cap
+        EXPECT_EQ(out_s[2], 1500);  // strict cap at T54+
+        EXPECT_EQ(out_s[3], 1000);  // floor at cur_raw
+        EXPECT_EQ(out_s[4], 1200);  // inside [lo, hi]
+        EXPECT_EQ(out_pt, 900);     // pred_pt < cur_pt clamped to cur_pt
+
+        // T53 (rem_inh = 1): allows +43 internal cap growth (cap 2200 -> 2243 internal -> 1721 raw)
+        s.turn = 53;
+        s.stats[0] = 2100;
+        const std::array<float, 5> pred_t53 = {1721.0f, 1750.0f, 1530.0f, 1000.0f, 1330.0f};
+        uma::detail::clamp_aux_final_panel(s, db.constants, pred_t53, 40000.0f, out_s, out_pt, "unit");
+        EXPECT_EQ(out_s[0], 1721);
+        EXPECT_EQ(out_s[1], 1721);
+        EXPECT_EQ(out_s[2], 1521);  // 1800 + 43 = 1843 -> 1521 raw
+        EXPECT_EQ(out_s[4], 1321);  // 1400 + 43 = 1443 -> 1321 raw
+        EXPECT_EQ(out_pt, 32767);
+
+        // T29 (rem_inh = 2): allows +86 internal cap growth (cap 2200 -> 2286 internal -> 1743 raw)
+        s.turn = 29;
+        const std::array<float, 5> pred_t29 = {1743.0f, 1800.0f, qnan, pinf, ninf};
+        uma::detail::clamp_aux_final_panel(s, db.constants, pred_t29, qnan, out_s, out_pt, "unit");
+        EXPECT_EQ(out_s[0], 1743);
+        EXPECT_EQ(out_s[1], 1743);
+        EXPECT_EQ(out_s[2], 1000);  // NaN -> lo
+        EXPECT_EQ(out_s[3], 1000);  // +Inf -> lo
+        EXPECT_EQ(out_s[4], 1000);  // -Inf -> lo
+        EXPECT_EQ(out_pt, 900);     // NaN -> cur_pt
+        EXPECT_TRUE(cap.str().find("[uma_mcts]") != std::string::npos);
+    }
+
+    // 3) Full NaN/Inf fallback coverage across all 5 MCTS NN sites
+    BaseState s;
+    UafExtraState e;
+    Rng rng(20264601ULL);
+    EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+    s.turn = 60;
+    s.stats = {1800, 1200, 1400, 1100, 1200};  // raw: 1500, 1200, 1300, 1100, 1200
+    s.skill_pt = 800;
+    s.mandatory_race_mask = {0, 0};
+    s.is_mandatory_race_turn = false;
+    s.energy = 70;
+    UafScenario::calculate_training(s, e, db);
+
+    const std::array<float, 3> bad_vals = {qnan, pinf, ninf};
+    for (float bv : bad_vals) {
+        ScopedCerrCapture cap;
+        ConfigurableMockEvaluator bad_eval;
+        bad_eval.value_mu = bv;
+        bad_eval.value_sigma = 0.1f;
+        bad_eval.aux_final_stats = {qnan, pinf, ninf, 10.0f, 10.0f};
+        bad_eval.aux_final_pt = bv;
+        bad_eval.inject_bad_logit = true;
+
+        // 3a) evaluate_leaf
+        UafMcts::WorkerContext wc(101ULL);
+        UafMcts::ChanceNode cn;
+        const RolloutResult rl = wc.evaluate_leaf(s, e, goal, db, rng, &bad_eval, &cn);
+        EXPECT_TRUE(!cn.has_cached_nn);
+        EXPECT_TRUE(std::isfinite(rl.score));
+        EXPECT_TRUE(std::isfinite(rl.residual_var));
+
+        // 3b) finish_root_batch_nn
+        wc.create_decision_node(s, e, goal, db, &bad_eval, nullptr, true);
+        EXPECT_TRUE(!wc.d_nodes[0].has_node_value);
+        EXPECT_TRUE(!wc.root_cache.has_nn_cache);
+
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 16;
+        cfg.nn_leaf_batch_size = 4;
+        std::vector<float> tokens;
+        std::vector<UafMcts::WorkerContext::PendingSim> sims;
+        int pending_n = 0;
+        wc.collect_root_batch_nn(4, s, e, goal, cfg, db, 0, tokens, pending_n, sims, &bad_eval);
+        std::vector<UafEvalOutput> bout(static_cast<std::size_t>(std::max(1, pending_n)));
+        const bool ok = (pending_n > 0) ? bad_eval.evaluate_batch(tokens.data(), pending_n, bout.data()) : true;
+        wc.finish_root_batch_nn(sims, bout.data(), pending_n, ok, goal, db);
+        for (const auto& sim : sims) {
+            EXPECT_TRUE(std::isfinite(sim.res.score));
+            EXPECT_TRUE(std::isfinite(sim.res.residual_var));
+            if (sim.leaf_c_idx >= 0) {
+                EXPECT_EQ(wc.c_nodes[sim.leaf_c_idx].pending_batch_slot, -1);
+                EXPECT_TRUE(!wc.c_nodes[sim.leaf_c_idx].has_cached_nn);
+            }
+        }
+        EXPECT_EQ(wc.d_nodes[0].total_virtual_loss, 0);
+
+        // 3c) direct_nn_eval falls back to MCTS search when value_mu/sigma non-finite
+        SearchConfig direct_cfg = cfg;
+        direct_cfg.max_simulations = 0;
+        const SearchResult dr = UafMcts::search_with_nn(s, e, goal, direct_cfg, db, &bad_eval);
+        EXPECT_GT(dr.simulations_run, 0);
+        assert_json_all_finite(serialize_search_result_for_check(dr));
+
+        // 3d) evaluate_event_with_nn falls back to evaluate_event
+        EventContext evt;
+        evt.event_id = "nan_evt";
+        evt.options.push_back(EventOption{
+            0, "opt0",
+            {EventOutcome{1.0, {15, 0, 5, 0, 0}, 10, 0, 0, 20, 0, 0, 0, 0, false, false}}
+        });
+        evt.options.push_back(EventOption{
+            1, "opt1",
+            {EventOutcome{1.0, {0, 0, 0, 0, 0}, -10, 0, 0, 0, 0, 0, 0, 0, false, false}}
+        });
+        const EventEvalResult er = UafMcts::evaluate_event_with_nn(s, e, evt, goal, cfg, db, &bad_eval);
+        EXPECT_EQ(er.options.size(), static_cast<std::size_t>(2));
+        for (const auto& opt : er.options) {
+            EXPECT_TRUE(std::isfinite(opt.score_mean));
+            EXPECT_TRUE(std::isfinite(opt.score_std));
+            EXPECT_TRUE(std::isfinite(opt.risk_adjusted_score));
+        }
+
+        // Also test bad value_sigma with finite value_mu
+        bad_eval.value_mu = 0.5f;
+        bad_eval.value_sigma = bv;
+        const RolloutResult rl_sig = wc.evaluate_leaf(s, e, goal, db, rng, &bad_eval, nullptr);
+        EXPECT_TRUE(std::isfinite(rl_sig.score));
+        EXPECT_TRUE(std::isfinite(rl_sig.residual_var));
+
+        // Bad aux only in direct_nn_eval stays direct (sims == 0) with clamped panel
+        bad_eval.value_mu = 0.5f;
+        bad_eval.value_sigma = 0.1f;
+        const SearchResult dr_aux = UafMcts::search_with_nn(s, e, goal, direct_cfg, db, &bad_eval);
+        EXPECT_EQ(dr_aux.simulations_run, 0);
+        EXPECT_TRUE(!dr_aux.candidates.empty());
+        assert_json_all_finite(serialize_search_result_for_check(dr_aux));
+        for (const auto& c : dr_aux.candidates) {
+            EXPECT_GE(c.expected_final_stats[0], 1500.0);
+            EXPECT_GE(c.expected_final_pt, 800.0);
+        }
+
+        EXPECT_TRUE(cap.str().find("[uma_mcts]") != std::string::npos);
+    }
+}
+
+// 47. V014FirstBatchProtectionAndZeroSimsFallback
+UMA_TEST(V014FirstBatchProtectionAndZeroSimsFallback) {
+    using UafMcts = StochasticMcts<UafScenario>;
+    static_assert(std::is_trivially_copyable_v<UafMcts::RootEvalCache>);
+    static_assert(std::is_trivially_copyable_v<BaseState>);
+    static_assert(std::is_trivially_copyable_v<UafExtraState>);
+    static_assert(std::is_trivially_copyable_v<SearchConfig>);
+    static_assert(std::is_trivially_copyable_v<GoalConfig>);
+
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    BaseState s;
+    UafExtraState e;
+    Rng rng(20264701ULL);
+    EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+    s.turn = 60;
+    s.stats = {1800, 1200, 1400, 1100, 1200};
+    s.skill_pt = 950;
+    s.mandatory_race_mask = {0, 0};
+    s.is_mandatory_race_turn = false;
+    s.energy = 70;
+    UafScenario::calculate_training(s, e, db);
+
+    // 1) tid==0 first-batch deadline exemption for BOTH leaf_batch > 1 and leaf_batch == 1
+    {
+        ConfigurableMockEvaluator slow_eval;
+        slow_eval.sleep_ms = 5;  // Exceeds time_budget_ms=1 immediately during root eval
+
+        for (int lb : {4, 1}) {
+            SearchConfig cfg;
+            cfg.time_budget_ms = 1;
+            cfg.max_simulations = 16;
+            cfg.num_threads = 1;
+            cfg.nn_leaf_batch_size = lb;
+            cfg.seed = 20264702ULL;
+            const SearchResult sr = UafMcts::search_with_nn(s, e, goal, cfg, db, &slow_eval);
+            EXPECT_GT(sr.simulations_run, 0);
+            EXPECT_TRUE(!sr.candidates.empty());
+            assert_json_all_finite(serialize_search_result_for_check(sr));
+        }
+    }
+
+    // 2) Direct total_sims == 0 Tier 1 fallback (root NN cache + risk_lambda != 0 LCB mode)
+    {
+        ScopedCerrCapture cap;
+        ConfigurableMockEvaluator eval;
+        eval.preferred_policy_idx = uaf_action_to_policy_index(Action{ACT_REST, 0});
+        eval.aux_final_stats = {100.0f, 100.0f, 100.0f, 100.0f, 100.0f};  // Below current -> must clamp!
+        eval.aux_final_pt = 100.0f;
+
+        UafMcts::WorkerContext wc(20264703ULL);
+        wc.create_decision_node(s, e, goal, db, &eval, nullptr, true);
+        EXPECT_EQ(wc.sims_run, 0);
+        EXPECT_TRUE(wc.root_cache.has_nn_cache);
+
+        SearchConfig cfg;
+        cfg.risk_lambda = -0.5;
+        const SearchResult sr = wc.finalize_result(cfg, goal, true);
+        EXPECT_EQ(sr.simulations_run, 0);
+        EXPECT_EQ(sr.best_action, (Action{ACT_REST, 0}));  // NOT default train_speed!
+        for (std::size_t i = 0; i < sr.candidates.size(); ++i) {
+            EXPECT_NEAR(sr.candidates[i].visit_ratio, sr.candidates[i].policy_prior, 1e-12);
+            EXPECT_GE(sr.candidates[i].expected_final_stats[0], 1500.0);
+            EXPECT_GE(sr.candidates[i].expected_final_pt, 950.0);
+            EXPECT_GT(std::abs(sr.candidates[i].score_mean), 1.0);
+            if (i + 1 < sr.candidates.size()) {
+                EXPECT_GE(sr.candidates[i].policy_prior, sr.candidates[i + 1].policy_prior);
+            }
+        }
+        EXPECT_TRUE(cap.str().find("zero_sims_fallback") != std::string::npos);
+
+        // Tier 1 -> Tier 2 cascade when cached value_mu is poisoned with NaN
+        wc.root_cache.value_mu = std::numeric_limits<double>::quiet_NaN();
+        const SearchResult sr_casc = wc.finalize_result(cfg, goal, true);
+        EXPECT_EQ(sr_casc.simulations_run, 0);
+        EXPECT_EQ(sr_casc.best_action, (Action{ACT_REST, 0}));
+        EXPECT_TRUE(std::isfinite(sr_casc.candidates.front().score_mean));
+        EXPECT_GT(sr_casc.candidates.front().score_mean, 0.0);
+        EXPECT_GE(sr_casc.candidates.front().expected_final_stats[0], 1500.0);
+    }
+
+    // 3) Direct total_sims == 0 Tier 2 fallback (no root NN cache, PureMCTS & use_nn=true LCB, plus full rollout path)
+    {
+        UafMcts::WorkerContext wc(20264704ULL);
+        wc.create_decision_node(s, e, goal, db, nullptr, nullptr, true);
+        EXPECT_TRUE(!wc.root_cache.has_nn_cache);
+        // Set explicit highest prior to ACT_TRAIN_WIT (index != 0)
+        auto& root0 = wc.d_nodes[0];
+        for (std::size_t i = 0; i < root0.actions.size(); ++i) {
+            root0.priors[i] = (root0.actions[i] == Action{ACT_TRAIN_WIT, 0}) ? 0.8 : (0.2 / static_cast<double>(root0.actions.size() - 1));
+        }
+        SearchConfig cfg;
+        cfg.risk_lambda = -0.5;
+        const SearchResult sr_pure = wc.finalize_result(cfg, goal, false);
+        EXPECT_EQ(sr_pure.simulations_run, 0);
+        EXPECT_EQ(sr_pure.best_action, (Action{ACT_TRAIN_WIT, 0}));
+        EXPECT_GT(sr_pure.candidates.front().score_mean, 0.0);
+        EXPECT_GE(sr_pure.candidates.front().expected_final_stats[0], 1500.0);
+        EXPECT_GE(sr_pure.candidates.front().expected_final_pt, 950.0);
+
+        const SearchResult sr_roll = UafMcts::build_search_result_from_workers(
+            &wc, 1, cfg, goal, true, std::chrono::steady_clock::now(), &s, &e, &db);
+        EXPECT_EQ(sr_roll.simulations_run, 0);
+        EXPECT_EQ(sr_roll.best_action, (Action{ACT_TRAIN_WIT, 0}));
+        EXPECT_GT(sr_roll.candidates.front().score_mean, 5000.0);
+        EXPECT_GE(sr_roll.candidates.front().expected_final_stats[0], 1500.0);
+        EXPECT_GE(sr_roll.candidates.front().expected_final_pt, 950.0);
+    }
+
+    // 4) Legal sims == 0 boundaries: NN direct eval, PureMCTS max_sims=0, terminal T78, mandatory races T73/T75/T77
+    {
+        ConfigurableMockEvaluator eval;
+        eval.preferred_policy_idx = uaf_action_to_policy_index(Action{ACT_REST, 0});
+        eval.aux_final_stats = {100.0f, 100.0f, 100.0f, 100.0f, 100.0f};
+        eval.aux_final_pt = 50.0f;
+        SearchConfig direct_cfg;
+        direct_cfg.max_simulations = 0;
+        const SearchResult dr = UafMcts::search_with_nn(s, e, goal, direct_cfg, db, &eval);
+        EXPECT_EQ(dr.simulations_run, 0);
+        EXPECT_EQ(dr.best_action, (Action{ACT_REST, 0}));
+        EXPECT_GE(dr.candidates.front().expected_final_stats[0], 1500.0);
+        EXPECT_GE(dr.candidates.front().expected_final_pt, 950.0);
+
+        // PureMCTS max_simulations == 0 still runs at least 1 sim
+        SearchConfig pure_cfg;
+        pure_cfg.max_simulations = 0;
+        pure_cfg.time_budget_ms = 0;
+        const SearchResult pr = UafMcts::search_with_nn(s, e, goal, pure_cfg, db, nullptr);
+        EXPECT_GE(pr.simulations_run, 1);
+
+        // Terminal T78 & mandatory race turns T73/T75/T77
+        for (int t : {73, 75, 77, 78}) {
+            BaseState st = s;
+            UafExtraState et = e;
+            st.turn = static_cast<int8_t>(t);
+            st.is_mandatory_race_turn = (t < 78);
+            SearchConfig cfg;
+            cfg.max_simulations = 32;
+            const SearchResult er = UafMcts::search_with_nn(st, et, goal, cfg, db, &eval);
+            EXPECT_TRUE(er.candidates.empty());
+            EXPECT_EQ(er.simulations_run, 0);
+        }
+    }
+}
+
+// 48. V014SyntheticOodBoundaryRegression
+// Note: original live log run_20261228_003203_uaf_110501.jsonl is absent from repo;
+// this test provides synthetic OOD boundary coverage per §5.2 degraded path.
+UMA_TEST(V014SyntheticOodBoundaryRegression) {
+    using UafMcts = StochasticMcts<UafScenario>;
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // Synthetic late-game OOD fixture: underestimated aux + cur > cap + T74->T76 + jitter
+    for (int turn : {70, 74, 76}) {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264800ULL + static_cast<uint64_t>(turn));
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = static_cast<int8_t>(turn);
+        s.mandatory_race_mask = {0, 0};
+        s.set_mandatory_race_at(73);
+        s.set_mandatory_race_at(75);
+        s.set_mandatory_race_at(77);
+        s.is_mandatory_race_turn = false;
+        s.stat_caps = {2200, 1800, 1800, 1800, 1400};
+        s.stats = {2260, 1800, 1700, 1400, 1300};  // spd > cap, sta == cap
+        s.skill_pt = 2100;
+        s.energy = 60;
+        UafScenario::calculate_training(s, e, db);
+
+        ConfigurableMockEvaluator ood_eval;
+        ood_eval.value_mu = 0.2f;
+        ood_eval.value_sigma = 0.1f;
+        ood_eval.aux_final_stats = {900.0f, 900.0f, 900.0f, 900.0f, 900.0f};  // Severe drop
+        ood_eval.aux_final_pt = 400.0f;                                      // Severe Pt drop
+        ood_eval.sleep_ms = 2;
+
+        SearchConfig cfg;
+        cfg.time_budget_ms = 1;
+        cfg.max_simulations = 16;
+        cfg.max_depth = 4;
+        cfg.nn_leaf_batch_size = 4;
+        cfg.num_threads = 1;
+        cfg.seed = 20264899ULL;
+
+        const SearchResult sr = UafMcts::search_with_nn(s, e, goal, cfg, db, &ood_eval);
+        EXPECT_GT(sr.simulations_run, 0);
+        EXPECT_EQ(ood_eval.endgame_t76_items.load(), turn == 76 ? 1 : 0);
+        assert_json_all_finite(serialize_search_result_for_check(sr));
+        for (const auto& c : sr.candidates) {
+            if (c.visits > 0) {
+                for (int k = 0; k < 5; ++k) {
+                    const int lo = std::min(
+                        internal_to_raw_stat(static_cast<int>(s.stats[k])),
+                        internal_to_raw_stat(static_cast<int>(s.stat_caps[k])));
+                    const int cap_raw = internal_to_raw_stat(static_cast<int>(s.stat_caps[k]));
+                    // T76 rollout can lose small amount only on training fail; NN aux must never dip below lo
+                    if (turn != 76) {
+                        EXPECT_GE(c.expected_final_stats[k], static_cast<double>(lo) - 20.0);
+                    }
+                    EXPECT_LE(c.expected_final_stats[k], static_cast<double>(cap_raw) + 1e-6);
+                }
+                EXPECT_GE(c.expected_final_pt, static_cast<double>(s.skill_pt) - 1e-6);
+            }
+        }
+    }
+
+    // Verify diagnostic log emitted when NaN aux hits direct_nn_eval
+    {
+        ScopedCerrCapture cap;
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264810ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = 70;
+        s.mandatory_race_mask = {0, 0};
+        s.is_mandatory_race_turn = false;
+        UafScenario::calculate_training(s, e, db);
+        ConfigurableMockEvaluator nan_eval;
+        nan_eval.aux_final_stats[0] = std::numeric_limits<float>::quiet_NaN();
+        nan_eval.aux_final_pt = std::numeric_limits<float>::infinity();
+        SearchConfig cfg;
+        cfg.max_simulations = 0;
+        const SearchResult sr = UafMcts::search_with_nn(s, e, goal, cfg, db, &nan_eval);
+        EXPECT_EQ(sr.simulations_run, 0);
+        assert_json_all_finite(serialize_search_result_for_check(sr));
+        EXPECT_TRUE(cap.str().find("[uma_mcts]") != std::string::npos);
     }
 }
 

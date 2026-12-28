@@ -16,11 +16,73 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <iostream>
 #include <limits>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace uma {
+
+namespace detail {
+
+inline void log_mcts_diag(std::atomic<uint64_t>& counter, const char* tag, const char* msg) {
+    const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || (n & 1023u) == 0) {
+        std::cerr << "[uma_mcts] " << tag << ": " << msg << " (count=" << (n + 1) << ")\n";
+    }
+}
+
+inline void clamp_aux_final_panel(
+    const BaseState& s,
+    const CoreConstants& c,
+    const std::array<float, 5>& pred_raw_stats,
+    float pred_pt,
+    std::array<int, 5>& out_stats,
+    int& out_pt,
+    const char* site_tag = "clamp_aux") {
+    const int rem_inh =
+        (static_cast<int>(s.turn) <= c.inheritance_turns[0] ? 1 : 0) +
+        (static_cast<int>(s.turn) <= c.inheritance_turns[1] ? 1 : 0);
+    const int cap_growth_per_inh =
+        18 * c.inheritance_turn_cap_per_blue_internal +
+        c.inheritance_turn_random_cap_max_internal;
+    for (int i = 0; i < 5; ++i) {
+        const int cur_raw = internal_to_raw_stat(static_cast<int>(s.stats[i]));
+        const int cur_cap_raw = internal_to_raw_stat(static_cast<int>(s.stat_caps[i]));
+        const int lo = std::min(cur_raw, cur_cap_raw);
+        int hi = cur_cap_raw;
+        if (rem_inh > 0) {
+            const int max_cap_internal = std::min(
+                2800,
+                static_cast<int>(s.stat_caps[i]) + rem_inh * cap_growth_per_inh);
+            hi = std::max(lo, internal_to_raw_stat(max_cap_internal));
+        }
+        if (!std::isfinite(pred_raw_stats[i])) {
+            static std::atomic<uint64_t> stat_nf_counter{0};
+            log_mcts_diag(stat_nf_counter, site_tag, "non-finite aux_final_stats, clamped to lo");
+            out_stats[i] = lo;
+        } else {
+            const double clamped = std::clamp(
+                static_cast<double>(pred_raw_stats[i]),
+                static_cast<double>(lo),
+                static_cast<double>(hi));
+            out_stats[i] = static_cast<int>(std::lround(clamped));
+        }
+    }
+    const int cur_pt = std::max(0, static_cast<int>(s.skill_pt));
+    if (!std::isfinite(pred_pt)) {
+        static std::atomic<uint64_t> pt_nf_counter{0};
+        log_mcts_diag(pt_nf_counter, site_tag, "non-finite aux_final_pt, clamped to cur_pt");
+        out_pt = cur_pt;
+    } else {
+        const double clamped_pt = std::clamp(static_cast<double>(pred_pt), 0.0, 32767.0);
+        out_pt = std::max(cur_pt, static_cast<int>(std::lround(clamped_pt)));
+    }
+}
+
+}  // namespace detail
 
 template <typename Scenario>
 struct ScenarioNnTraits {
@@ -115,6 +177,29 @@ public:
     using ActionList = typename Scenario::ActionList;
 
     static constexpr std::size_t kMaxActions = ActionList::capacity();
+    static constexpr int kTerminalRolloutRemTurns = 3;
+
+    static constexpr bool is_endgame_rollout_leaf(
+        const BaseState& s,
+        const ExtraState& extra,
+        int rem_turn_threshold = kTerminalRolloutRemTurns) noexcept {
+        return !Scenario::is_terminal(s, extra) &&
+               (static_cast<int>(s.total_turns) - static_cast<int>(s.turn) <= rem_turn_threshold);
+    }
+
+    struct RootEvalCache {
+        bool has_nn_cache = false;
+        bool has_root_state = false;
+        double value_mu = 0.0;
+        double value_sigma = 0.0;
+        std::array<float, 5> aux_final_stats = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float aux_final_pt = 0.0f;
+        std::array<int16_t, 5> root_stats = {0, 0, 0, 0, 0};
+        std::array<int16_t, 5> root_stat_caps = {0, 0, 0, 0, 0};
+        int16_t root_skill_pt = 0;
+        int8_t root_turn = 0;
+    };
+    static_assert(std::is_trivially_copyable_v<RootEvalCache>);
 
     struct DecisionNode {
         ActionList actions{};
@@ -177,6 +262,7 @@ public:
         std::vector<DecisionNode> d_nodes;
         std::vector<ChanceNode> c_nodes;
         std::vector<uint64_t> visit_seeds;
+        RootEvalCache root_cache{};
         int sims_run = 0;
         Rng rng;
 
@@ -190,6 +276,7 @@ public:
             d_nodes.clear();
             c_nodes.clear();
             visit_seeds.clear();
+            root_cache = RootEvalCache{};
             sims_run = 0;
             rng = Rng(seed);
         }
@@ -209,16 +296,24 @@ public:
 
         static void fill_priors_from_logits(
             DecisionNode& node,
-            const std::array<float, kUafPolicySize>& policy_logits) noexcept {
+            const std::array<float, kUafPolicySize>& policy_logits) {
             const std::size_t n = node.actions.size();
             float max_logit = -std::numeric_limits<float>::infinity();
             std::array<float, kMaxActions> logits{};
+            bool bad_logit = false;
             for (std::size_t i = 0; i < n; ++i) {
                 const int pidx = ScenarioNnTraits<Scenario>::action_to_policy_index(node.actions[i]);
                 float lv = (pidx >= 0 && pidx < kUafPolicySize) ? policy_logits[pidx] : -20.0f;
-                if (!std::isfinite(lv)) lv = -20.0f;
+                if (!std::isfinite(lv)) {
+                    lv = -20.0f;
+                    bad_logit = true;
+                }
                 logits[i] = lv;
                 if (lv > max_logit) max_logit = lv;
+            }
+            if (bad_logit) {
+                static std::atomic<uint64_t> logit_nf_counter{0};
+                detail::log_mcts_diag(logit_nf_counter, "policy_logits", "non-finite legal logit clamped to -20");
             }
             double sum_exp = 0.0;
             for (std::size_t i = 0; i < n; ++i) {
@@ -244,6 +339,14 @@ public:
             d_nodes.emplace_back();
             DecisionNode& node = d_nodes[idx];
             Scenario::legal_actions(s, extra, db, node.actions);
+            if (is_root) {
+                root_cache = RootEvalCache{};
+                root_cache.has_root_state = true;
+                root_cache.root_stats = s.stats;
+                root_cache.root_stat_caps = s.stat_caps;
+                root_cache.root_skill_pt = s.skill_pt;
+                root_cache.root_turn = s.turn;
+            }
             if (is_root && !goal.allow_optional_race && node.actions.size() > 1) {
                 ActionList filtered;
                 for (std::size_t i = 0; i < node.actions.size(); ++i) {
@@ -262,21 +365,58 @@ public:
             bool used_nn = false;
             if constexpr (ScenarioNnTraits<Scenario>::supported) {
                 if (cached_logits != nullptr) {
-                    fill_priors_from_logits(node, *cached_logits);
-                    if (cached_value_mu != nullptr) {
-                        node.node_value = *cached_value_mu;
-                        node.has_node_value = true;
+                    if (cached_value_mu != nullptr && !std::isfinite(*cached_value_mu)) {
+                        static std::atomic<uint64_t> cn_cached_nf_counter{0};
+                        detail::log_mcts_diag(
+                            cn_cached_nf_counter, "create_decision_node",
+                            "non-finite cached value_mu, falling back to heuristic priors");
+                    } else {
+                        fill_priors_from_logits(node, *cached_logits);
+                        if (cached_value_mu != nullptr) {
+                            node.node_value = *cached_value_mu;
+                            node.has_node_value = true;
+                        }
+                        used_nn = true;
                     }
-                    used_nn = true;
                 } else if (eval != nullptr && eval->is_ready()) {
                     std::array<float, kUafInputFloats> tokens{};
                     UafEvalOutput nn_out{};
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
                         eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
-                        fill_priors_from_logits(node, nn_out.policy_logits);
-                        node.node_value = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
-                        node.has_node_value = true;
-                        used_nn = true;
+                        const bool raw_finite =
+                            std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
+                        const double denorm_mu = raw_finite
+                            ? ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal)
+                            : std::numeric_limits<double>::quiet_NaN();
+                        const double sigma_raw = raw_finite
+                            ? std::max(0.0, static_cast<double>(nn_out.value_sigma) *
+                                            ScenarioNnTraits<Scenario>::score_scale(goal))
+                            : std::numeric_limits<double>::quiet_NaN();
+                        if (raw_finite && std::isfinite(denorm_mu) && std::isfinite(sigma_raw)) {
+                            fill_priors_from_logits(node, nn_out.policy_logits);
+                            node.node_value = denorm_mu;
+                            node.has_node_value = true;
+                            used_nn = true;
+                            if (is_root) {
+                                std::array<int, 5> clamped_stats{};
+                                int clamped_pt = 0;
+                                detail::clamp_aux_final_panel(
+                                    s, db.constants, nn_out.aux_final_stats, nn_out.aux_final_pt,
+                                    clamped_stats, clamped_pt, "root_nn_cache");
+                                root_cache.has_nn_cache = true;
+                                root_cache.value_mu = denorm_mu;
+                                root_cache.value_sigma = sigma_raw;
+                                for (int k = 0; k < 5; ++k) {
+                                    root_cache.aux_final_stats[k] = static_cast<float>(clamped_stats[k]);
+                                }
+                                root_cache.aux_final_pt = static_cast<float>(clamped_pt);
+                            }
+                        } else {
+                            static std::atomic<uint64_t> cn_nf_counter{0};
+                            detail::log_mcts_diag(
+                                cn_nf_counter, "create_decision_node",
+                                "non-finite value_mu/value_sigma, falling back to heuristic priors");
+                        }
                     }
                 }
             } else {
@@ -435,7 +575,9 @@ public:
             const GameDatabase& db,
             Rng& active_rng,
             const IUafEvaluator* eval,
-            ChanceNode* cache_target = nullptr) {
+            ChanceNode* cache_target = nullptr,
+            bool allow_endgame_rollout = true,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             if (Scenario::is_terminal(s, extra)) {
                 RolloutResult r;
                 r.score = evaluate_final_score(s, goal, db);
@@ -447,28 +589,46 @@ public:
                 r.residual_var = 0.0;
                 return r;
             }
+            if (allow_endgame_rollout && is_endgame_rollout_leaf(s, extra, terminal_rollout_rem_turns)) {
+                RolloutResult r = HeuristicPolicy<Scenario>::rollout_to_end(s, extra, goal, db, active_rng);
+                r.residual_var = 0.0;
+                return r;
+            }
             if constexpr (ScenarioNnTraits<Scenario>::supported) {
                 if (eval != nullptr && eval->is_ready()) {
                     std::array<float, kUafInputFloats> tokens{};
                     UafEvalOutput nn_out{};
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
                         eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
-                        const double denorm_mu = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
-                        if (cache_target != nullptr) {
-                            cache_target->cached_policy_logits = nn_out.policy_logits;
-                            cache_target->cached_value_mu = denorm_mu;
-                            cache_target->has_cached_nn = true;
+                        const bool raw_finite =
+                            std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
+                        const double denorm_mu = raw_finite
+                            ? ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal)
+                            : std::numeric_limits<double>::quiet_NaN();
+                        const double sigma_raw = raw_finite
+                            ? std::max(0.0, static_cast<double>(nn_out.value_sigma) *
+                                            ScenarioNnTraits<Scenario>::score_scale(goal))
+                            : std::numeric_limits<double>::quiet_NaN();
+                        const double res_var = sigma_raw * sigma_raw;
+                        if (raw_finite && std::isfinite(denorm_mu) &&
+                            std::isfinite(sigma_raw) && std::isfinite(res_var)) {
+                            if (cache_target != nullptr) {
+                                cache_target->cached_policy_logits = nn_out.policy_logits;
+                                cache_target->cached_value_mu = denorm_mu;
+                                cache_target->has_cached_nn = true;
+                            }
+                            RolloutResult r;
+                            r.score = denorm_mu;
+                            r.residual_var = res_var;
+                            detail::clamp_aux_final_panel(
+                                s, db.constants, nn_out.aux_final_stats, nn_out.aux_final_pt,
+                                r.final_raw_stats, r.final_skill_pt, "evaluate_leaf");
+                            return r;
                         }
-                        RolloutResult r;
-                        r.score = denorm_mu;
-                        const double sigma_raw = std::max(
-                            0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal));
-                        r.residual_var = sigma_raw * sigma_raw;
-                        for (int i = 0; i < 5; ++i) {
-                            r.final_raw_stats[i] = static_cast<int>(std::lround(nn_out.aux_final_stats[i]));
-                        }
-                        r.final_skill_pt = static_cast<int>(std::lround(nn_out.aux_final_pt));
-                        return r;
+                        static std::atomic<uint64_t> leaf_nf_counter{0};
+                        detail::log_mcts_diag(
+                            leaf_nf_counter, "evaluate_leaf",
+                            "non-finite value_mu/value_sigma, falling back to rollout");
                     }
                 }
             } else {
@@ -496,15 +656,17 @@ public:
             const SearchConfig& cfg,
             const GameDatabase& db,
             int warmup,
-            const IUafEvaluator* eval = nullptr) {
+            const IUafEvaluator* eval = nullptr,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             const double nn_score_scale = get_nn_score_scale(goal, eval);
             const int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale);
             if (a_idx < 0) {
-                return evaluate_leaf(s, extra, goal, db, rng, eval);
+                return evaluate_leaf(s, extra, goal, db, rng, eval, nullptr, false, terminal_rollout_rem_turns);
             }
             const int visit_k = d_nodes[0].visits[a_idx];
             Rng sim_rng(get_visit_seed(visit_k));
-            return simulate_with_action(0, a_idx, s, extra, 0, goal, cfg, db, sim_rng, eval);
+            return simulate_with_action(
+                0, a_idx, s, extra, 0, goal, cfg, db, sim_rng, eval, terminal_rollout_rem_turns);
         }
 
         RolloutResult simulate(
@@ -516,17 +678,22 @@ public:
             const SearchConfig& cfg,
             const GameDatabase& db,
             Rng& active_rng,
-            const IUafEvaluator* eval = nullptr) {
-            if (Scenario::is_terminal(s, extra) || depth >= cfg.max_depth) {
-                return evaluate_leaf(s, extra, goal, db, active_rng, eval);
+            const IUafEvaluator* eval = nullptr,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
+            if (Scenario::is_terminal(s, extra) || depth >= cfg.max_depth ||
+                (depth >= 1 && is_endgame_rollout_leaf(s, extra, terminal_rollout_rem_turns))) {
+                return evaluate_leaf(
+                    s, extra, goal, db, active_rng, eval, nullptr, depth >= 1, terminal_rollout_rem_turns);
             }
 
             const double nn_score_scale = get_nn_score_scale(goal, eval);
             const int a_idx = select_action(d_nodes[d_idx], cfg, 0, nn_score_scale);
             if (a_idx < 0) {
-                return evaluate_leaf(s, extra, goal, db, active_rng, eval);
+                return evaluate_leaf(
+                    s, extra, goal, db, active_rng, eval, nullptr, depth >= 1, terminal_rollout_rem_turns);
             }
-            return simulate_with_action(d_idx, a_idx, s, extra, depth, goal, cfg, db, active_rng, eval);
+            return simulate_with_action(
+                d_idx, a_idx, s, extra, depth, goal, cfg, db, active_rng, eval, terminal_rollout_rem_turns);
         }
 
         RolloutResult simulate_with_action(
@@ -539,7 +706,8 @@ public:
             const SearchConfig& cfg,
             const GameDatabase& db,
             Rng& active_rng,
-            const IUafEvaluator* eval = nullptr) {
+            const IUafEvaluator* eval = nullptr,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             const Action chosen = d_nodes[d_idx].actions[a_idx];
             const int na = d_nodes[d_idx].visits[a_idx];
             const int max_chance = std::max(
@@ -574,10 +742,13 @@ public:
             }
 
             RolloutResult res;
-            if (was_new || depth + 1 >= cfg.max_depth ||
-                Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra)) {
+            const bool is_term = Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra);
+            const bool is_endgame = !is_term &&
+                is_endgame_rollout_leaf(c_nodes[c_idx].state, c_nodes[c_idx].extra, terminal_rollout_rem_turns);
+            if (was_new || depth + 1 >= cfg.max_depth || is_term || is_endgame) {
                 res = evaluate_leaf(
-                    c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, active_rng, eval, &c_nodes[c_idx]);
+                    c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, active_rng, eval,
+                    &c_nodes[c_idx], true, terminal_rollout_rem_turns);
             } else {
                 if (c_nodes[c_idx].decision_node_idx < 0) {
                     const std::array<float, kUafPolicySize>* cached_ptr =
@@ -590,7 +761,8 @@ public:
                 const int child_d = c_nodes[c_idx].decision_node_idx;
                 const BaseState child_s = c_nodes[c_idx].state;
                 const ExtraState child_e = c_nodes[c_idx].extra;
-                res = simulate(child_d, child_s, child_e, depth + 1, goal, cfg, db, active_rng, eval);
+                res = simulate(
+                    child_d, child_s, child_e, depth + 1, goal, cfg, db, active_rng, eval, terminal_rollout_rem_turns);
             }
 
             c_nodes[c_idx].visits++;
@@ -626,11 +798,13 @@ public:
             std::vector<float>& shared_tokens,
             int& io_global_slot,
             std::vector<PendingSim>& out_sims,
-            const IUafEvaluator* fallback_eval = nullptr) {
+            const IUafEvaluator* fallback_eval = nullptr,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             out_sims.clear();
             if constexpr (!ScenarioNnTraits<Scenario>::supported) {
                 (void)batch_k; (void)s; (void)extra; (void)goal; (void)cfg; (void)db;
                 (void)warmup; (void)shared_tokens; (void)io_global_slot; (void)fallback_eval;
+                (void)terminal_rollout_rem_turns;
                 return;
             } else {
                 const double nn_score_scale = ScenarioNnTraits<Scenario>::score_scale(goal);
@@ -646,7 +820,8 @@ public:
                     if (a_idx < 0) {
                         ps.leaf_s = cur_s;
                         ps.leaf_e = cur_e;
-                        ps.res = evaluate_leaf(cur_s, cur_e, goal, db, rng, nullptr);
+                        ps.res = evaluate_leaf(
+                            cur_s, cur_e, goal, db, rng, nullptr, nullptr, false, terminal_rollout_rem_turns);
                         continue;
                     }
 
@@ -696,13 +871,19 @@ public:
                         ps.path_chances.push_back(c_idx);
 
                         const bool same_batch_pending = (c_nodes[c_idx].pending_batch_slot >= 0);
-                        if (was_new || same_batch_pending || depth + 1 >= cfg.max_depth ||
-                            Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra)) {
+                        const bool is_term = Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra);
+                        const bool is_endgame = !is_term &&
+                            is_endgame_rollout_leaf(
+                                c_nodes[c_idx].state, c_nodes[c_idx].extra, terminal_rollout_rem_turns);
+                        if (was_new || same_batch_pending || depth + 1 >= cfg.max_depth || is_term || is_endgame) {
                             ps.leaf_c_idx = c_idx;
                             ps.leaf_s = c_nodes[c_idx].state;
                             ps.leaf_e = c_nodes[c_idx].extra;
-                            if (Scenario::is_terminal(ps.leaf_s, ps.leaf_e)) {
-                                ps.res = evaluate_leaf(ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr);
+                            if (is_term || is_endgame) {
+                                ps.res = evaluate_leaf(
+                                    ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr,
+                                    nullptr, true, terminal_rollout_rem_turns);
+                                ps.res.residual_var = 0.0;
                             } else if (same_batch_pending) {
                                 ps.needs_nn = true;
                                 ps.batch_slot = c_nodes[c_idx].pending_batch_slot;
@@ -739,7 +920,9 @@ public:
                             ps.leaf_c_idx = c_idx;
                             ps.leaf_s = cur_s;
                             ps.leaf_e = cur_e;
-                            ps.res = evaluate_leaf(ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr);
+                            ps.res = evaluate_leaf(
+                                ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr,
+                                nullptr, true, terminal_rollout_rem_turns);
                             break;
                         }
                     }
@@ -763,23 +946,40 @@ public:
                     if (!ps.needs_nn) continue;
                     const bool valid_slot = nn_ok && global_batch_out != nullptr &&
                                             ps.batch_slot >= 0 && ps.batch_slot < global_batch_size;
+                    bool used_nn_leaf = false;
                     if (valid_slot) {
                         const UafEvalOutput& nn_out = global_batch_out[static_cast<std::size_t>(ps.batch_slot)];
-                        const double denorm_mu = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
-                        if (ps.leaf_c_idx >= 0) {
-                            c_nodes[ps.leaf_c_idx].cached_policy_logits = nn_out.policy_logits;
-                            c_nodes[ps.leaf_c_idx].cached_value_mu = denorm_mu;
-                            c_nodes[ps.leaf_c_idx].has_cached_nn = true;
+                        const bool raw_finite =
+                            std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
+                        const double denorm_mu = raw_finite
+                            ? ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal)
+                            : std::numeric_limits<double>::quiet_NaN();
+                        const double sigma_raw = raw_finite
+                            ? std::max(0.0, static_cast<double>(nn_out.value_sigma) *
+                                            ScenarioNnTraits<Scenario>::score_scale(goal))
+                            : std::numeric_limits<double>::quiet_NaN();
+                        const double res_var = sigma_raw * sigma_raw;
+                        if (raw_finite && std::isfinite(denorm_mu) &&
+                            std::isfinite(sigma_raw) && std::isfinite(res_var)) {
+                            if (ps.leaf_c_idx >= 0) {
+                                c_nodes[ps.leaf_c_idx].cached_policy_logits = nn_out.policy_logits;
+                                c_nodes[ps.leaf_c_idx].cached_value_mu = denorm_mu;
+                                c_nodes[ps.leaf_c_idx].has_cached_nn = true;
+                            }
+                            ps.res.score = denorm_mu;
+                            ps.res.residual_var = res_var;
+                            detail::clamp_aux_final_panel(
+                                ps.leaf_s, db.constants, nn_out.aux_final_stats, nn_out.aux_final_pt,
+                                ps.res.final_raw_stats, ps.res.final_skill_pt, "finish_root_batch_nn");
+                            used_nn_leaf = true;
+                        } else {
+                            static std::atomic<uint64_t> fb_nf_counter{0};
+                            detail::log_mcts_diag(
+                                fb_nf_counter, "finish_root_batch_nn",
+                                "non-finite value_mu/value_sigma, falling back to rollout");
                         }
-                        ps.res.score = denorm_mu;
-                        const double sigma_raw = std::max(
-                            0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal));
-                        ps.res.residual_var = sigma_raw * sigma_raw;
-                        for (int i = 0; i < 5; ++i) {
-                            ps.res.final_raw_stats[i] = static_cast<int>(std::lround(nn_out.aux_final_stats[i]));
-                        }
-                        ps.res.final_skill_pt = static_cast<int>(std::lround(nn_out.aux_final_pt));
-                    } else {
+                    }
+                    if (!used_nn_leaf) {
                         ps.res = HeuristicPolicy<Scenario>::rollout_to_end(ps.leaf_s, ps.leaf_e, goal, db, rng);
                     }
                 }
@@ -831,16 +1031,17 @@ public:
             const SearchConfig& cfg,
             const GameDatabase& db,
             int warmup,
-            const IUafEvaluator* eval) {
+            const IUafEvaluator* eval,
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             if constexpr (!ScenarioNnTraits<Scenario>::supported) {
                 for (int k = 0; k < batch_k; ++k) {
-                    (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
+                    (void)simulate_root(s, extra, goal, cfg, db, warmup, eval, terminal_rollout_rem_turns);
                 }
                 return;
             } else {
                 if (batch_k <= 1 || eval == nullptr || !eval->is_ready()) {
                     for (int k = 0; k < batch_k; ++k) {
-                        (void)simulate_root(s, extra, goal, cfg, db, warmup, eval);
+                        (void)simulate_root(s, extra, goal, cfg, db, warmup, eval, terminal_rollout_rem_turns);
                     }
                     return;
                 }
@@ -850,7 +1051,8 @@ public:
                 batch_tokens.reserve(static_cast<std::size_t>(batch_k) * static_cast<std::size_t>(kUafInputFloats));
                 int pending_n = 0;
                 collect_root_batch_nn(
-                    batch_k, s, extra, goal, cfg, db, warmup, batch_tokens, pending_n, sims, eval);
+                    batch_k, s, extra, goal, cfg, db, warmup, batch_tokens, pending_n, sims,
+                    eval, terminal_rollout_rem_turns);
 
                 std::vector<UafEvalOutput> batch_out;
                 bool nn_ok = false;
@@ -982,9 +1184,21 @@ public:
                     mu = item.terminal_score;
                 } else {
                     const UafEvalOutput& nn = batch_out[static_cast<std::size_t>(item.batch_pos)];
-                    mu = ScenarioNnTraits<Scenario>::denormalize_score(nn.value_mu, goal);
-                    const double sig = std::max(0.0, static_cast<double>(nn.value_sigma) * scale);
+                    const bool raw_finite = std::isfinite(nn.value_mu) && std::isfinite(nn.value_sigma);
+                    mu = raw_finite
+                        ? ScenarioNnTraits<Scenario>::denormalize_score(nn.value_mu, goal)
+                        : std::numeric_limits<double>::quiet_NaN();
+                    const double sig = raw_finite
+                        ? std::max(0.0, static_cast<double>(nn.value_sigma) * scale)
+                        : std::numeric_limits<double>::quiet_NaN();
                     var = sig * sig;
+                    if (!raw_finite || !std::isfinite(mu) || !std::isfinite(sig) || !std::isfinite(var)) {
+                        static std::atomic<uint64_t> ev_nf_counter{0};
+                        detail::log_mcts_diag(
+                            ev_nf_counter, "evaluate_event_with_nn",
+                            "non-finite value_mu/value_sigma, falling back to evaluate_event");
+                        return evaluate_event(base_state, base_extra, ctx, goal, cfg, db);
+                    }
                 }
                 const double eff_mean = mu + item.skill_bonus;
                 sum_w_mean[item.opt_idx] += item.weight * eff_mean;
@@ -1054,14 +1268,41 @@ private:
                 return search(root_state, root_extra, goal, fallback_cfg, db);
             }
 
+            const bool raw_val_finite = std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
+            const double mu = raw_val_finite
+                ? ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal)
+                : std::numeric_limits<double>::quiet_NaN();
+            const double sigma = raw_val_finite
+                ? std::max(0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal))
+                : std::numeric_limits<double>::quiet_NaN();
+            if (!raw_val_finite || !std::isfinite(mu) || !std::isfinite(sigma)) {
+                static std::atomic<uint64_t> direct_nf_counter{0};
+                detail::log_mcts_diag(
+                    direct_nf_counter, "direct_nn_eval",
+                    "non-finite value_mu/value_sigma, falling back to search");
+                SearchConfig fallback_cfg = cfg;
+                fallback_cfg.max_simulations = 64;
+                return search(root_state, root_extra, goal, fallback_cfg, db);
+            }
+
             float max_logit = -std::numeric_limits<float>::infinity();
             std::array<float, kMaxActions> logits{};
+            bool bad_logit = false;
             for (std::size_t i = 0; i < n; ++i) {
                 const int pidx = ScenarioNnTraits<Scenario>::action_to_policy_index(actions[i]);
                 float lv = (pidx >= 0 && pidx < kUafPolicySize) ? nn_out.policy_logits[pidx] : -20.0f;
-                if (!std::isfinite(lv)) lv = -20.0f;
+                if (!std::isfinite(lv)) {
+                    lv = -20.0f;
+                    bad_logit = true;
+                }
                 logits[i] = lv;
                 if (lv > max_logit) max_logit = lv;
+            }
+            if (bad_logit) {
+                static std::atomic<uint64_t> direct_logit_nf_counter{0};
+                detail::log_mcts_diag(
+                    direct_logit_nf_counter, "direct_nn_eval",
+                    "non-finite legal policy_logits clamped to -20");
             }
 
             double sum_exp = 0.0;
@@ -1073,8 +1314,12 @@ private:
             const double inv = sum_exp > 0.0 ? (1.0 / sum_exp) : (1.0 / static_cast<double>(n));
             for (std::size_t i = 0; i < n; ++i) priors[i] *= inv;
 
-            const double mu = ScenarioNnTraits<Scenario>::denormalize_score(nn_out.value_mu, goal);
-            const double sigma = std::max(0.0, static_cast<double>(nn_out.value_sigma) * ScenarioNnTraits<Scenario>::score_scale(goal));
+            std::array<int, 5> clamped_stats{};
+            int clamped_pt = 0;
+            detail::clamp_aux_final_panel(
+                root_state, db.constants, nn_out.aux_final_stats, nn_out.aux_final_pt,
+                clamped_stats, clamped_pt, "direct_nn_eval");
+
             const double risk_score = mu + cfg.risk_lambda * sigma;
 
             out.candidates.reserve(n);
@@ -1087,8 +1332,8 @@ private:
                 cs.score_mean = mu;
                 cs.score_std = sigma;
                 cs.risk_adjusted_score = risk_score;
-                for (int k = 0; k < 5; ++k) cs.expected_final_stats[k] = nn_out.aux_final_stats[k];
-                cs.expected_final_pt = nn_out.aux_final_pt;
+                for (int k = 0; k < 5; ++k) cs.expected_final_stats[k] = static_cast<double>(clamped_stats[k]);
+                cs.expected_final_pt = static_cast<double>(clamped_pt);
                 out.candidates.push_back(cs);
             }
             std::sort(out.candidates.begin(), out.candidates.end(),
@@ -1103,13 +1348,17 @@ private:
         }
     }
 
+public:
     static SearchResult build_search_result_from_workers(
         const WorkerContext* workers,
         std::size_t num_workers,
         const SearchConfig& cfg,
         const GoalConfig& goal,
         bool use_nn,
-        std::chrono::steady_clock::time_point t_start) {
+        std::chrono::steady_clock::time_point t_start,
+        const BaseState* root_state = nullptr,
+        const ExtraState* root_extra = nullptr,
+        const GameDatabase* db = nullptr) {
         SearchResult out;
         if (workers == nullptr || num_workers == 0 || workers[0].d_nodes.empty()) {
             return out;
@@ -1126,6 +1375,138 @@ private:
 
         out.simulations_run = total_sims;
         out.candidates.reserve(n_actions);
+
+        if (total_sims == 0) {
+            static std::atomic<uint64_t> zero_sims_counter{0};
+            detail::log_mcts_diag(
+                zero_sims_counter, "zero_sims_fallback",
+                "total_sims == 0 with legal actions, activating two-tier fallback");
+
+            const RootEvalCache& rc = workers[0].root_cache;
+            static const CoreConstants kDefaultConstants{};
+            const CoreConstants& c = (db != nullptr) ? db->constants : kDefaultConstants;
+
+            double fb_mu = 0.0;
+            double fb_sigma = 0.0;
+            std::array<double, 5> fb_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
+            double fb_pt = 0.0;
+
+            const bool valid_root_nn =
+                rc.has_nn_cache && std::isfinite(rc.value_mu) && std::isfinite(rc.value_sigma);
+            if (valid_root_nn) {
+                fb_mu = rc.value_mu;
+                fb_sigma = std::max(0.0, rc.value_sigma);
+                if (rc.has_root_state) {
+                    BaseState snap{};
+                    snap.stats = rc.root_stats;
+                    snap.stat_caps = rc.root_stat_caps;
+                    snap.skill_pt = rc.root_skill_pt;
+                    snap.turn = rc.root_turn;
+                    std::array<int, 5> cs{};
+                    int cp = 0;
+                    detail::clamp_aux_final_panel(
+                        snap, c, rc.aux_final_stats, rc.aux_final_pt, cs, cp, "zero_sims_tier1");
+                    for (int k = 0; k < 5; ++k) fb_stats[k] = static_cast<double>(cs[k]);
+                    fb_pt = static_cast<double>(cp);
+                } else {
+                    for (int k = 0; k < 5; ++k) {
+                        if (std::isfinite(rc.aux_final_stats[k])) {
+                            fb_stats[k] = static_cast<double>(std::lround(
+                                std::clamp(static_cast<double>(rc.aux_final_stats[k]), 0.0, 2000.0)));
+                        } else {
+                            static std::atomic<uint64_t> t1_ns_counter{0};
+                            detail::log_mcts_diag(t1_ns_counter, "zero_sims_tier1", "non-finite aux_final_stats without root state");
+                            fb_stats[k] = 0.0;
+                        }
+                    }
+                    if (std::isfinite(rc.aux_final_pt)) {
+                        fb_pt = static_cast<double>(std::lround(
+                            std::clamp(static_cast<double>(rc.aux_final_pt), 0.0, 32767.0)));
+                    } else {
+                        static std::atomic<uint64_t> t1_np_counter{0};
+                        detail::log_mcts_diag(t1_np_counter, "zero_sims_tier1", "non-finite aux_final_pt without root state");
+                        fb_pt = 0.0;
+                    }
+                }
+            } else {
+                if (rc.has_nn_cache) {
+                    static std::atomic<uint64_t> t1_bad_counter{0};
+                    detail::log_mcts_diag(
+                        t1_bad_counter, "zero_sims_tier2",
+                        "root NN cache had non-finite value_mu/value_sigma, falling through to Tier 2");
+                }
+                if (root_state != nullptr && root_extra != nullptr && db != nullptr) {
+                    Rng fb_rng(cfg.seed ^ 0xA5A5A5A55A5A5A5AULL);
+                    RolloutResult rr = HeuristicPolicy<Scenario>::rollout_to_end(
+                        *root_state, *root_extra, goal, *db, fb_rng);
+                    if (!std::isfinite(rr.score)) {
+                        rr.score = evaluate_final_score(*root_state, goal, *db);
+                    }
+                    fb_mu = std::isfinite(rr.score) ? rr.score : 0.0;
+                    fb_sigma = 0.0;
+                    std::array<float, 5> raw_f{};
+                    for (int k = 0; k < 5; ++k) raw_f[k] = static_cast<float>(rr.final_raw_stats[k]);
+                    std::array<int, 5> cs{};
+                    int cp = 0;
+                    detail::clamp_aux_final_panel(
+                        *root_state, c, raw_f, static_cast<float>(rr.final_skill_pt),
+                        cs, cp, "zero_sims_tier2");
+                    for (int k = 0; k < 5; ++k) fb_stats[k] = static_cast<double>(cs[k]);
+                    fb_pt = static_cast<double>(cp);
+                } else {
+                    for (int k = 0; k < 5; ++k) {
+                        const int cur_raw = internal_to_raw_stat(static_cast<int>(rc.root_stats[k]));
+                        const int cap_raw = internal_to_raw_stat(static_cast<int>(rc.root_stat_caps[k]));
+                        fb_stats[k] = static_cast<double>(std::max(0, std::min(cur_raw, cap_raw)));
+                    }
+                    fb_pt = static_cast<double>(std::max(0, static_cast<int>(rc.root_skill_pt)));
+                    if (root0.has_node_value && std::isfinite(root0.node_value)) {
+                        fb_mu = root0.node_value;
+                    } else if (goal.mode == GoalMode::CustomWeights) {
+                        double sc = 0.0;
+                        for (int k = 0; k < 5; ++k) {
+                            const double r = fb_stats[k];
+                            const double t = static_cast<double>(goal.stat_targets[k]);
+                            const double eval_1d = (r <= t)
+                                ? (r * goal.weights_below_target[k])
+                                : (t * goal.weights_below_target[k] + (r - t) * goal.weights_above_target[k]);
+                            sc += eval_1d * 3.0;
+                        }
+                        sc += fb_pt * goal.skill_pt_weight * 3.0;
+                        fb_mu = sc;
+                    } else {
+                        double sc = 0.0;
+                        for (int k = 0; k < 5; ++k) sc += fb_stats[k] * 3.0;
+                        sc += fb_pt * 2.0;
+                        fb_mu = sc;
+                    }
+                    fb_sigma = 0.0;
+                }
+            }
+
+            const double fb_risk = fb_mu + cfg.risk_lambda * fb_sigma;
+            for (std::size_t a = 0; a < n_actions; ++a) {
+                CandidateStats cs;
+                cs.action = root0.actions[a];
+                cs.policy_prior = root0.priors[a];
+                cs.visits = 0;
+                cs.visit_ratio = root0.priors[a];
+                cs.score_mean = fb_mu;
+                cs.score_std = fb_sigma;
+                cs.risk_adjusted_score = fb_risk;
+                cs.expected_final_stats = fb_stats;
+                cs.expected_final_pt = fb_pt;
+                out.candidates.push_back(cs);
+            }
+            std::sort(out.candidates.begin(), out.candidates.end(),
+                [](const CandidateStats& a, const CandidateStats& b) {
+                    return a.policy_prior > b.policy_prior;
+                });
+            out.best_action = out.candidates.front().action;
+            const auto t_end = std::chrono::steady_clock::now();
+            out.latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            return out;
+        }
 
         for (std::size_t a = 0; a < n_actions; ++a) {
             int n_tot = 0;
@@ -1182,11 +1563,25 @@ private:
             out.candidates.push_back(cs);
         }
 
+        sort_candidates_after_search(out.candidates, cfg, use_nn);
+        if (!out.candidates.empty()) {
+            out.best_action = out.candidates.front().action;
+        }
+        const auto t_end = std::chrono::steady_clock::now();
+        out.latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        return out;
+    }
+
+private:
+    static void sort_candidates_after_search(
+        std::vector<CandidateStats>& candidates,
+        const SearchConfig& cfg,
+        bool use_nn) {
         int max_visits = 0;
-        for (const auto& cs : out.candidates) max_visits = std::max(max_visits, cs.visits);
+        for (const auto& cs : candidates) max_visits = std::max(max_visits, cs.visits);
         if (use_nn) {
             if (cfg.root_select_by_visits != 0 && std::abs(cfg.risk_lambda) < 1e-6) {
-                std::sort(out.candidates.begin(), out.candidates.end(),
+                std::sort(candidates.begin(), candidates.end(),
                     [](const CandidateStats& a, const CandidateStats& b) {
                         if (a.visits != b.visits) return a.visits > b.visits;
                         if (std::abs(a.score_mean - b.score_mean) > 1e-9) return a.score_mean > b.score_mean;
@@ -1200,7 +1595,7 @@ private:
                     const double se = cs.score_std / std::sqrt(n_d);
                     return cs.risk_adjusted_score - se_z * se;
                 };
-                std::sort(out.candidates.begin(), out.candidates.end(),
+                std::sort(candidates.begin(), candidates.end(),
                     [min_reliable_visits, lcb_key](const CandidateStats& a, const CandidateStats& b) {
                         const bool a_rel = a.visits >= min_reliable_visits;
                         const bool b_rel = b.visits >= min_reliable_visits;
@@ -1213,26 +1608,25 @@ private:
                             return a.policy_prior > b.policy_prior;
                         }
                         if (a.visits != b.visits) return a.visits > b.visits;
-                        return a.risk_adjusted_score > b.risk_adjusted_score;
+                        if (std::abs(a.risk_adjusted_score - b.risk_adjusted_score) > 1e-9) {
+                            return a.risk_adjusted_score > b.risk_adjusted_score;
+                        }
+                        return a.policy_prior > b.policy_prior;
                     });
             }
         } else {
             const int min_reliable_visits = std::max(1, max_visits / 3);
-            std::sort(out.candidates.begin(), out.candidates.end(),
+            std::sort(candidates.begin(), candidates.end(),
                 [min_reliable_visits](const CandidateStats& a, const CandidateStats& b) {
                     const bool a_rel = a.visits >= min_reliable_visits;
                     const bool b_rel = b.visits >= min_reliable_visits;
                     if (a_rel != b_rel) return a_rel > b_rel;
-                    return a.risk_adjusted_score > b.risk_adjusted_score;
+                    if (std::abs(a.risk_adjusted_score - b.risk_adjusted_score) > 1e-9) {
+                        return a.risk_adjusted_score > b.risk_adjusted_score;
+                    }
+                    return a.policy_prior > b.policy_prior;
                 });
         }
-
-        if (!out.candidates.empty()) {
-            out.best_action = out.candidates.front().action;
-        }
-        const auto t_end = std::chrono::steady_clock::now();
-        out.latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-        return out;
     }
 
     static SearchResult search_internal(
@@ -1293,13 +1687,17 @@ private:
             const int leaf_batch = nn_batched_mode ? cfg.nn_leaf_batch_size : 1;
             const int claim_step = std::max(kBatch, leaf_batch);
             while (true) {
-                if (cfg.time_budget_ms > 0 && std::chrono::steady_clock::now() >= dispatch_deadline) break;
+                const bool must_run_first = (tid == 0 && w.sims_run == 0);
+                if (!must_run_first && cfg.time_budget_ms > 0 &&
+                    std::chrono::steady_clock::now() >= dispatch_deadline) break;
                 const int start_i = sims_claimed.fetch_add(claim_step, std::memory_order_relaxed);
                 if (start_i >= max_sims) break;
                 const int end_i = std::min(start_i + claim_step, max_sims);
                 if (leaf_batch > 1) {
                     for (int s_idx = start_i; s_idx < end_i;) {
-                        if (cfg.time_budget_ms > 0 && std::chrono::steady_clock::now() >= dispatch_deadline) {
+                        const bool inner_must_run = (tid == 0 && w.sims_run == 0);
+                        if (!inner_must_run && cfg.time_budget_ms > 0 &&
+                            std::chrono::steady_clock::now() >= dispatch_deadline) {
                             break;
                         }
                         const int bk = std::min(leaf_batch, end_i - s_idx);
@@ -1309,7 +1707,8 @@ private:
                     }
                 } else {
                     for (int s_idx = start_i; s_idx < end_i; ++s_idx) {
-                        if (cfg.time_budget_ms > 0 && (s_idx & 7) == 0 &&
+                        const bool inner_must_run = (tid == 0 && w.sims_run == 0);
+                        if (!inner_must_run && cfg.time_budget_ms > 0 && (s_idx & 7) == 0 &&
                             std::chrono::steady_clock::now() >= dispatch_deadline) {
                             break;
                         }
@@ -1332,7 +1731,7 @@ private:
         }
 
         return build_search_result_from_workers(
-            workers.data(), workers.size(), cfg, goal, use_nn, t_start);
+            workers.data(), workers.size(), cfg, goal, use_nn, t_start, &root_state, &root_extra, &db);
     }
 
 public:

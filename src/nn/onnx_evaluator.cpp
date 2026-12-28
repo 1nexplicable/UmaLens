@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <iostream>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -27,6 +29,82 @@
 #endif
 
 namespace uma {
+
+namespace {
+
+void log_onnx_diag(std::atomic<uint64_t>& counter, const char* msg) {
+    const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || (n & 1023u) == 0) {
+        std::cerr << "[uma_onnx] " << msg << " (count=" << (n + 1) << ")\n";
+    }
+}
+
+}  // namespace
+
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch) {
+    if (!p_logits || !p_val || !p_aux || !out_batch || batch_size <= 0) {
+        return;
+    }
+    for (int b = 0; b < batch_size; ++b) {
+        UafEvalOutput& dst = out_batch[b];
+        const float* lp = p_logits + static_cast<std::size_t>(b) * kUafPolicySize;
+        bool bad_policy = false;
+        for (int k = 0; k < kUafPolicySize; ++k) {
+            dst.policy_logits[k] = lp[k];
+            if (!std::isfinite(lp[k])) {
+                bad_policy = true;
+            }
+        }
+        if (bad_policy) {
+            static std::atomic<uint64_t> policy_nf_counter{0};
+            log_onnx_diag(policy_nf_counter, "non-finite policy_logits detected");
+        }
+
+        const float mu = p_val[static_cast<std::size_t>(b) * 2 + 0];
+        const float raw_logstd = p_val[static_cast<std::size_t>(b) * 2 + 1];
+        if (!std::isfinite(mu)) {
+            static std::atomic<uint64_t> mu_nf_counter{0};
+            log_onnx_diag(mu_nf_counter, "non-finite value_mu detected");
+        }
+        dst.value_mu = mu;
+
+        if (!std::isfinite(raw_logstd)) {
+            static std::atomic<uint64_t> logstd_nf_counter{0};
+            log_onnx_diag(logstd_nf_counter, "non-finite logstd detected");
+            dst.value_sigma = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            dst.value_sigma = std::exp(std::clamp(raw_logstd, -4.0f, 2.5f));
+        }
+
+        const float* ap = p_aux + static_cast<std::size_t>(b) * 6;
+        bool bad_aux = false;
+        for (int k = 0; k < 5; ++k) {
+            const float scaled = ap[k] * 2000.0f;
+            if (!std::isfinite(ap[k]) || !std::isfinite(scaled)) {
+                bad_aux = true;
+                dst.aux_final_stats[k] = std::isfinite(ap[k]) ? scaled : ap[k];
+            } else {
+                dst.aux_final_stats[k] = std::max(0.0f, scaled);
+            }
+        }
+        const float scaled_pt = ap[5] * 4000.0f;
+        if (!std::isfinite(ap[5]) || !std::isfinite(scaled_pt)) {
+            bad_aux = true;
+            dst.aux_final_pt = std::isfinite(ap[5]) ? scaled_pt : ap[5];
+        } else {
+            dst.aux_final_pt = std::max(0.0f, scaled_pt);
+        }
+        if (bad_aux) {
+            static std::atomic<uint64_t> aux_nf_counter{0};
+            log_onnx_diag(aux_nf_counter, "non-finite aux_final_panel detected");
+        }
+    }
+}
 
 HardwareProbeInfo probe_hardware_info() {
     HardwareProbeInfo info;
@@ -301,22 +379,7 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
         const float* p_val = outputs[1].GetTensorData<float>();
         const float* p_aux = outputs[2].GetTensorData<float>();
 
-        for (int b = 0; b < batch_size; ++b) {
-            UafEvalOutput& dst = out_batch[b];
-            const float* lp = p_logits + static_cast<std::size_t>(b) * kUafPolicySize;
-            std::copy(lp, lp + kUafPolicySize, dst.policy_logits.begin());
-
-            const float mu = p_val[static_cast<std::size_t>(b) * 2 + 0];
-            const float logstd = std::clamp(p_val[static_cast<std::size_t>(b) * 2 + 1], -4.0f, 2.5f);
-            dst.value_mu = mu;
-            dst.value_sigma = std::exp(logstd);
-
-            const float* ap = p_aux + static_cast<std::size_t>(b) * 6;
-            for (int k = 0; k < 5; ++k) {
-                dst.aux_final_stats[k] = std::max(0.0f, ap[k] * 2000.0f);
-            }
-            dst.aux_final_pt = std::max(0.0f, ap[5] * 4000.0f);
-        }
+        decode_uaf_eval_outputs(p_logits, p_val, p_aux, batch_size, out_batch);
         return true;
     } catch (...) {
         return false;
