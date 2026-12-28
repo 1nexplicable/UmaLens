@@ -354,7 +354,7 @@ def scan_formation_task(
     capture_backend: str,
     scan_mode: str,
     ocr: OcrEngine,
-    scenario: str = "larc",
+    scenario: str = "uaf",
     allow_tap_detail: bool | None = None,
     thumb_matcher: CardThumbMatcher | None = None,
     cancel_event: threading.Event | None = None,

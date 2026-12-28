@@ -34,8 +34,6 @@ struct HttpServerConfig {
     int max_connections = 64;
     std::shared_ptr<const IUafEvaluator> uaf_high_eval;
     std::shared_ptr<const IUafEvaluator> uaf_balanced_eval;
-    std::shared_ptr<const IUafEvaluator> larc_high_eval;
-    std::shared_ptr<const IUafEvaluator> larc_balanced_eval;
 };
 
 struct HttpRequest {

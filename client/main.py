@@ -37,7 +37,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="启动时不自动拉起 uma_engine.exe (适用于调试或外部手动启动)",
     )
     p.add_argument("--url", default=None, help="连接外部已启动引擎 URL (如 http://127.0.0.1:18765)")
-    p.add_argument("--scenario", choices=("ura", "uaf", "larc"), default=None, help="初始剧本 (ura / uaf / larc)")
+    p.add_argument("--scenario", choices=("uaf", "ura"), default=None, help="初始剧本 (uaf / ura)")
     p.add_argument("--no-device-scan", action="store_true", help="启动时不自动扫描 ADB/模拟器设备")
     p.add_argument(
         "--self-check",
@@ -114,13 +114,18 @@ def run_self_check(
     if len(cards.cards) == 0 or len(umas.umas) == 0:
         errors.append("failed to load data/support_cards.json or data/umas.json")
 
-    for scen in ("larc", "uaf"):
+    for scen in ("uaf",):
         layout = load_layout_for_scenario(scen)
         if not isinstance(layout, dict) or not layout:
             errors.append(f"failed to load layout for {scen}")
 
     resolved_models = resolve_engine_models(scenario="uaf")
     report["policy_models"] = {k: (str(v) if v else None) for k, v in resolved_models.items()}
+    if is_frozen():
+        if not resolved_models.get("model_high"):
+            errors.append("missing bundled UAF High (FP16) model")
+        if not resolved_models.get("model_balanced"):
+            errors.append("missing bundled UAF Balanced (INT8) model")
 
     try:
         ocr = OcrEngine()
@@ -161,13 +166,20 @@ def run_self_check(
                 scenario="uaf",
                 model_high=resolved_models["model_high"],
                 model_balanced=resolved_models["model_balanced"],
-                larc_model_high=resolved_models["larc_model_high"],
-                larc_model_balanced=resolved_models["larc_model_balanced"],
                 startup_timeout_s=20.0,
             )
             try:
                 client = mgr.start()
-                report["engine_health"] = client.health(timeout_s=3.0)
+                health = client.health(timeout_s=3.0)
+                report["engine_health"] = health
+                scenarios = health.get("scenarios") or []
+                models_info = health.get("models") or {}
+                if "larc" in scenarios or "larc_high_ready" in models_info or "larc_balanced_ready" in models_info:
+                    errors.append("engine health unexpectedly exposes L'Arc scenario/models")
+                if resolved_models.get("model_high") and not models_info.get("uaf_high_ready"):
+                    errors.append("UAF High model failed to load in engine")
+                if resolved_models.get("model_balanced") and not models_info.get("uaf_balanced_ready"):
+                    errors.append("UAF Balanced model failed to load in engine")
             except Exception as exc:
                 errors.append(f"engine health check failed: {exc}")
             finally:
@@ -240,8 +252,6 @@ def create_overlay_window(
             scenario="uaf",
             model_high=resolved["model_high"],
             model_balanced=resolved["model_balanced"],
-            larc_model_high=resolved["larc_model_high"],
-            larc_model_balanced=resolved["larc_model_balanced"],
         )
 
     return UmaOverlayWindow(

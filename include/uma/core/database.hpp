@@ -176,62 +176,6 @@ struct UafScenarioData {
     }
 };
 
-struct LarcMeiParams {
-    int ssr_card_id = 30160;
-    int r_card_id = 10094;
-    int chara_id = 9043;
-    double unlock_prob_low_bond = 0.07;
-    double unlock_prob_high_bond = 0.14;
-    int high_bond_threshold = 60;
-    double click_event_prob = 0.40;
-    std::array<double, 5> vital_bonus_ssr_by_lb = {1.4, 1.5, 1.6, 1.7, 1.8};
-    std::array<double, 5> status_bonus_ssr_by_lb = {1.15, 1.16, 1.18, 1.2, 1.2};
-    std::array<double, 5> vital_bonus_r_by_lb = {1.3, 1.32, 1.35, 1.37, 1.4};
-    std::array<double, 5> status_bonus_r_by_lb = {1.05, 1.06, 1.08, 1.1, 1.1};
-};
-
-struct LarcScenarioData {
-    int total_turns = 67;
-    std::array<int, 5> stat_caps_raw = {1600, 1600, 1500, 1500, 1300};
-    std::array<int, 5> stat_caps_internal = {2000, 2000, 1800, 1800, 1400};
-    std::array<bool, 67> is_fixed_race_turn{};
-    std::array<std::array<std::array<int, 7>, 6>, 5> training_basic_values{};  // [train][lv 0..5][spd..wit,pt,energy]
-    std::array<int, 5> upgrade_id_50p_each_train = {3, 1, 2, 0, 4};
-    std::array<int, 10> potential_lv2_costs = {50, 50, 100, 100, 100, 100, 200, 200, 200, 150};
-    std::array<int, 8> potential_lv3_costs = {200, 200, 200, 200, 200, 200, 300, 300};
-    std::array<int, 41> train_bonus_every_5pct = {
-        0, 5, 8, 10, 13, 15, 16, 17, 18, 19,
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-        30, 30, 31, 31, 32, 32, 33, 33, 34, 34,
-        35, 35, 36, 36, 37, 37, 38, 38, 39, 39,
-        40
-    };
-    int support_pt_per_percent = 1700;
-    std::array<int, 67> support_pt_gain_by_turn{};
-    StaticVec<int, 16> link_chara_ids{};
-    StaticVec<int, 16> link_chara_effects{};
-    std::array<int, 13> special_buff_pool_counts = {0, 0, 0, 1, 1, 2, 2, 4, 1, 1, 0, 0, 3};
-    LarcMeiParams mei{};
-    double pt_score_rate_default = 1.9;
-    double pt_score_rate_fast_learner = 2.1;
-
-    bool is_link_chara(int id) const noexcept {
-        const int cid = (id > 100000) ? (id / 100) : id;
-        for (std::size_t i = 0; i < link_chara_ids.size(); ++i) {
-            if (link_chara_ids[i] == cid) return true;
-        }
-        return false;
-    }
-
-    int link_special_effect(int id) const noexcept {
-        const int cid = (id > 100000) ? (id / 100) : id;
-        for (std::size_t i = 0; i < link_chara_ids.size() && i < link_chara_effects.size(); ++i) {
-            if (link_chara_ids[i] == cid) return link_chara_effects[i];
-        }
-        return 0;
-    }
-};
-
 struct CoreConstants {
     int total_turns = 78;
     int career_turns = 72;
@@ -352,7 +296,6 @@ public:
     CoreConstants constants;
     UraScenarioData ura;
     UafScenarioData uaf;
-    LarcScenarioData larc;
     std::unordered_map<int, SupportCardData> support_cards;
     std::unordered_map<int, UmaData> umas;
     std::vector<RaceData> races;

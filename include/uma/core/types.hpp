@@ -80,27 +80,8 @@ enum ActionKind : uint8_t {
     ACT_REST = 5,
     ACT_OUTING = 6,
     ACT_INFIRMARY = 7,
-    ACT_RACE = 8,
-    ACT_SS_MATCH = 9
+    ACT_RACE = 8
 };
-
-inline constexpr int16_t kLarcParamBase = 100;
-enum LarcBuyBit : int16_t {
-    LARC_BUY_NONE    = 0,
-    LARC_BUY_50P     = 1 << 0,
-    LARC_BUY_PT10    = 1 << 1,
-    LARC_BUY_VITAL20 = 1 << 2
-};
-
-inline constexpr bool is_larc_buy_param(int16_t p) noexcept {
-    return p >= kLarcParamBase && p <= kLarcParamBase + 7;
-}
-inline constexpr int larc_buy_mask_from_param(int16_t p) noexcept {
-    return is_larc_buy_param(p) ? static_cast<int>(p - kLarcParamBase) : 0;
-}
-inline constexpr int16_t larc_param_from_buy_mask(int mask) noexcept {
-    return (mask > 0 && mask <= 7) ? static_cast<int16_t>(kLarcParamBase + mask) : int16_t{0};
-}
 
 struct Action {
     ActionKind kind = ACT_REST;
@@ -144,14 +125,6 @@ inline std::string action_to_string(Action a) {
         if (a.param >= 1 && a.param <= 9) {
             return std::string("uaf_consult_") + kConsultNames[a.param] + "_" + train_base_name(a.kind);
         }
-        if (is_larc_buy_param(a.param)) {
-            const int mask = larc_buy_mask_from_param(a.param);
-            std::string prefix = "larc";
-            if ((mask & LARC_BUY_50P) != 0) prefix += "_buy50p";
-            if ((mask & LARC_BUY_PT10) != 0) prefix += "_buypt10";
-            if ((mask & LARC_BUY_VITAL20) != 0) prefix += "_buyvital20";
-            return prefix + "_" + train_base_name(a.kind);
-        }
         return train_base_name(a.kind);
     }
     switch (a.kind) {
@@ -163,7 +136,6 @@ inline std::string action_to_string(Action a) {
         case ACT_RACE:
             if (a.param > 0) return "race_" + std::to_string(a.param);
             return "race";
-        case ACT_SS_MATCH:  return "ss_match";
         default:
             break;
     }
@@ -204,38 +176,10 @@ inline bool string_to_action(std::string_view s, Action& out) {
         }
         return false;
     }
-    if (s.rfind("larc_", 0) == 0) {
-        std::string_view rest = s.substr(5);
-        int mask = 0;
-        while (true) {
-            if (rest.rfind("buy50p_", 0) == 0) {
-                mask |= LARC_BUY_50P;
-                rest.remove_prefix(7);
-            } else if (rest.rfind("buypt10_", 0) == 0) {
-                mask |= LARC_BUY_PT10;
-                rest.remove_prefix(8);
-            } else if (rest.rfind("buyvital20_", 0) == 0) {
-                mask |= LARC_BUY_VITAL20;
-                rest.remove_prefix(11);
-            } else {
-                break;
-            }
-        }
-        if (mask > 0) {
-            const int16_t p = larc_param_from_buy_mask(mask);
-            if (rest == "train_speed")   { out = {ACT_TRAIN_SPD, p}; return true; }
-            if (rest == "train_stamina") { out = {ACT_TRAIN_STA, p}; return true; }
-            if (rest == "train_power")   { out = {ACT_TRAIN_POW, p}; return true; }
-            if (rest == "train_guts")    { out = {ACT_TRAIN_GUT, p}; return true; }
-            if (rest == "train_wit")     { out = {ACT_TRAIN_WIT, p}; return true; }
-        }
-        return false;
-    }
     if (s == "rest")          { out = {ACT_REST, 0}; return true; }
     if (s == "outing")        { out = {ACT_OUTING, 0}; return true; }
     if (s == "outing_normal") { out = {ACT_OUTING, 1}; return true; }
     if (s == "infirmary")     { out = {ACT_INFIRMARY, 0}; return true; }
-    if (s == "ss_match")      { out = {ACT_SS_MATCH, 0}; return true; }
     if (s == "race")          { out = {ACT_RACE, 0}; return true; }
     if (s.rfind("race_", 0) == 0 && s.size() > 5) {
         int val = 0;

@@ -77,11 +77,4 @@ bool generate_uaf_selfplay_shards(
     SelfplayStats* out_stats = nullptr,
     std::string* error_msg = nullptr);
 
-bool generate_larc_selfplay_shards(
-    const GameDatabase& db,
-    const SelfplayConfig& cfg,
-    const IUafEvaluator* eval = nullptr,
-    SelfplayStats* out_stats = nullptr,
-    std::string* error_msg = nullptr);
-
 }  // namespace uma

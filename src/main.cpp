@@ -5,7 +5,6 @@
 #include "uma/core/scenario_concept.hpp"
 #include "uma/nn/evaluator.hpp"
 #include "uma/nn/selfplay.hpp"
-#include "uma/scenarios/larc/larc_scenario.hpp"
 #include "uma/scenarios/uaf/uaf_scenario.hpp"
 #include "uma/scenarios/ura/ura_scenario.hpp"
 #include "uma/search/heuristic.hpp"
@@ -33,7 +32,6 @@ namespace {
 constexpr int kSampleUmaId = 100101;
 constexpr std::array<int, 6> kSampleDeck = {30028, 30107, 30021, 30016, 30024, 30010};
 constexpr std::array<int, 6> kUafSampleDeck = {30161, 30186, 30183, 30187, 30172, 30188};
-constexpr std::array<int, 6> kLarcSampleDeck = {30161, 30134, 30152, 30147, 30160, 30107};
 constexpr std::array<int, 6> kSampleLbs = {4, 4, 4, 4, 4, 4};
 
 struct BenchStats {
@@ -61,8 +59,6 @@ BenchStats run_rollout_benchmark(const GameDatabase& db, int games, int threads)
             typename Scenario::ExtraState extra;
             if constexpr (std::is_same_v<Scenario, UafScenario>) {
                 init_uaf_game(s, extra, db, rng, kSampleUmaId, 3, kUafSampleDeck, kSampleLbs);
-            } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
-                init_larc_game(s, extra, db, rng, kSampleUmaId, 3, kLarcSampleDeck, kSampleLbs);
             } else {
                 init_ura_game(s, extra, db, rng, kSampleUmaId, 3, kSampleDeck, kSampleLbs);
             }
@@ -117,8 +113,6 @@ template <ScenarioConcept Scenario>
 void init_sample_scenario_game(BaseState& s, typename Scenario::ExtraState& extra, const GameDatabase& db, Rng& rng) {
     if constexpr (std::is_same_v<Scenario, UafScenario>) {
         init_uaf_game(s, extra, db, rng, kSampleUmaId, 3, kUafSampleDeck, kSampleLbs);
-    } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
-        init_larc_game(s, extra, db, rng, kSampleUmaId, 3, kLarcSampleDeck, kSampleLbs);
     } else {
         init_ura_game(s, extra, db, rng, kSampleUmaId, 3, kSampleDeck, kSampleLbs);
     }
@@ -227,8 +221,6 @@ int cmd_trace_scenario(
     if (goal_mode == GoalMode::CustomWeights) {
         if constexpr (std::is_same_v<Scenario, UafScenario>) {
             goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
-        } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
-            goal.stat_targets = {1550, 1100, 1250, 1150, 1200};
         }
     }
     Rng rng(seed);
@@ -250,7 +242,7 @@ int cmd_trace_scenario(
 
     const char* mode_label = (goal_mode == GoalMode::CustomWeights) ? "custom" : "rating";
     const double score_center = ScenarioNnTraits<Scenario>::supported
-        ? (std::is_same_v<Scenario, UafScenario> ? uaf_score_center(goal) : larc_score_center(goal))
+        ? uaf_score_center(goal)
         : 0.0;
     const double score_scale = ScenarioNnTraits<Scenario>::supported
         ? ScenarioNnTraits<Scenario>::score_scale(goal)
@@ -346,8 +338,6 @@ int cmd_compare_scenario(
         if (goal.mode == GoalMode::CustomWeights) {
             if constexpr (std::is_same_v<Scenario, UafScenario>) {
                 goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
-            } else if constexpr (std::is_same_v<Scenario, LarcScenario>) {
-                goal.stat_targets = {1550, 1100, 1250, 1150, 1200};
             }
         }
         std::vector<double> t_rand(static_cast<std::size_t>(workers), 0.0);
@@ -431,7 +421,6 @@ int cmd_infer_sample(const GameDatabase& db, const std::string& scenario) {
     EngineRegistry reg;
     register_ura_engine(reg);
     register_uaf_engine(reg);
-    register_larc_engine(reg);
 
     auto run_one = [&](const std::string& key) -> int {
         auto engine = reg.create(key);
@@ -499,58 +488,6 @@ int cmd_infer_sample(const GameDatabase& db, const std::string& scenario) {
                         }},
                         {"consultations_left", 2},
                         {"heat_counters", {{"blue", 2}, {"red", 3}, {"yellow", 1}}}
-                    }}
-                }}
-            };
-        } else if (key == "larc") {
-            turn_req = {
-                {"protocol_version", "2.1"},
-                {"scenario", "larc"},
-                {"search_config", {
-                    {"time_budget_ms", 250},
-                    {"max_simulations", 1024},
-                    {"num_threads", 4},
-                    {"risk_lambda", 0.3}
-                }},
-                {"goal", {
-                    {"mode", "custom_weights"},
-                    {"stat_targets", {1550, 1100, 1250, 1150, 1200}},
-                    {"weights_below_target", {1.0, 1.2, 1.0, 0.85, 0.9}},
-                    {"weights_above_target", {0.25, 0.15, 0.2, 0.15, 0.15}},
-                    {"skill_pt_weight", 0.45}
-                }},
-                {"uma", {
-                    {"uma_id", kSampleUmaId},
-                    {"uma_stars", 3},
-                    {"growth_rates", {20, 0, 10, 0, 0}},
-                    {"inheritance_expectation", {{"stats", {65, 45, 50, 20, 30}}, {"skill_pt", 110}}}
-                }},
-                {"state", {
-                    {"turn", 26},
-                    {"stats", {720, 520, 580, 480, 560}},
-                    {"skill_pt", 820},
-                    {"energy", 64},
-                    {"max_energy", 104},
-                    {"mood", 4},
-                    {"fans", 32000},
-                    {"statuses", {"charming"}},
-                    {"friend_outing_unlocked", true},
-                    {"friend_outing_step", 1},
-                    {"deck", {
-                        {{"card_id", 30161}, {"lb", 4}, {"bond", 85}, {"chain_step", 2}},
-                        {{"card_id", 30134}, {"lb", 4}, {"bond", 80}, {"chain_step", 1}},
-                        {{"card_id", 30152}, {"lb", 4}, {"bond", 80}, {"chain_step", 1}},
-                        {{"card_id", 30147}, {"lb", 4}, {"bond", 85}, {"chain_step", 2}},
-                        {{"card_id", 30160}, {"lb", 4}, {"bond", 75}, {"chain_step", 1}},
-                        {{"card_id", 30107}, {"lb", 4}, {"bond", 80}, {"chain_step", 1}}
-                    }},
-                    {"scenario_extra", {
-                        {"expectation_pct", 52.0},
-                        {"aptitude_pt", 240},
-                        {"potential_levels", {2, 2, 1, 1, 0, 0, 0, 0, 0, 0}},
-                        {"ss_persons_count", 5},
-                        {"is_sss", false},
-                        {"ss_win_total", 12}
                     }}
                 }}
             };
@@ -639,7 +576,7 @@ int cmd_infer_sample(const GameDatabase& db, const std::string& scenario) {
     };
 
     if (scenario == "all") {
-        return run_one("ura") | run_one("uaf") | run_one("larc");
+        return run_one("ura") | run_one("uaf");
     }
     return run_one(scenario);
 }
@@ -677,48 +614,28 @@ int cmd_serve(
     const std::string& host,
     uint16_t port,
     const std::string& profile,
-    const std::string& scenario_hint,
     const std::string& model_single,
     const std::string& model_high_arg,
-    const std::string& model_balanced_arg,
-    const std::string& larc_model_high_arg,
-    const std::string& larc_model_balanced_arg) {
+    const std::string& model_balanced_arg) {
     const HardwareProbeInfo hw = probe_hardware_info();
     PerformanceProfile requested = PerformanceProfile::Auto;
     (void)parse_performance_profile(profile, requested);
     const PerformanceProfile resolved = resolve_performance_profile(requested, hw.logical_cores, hw.has_dml_gpu);
 
-    std::string uaf_high_path;
-    std::string uaf_bal_path;
-    std::string larc_high_path = larc_model_high_arg;
-    std::string larc_bal_path = larc_model_balanced_arg;
-
-    if (scenario_hint == "larc") {
-        if (larc_high_path.empty()) larc_high_path = model_high_arg;
-        if (larc_bal_path.empty()) larc_bal_path = model_balanced_arg;
-        if (!model_single.empty()) {
-            if (resolved == PerformanceProfile::High && larc_high_path.empty()) larc_high_path = model_single;
-            else if (resolved == PerformanceProfile::Balanced && larc_bal_path.empty()) larc_bal_path = model_single;
-        }
-    } else {
-        uaf_high_path = model_high_arg;
-        uaf_bal_path = model_balanced_arg;
-        if (!model_single.empty()) {
-            if (resolved == PerformanceProfile::High && uaf_high_path.empty()) uaf_high_path = model_single;
-            else if (resolved == PerformanceProfile::Balanced && uaf_bal_path.empty()) uaf_bal_path = model_single;
-        }
+    std::string uaf_high_path = model_high_arg;
+    std::string uaf_bal_path = model_balanced_arg;
+    if (!model_single.empty()) {
+        if (resolved == PerformanceProfile::High && uaf_high_path.empty()) uaf_high_path = model_single;
+        else if (resolved == PerformanceProfile::Balanced && uaf_bal_path.empty()) uaf_bal_path = model_single;
     }
 
     const int bal_intra = std::clamp(static_cast<int>(hw.logical_cores) / 2, 1, 4);
     auto uaf_high_eval = make_batched_onnx_eval(uaf_high_path, OnnxBackendPref::Auto, 1, 64, 300);
     auto uaf_bal_eval = make_batched_onnx_eval(uaf_bal_path, OnnxBackendPref::Cpu, bal_intra, 16, 200);
-    auto larc_high_eval = make_batched_onnx_eval(larc_high_path, OnnxBackendPref::Auto, 1, 64, 300);
-    auto larc_bal_eval = make_batched_onnx_eval(larc_bal_path, OnnxBackendPref::Cpu, bal_intra, 16, 200);
 
     EngineRegistry reg;
     register_ura_engine(reg);
     register_uaf_engine(reg, uaf_high_eval, uaf_bal_eval);
-    register_larc_engine(reg, larc_high_eval, larc_bal_eval);
 
     HttpServerConfig cfg;
     cfg.host = host;
@@ -726,8 +643,6 @@ int cmd_serve(
     cfg.profile = profile;
     cfg.uaf_high_eval = uaf_high_eval;
     cfg.uaf_balanced_eval = uaf_bal_eval;
-    cfg.larc_high_eval = larc_high_eval;
-    cfg.larc_balanced_eval = larc_bal_eval;
 
     HttpServer server(db, reg, cfg);
     std::string err;
@@ -776,16 +691,14 @@ int cmd_bench_nn_for_scenario(
     BaseState s;
     typename Scenario::ExtraState extra;
     init_sample_scenario_game<Scenario>(s, extra, db, rng);
-    const int mid_turns = std::is_same_v<Scenario, LarcScenario> ? 24 : 34;
+    const int mid_turns = 34;
     for (int t = 0; t < mid_turns && !Scenario::is_terminal(s, extra); ++t) {
         const Action a = HeuristicPolicy<Scenario>::pick_action(s, extra, GoalConfig{}, db, rng);
         Scenario::step(s, extra, a, db, rng);
     }
     GoalConfig goal;
     goal.mode = GoalMode::CustomWeights;
-    goal.stat_targets = std::is_same_v<Scenario, LarcScenario>
-        ? std::array<int, 5>{1550, 1100, 1250, 1150, 1200}
-        : std::array<int, 5>{1650, 1100, 1250, 1150, 1200};
+    goal.stat_targets = std::array<int, 5>{1650, 1100, 1250, 1150, 1200};
 
     auto run_tier = [&](const char* tier_label,
                         const std::shared_ptr<const AsyncBatchedUafEvaluator>& eval,
@@ -947,10 +860,11 @@ int cmd_selfplay(
 
     SelfplayStats stats;
     std::string err;
-    const bool is_larc = (scenario == "larc");
-    const bool ok = is_larc
-        ? generate_larc_selfplay_shards(db, cfg, eval_ptr, &stats, &err)
-        : generate_uaf_selfplay_shards(db, cfg, eval_ptr, &stats, &err);
+    if (scenario != "uaf") {
+        std::cerr << "Selfplay error: unsupported scenario '" << scenario << "' (only 'uaf' is supported)\n";
+        return 1;
+    }
+    const bool ok = generate_uaf_selfplay_shards(db, cfg, eval_ptr, &stats, &err);
     if (!ok) {
         std::cerr << "Selfplay error: " << err << "\n";
         return 1;
@@ -970,7 +884,7 @@ int cmd_selfplay(
     }
 
     std::cout << std::fixed << std::setprecision(1)
-              << "=== " << (is_larc ? "L'Arc" : "UAF") << " Selfplay Generation Complete ===\n"
+              << "=== UAF Selfplay Generation Complete ===\n"
               << "Games: " << stats.games_completed
               << ", Records: " << stats.total_records
               << ", Shards: " << stats.shards_written
@@ -1022,8 +936,6 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string model_high_path;
     std::string model_balanced_path;
-    std::string larc_model_high_path;
-    std::string larc_model_balanced_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1062,8 +974,6 @@ int main(int argc, char** argv) {
         else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "--model-high" && i + 1 < argc) model_high_path = argv[++i];
         else if (arg == "--model-balanced" && i + 1 < argc) model_balanced_path = argv[++i];
-        else if (arg == "--larc-model-high" && i + 1 < argc) larc_model_high_path = argv[++i];
-        else if (arg == "--larc-model-balanced" && i + 1 < argc) larc_model_balanced_path = argv[++i];
         else if (arg == "--data" && i + 1 < argc) data_dir = argv[++i];
         else if (arg == "--scenario" && i + 1 < argc) scenario = argv[++i];
         else if (arg == "--host" && i + 1 < argc) host = argv[++i];
@@ -1097,7 +1007,6 @@ int main(int argc, char** argv) {
     if (do_bench) {
         if (scenario == "ura" || scenario == "all") rc |= cmd_bench_scenario<UraScenario>("URA", db, games, threads);
         if (scenario == "uaf" || scenario == "all") rc |= cmd_bench_scenario<UafScenario>("UAF", db, games, threads);
-        if (scenario == "larc" || scenario == "all") rc |= cmd_bench_scenario<LarcScenario>("L'Arc", db, games, threads);
     }
     const uint8_t root_select_by_visits = (root_select_arg == "visits" || root_select_arg == "visit") ? 1u : 0u;
     if (do_compare) {
@@ -1115,7 +1024,6 @@ int main(int argc, char** argv) {
         }
         if (scenario == "ura" || scenario == "all") rc |= cmd_compare_scenario<UraScenario>("URA", db, cmp_games, std::max(16, sims), threads, nullptr, nullptr, c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
         if (scenario == "uaf" || scenario == "all") rc |= cmd_compare_scenario<UafScenario>("UAF", db, cmp_games, std::max(16, sims), threads, cmp_high.get(), cmp_bal.get(), c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
-        if (scenario == "larc" || scenario == "all") rc |= cmd_compare_scenario<LarcScenario>("L'Arc", db, cmp_games, std::max(16, sims), threads, cmp_high.get(), cmp_bal.get(), c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
     }
     if (do_infer) rc |= cmd_infer_sample(db, scenario);
     if (do_calibrate) rc |= cmd_calibrate(db, calibrate_path, json_output);
@@ -1131,19 +1039,16 @@ int main(int argc, char** argv) {
             ? (tr_is_int8 ? OnnxBackendPref::Cpu : OnnxBackendPref::Auto)
             : parse_backend_pref(backend_arg);
         auto tr_eval = make_batched_onnx_eval(tr_model, tr_pref, 2, 16, 200);
-        if (scenario == "larc") rc |= cmd_trace_scenario<LarcScenario>("L'Arc", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
-        else if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
         else rc |= cmd_trace_scenario<UraScenario>("URA", db, std::max(16, sims), threads, seed, tr_mode, nullptr, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
     }
     if (do_bench_nn) {
-        if (scenario == "larc") rc |= cmd_bench_nn_for_scenario<LarcScenario>("L'Arc", db, model_high_path, model_balanced_path);
-        else rc |= cmd_bench_nn_for_scenario<UafScenario>("UAF", db, model_high_path, model_balanced_path);
+        rc |= cmd_bench_nn_for_scenario<UafScenario>("UAF", db, model_high_path, model_balanced_path);
     }
     if (do_serve) {
         rc |= cmd_serve(
-            db, host, static_cast<uint16_t>(port), profile, scenario,
-            model_path, model_high_path, model_balanced_path,
-            larc_model_high_path, larc_model_balanced_path);
+            db, host, static_cast<uint16_t>(port), profile,
+            model_path, model_high_path, model_balanced_path);
     }
     return rc;
 }

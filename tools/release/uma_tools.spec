@@ -202,6 +202,8 @@ _UNUSED_QT_SUBSTRINGS = (
 def _keep_toc_entry(entry: tuple[str, str, str]) -> bool:
     dest = entry[0].replace("\\", "/").lower()
     src = entry[1].replace("\\", "/").lower()
+    if "720x1280_larc.json" in dest or "720x1280_larc.json" in src:
+        return False
     for token in _UNUSED_QT_SUBSTRINGS:
         if token in dest or token in src:
             return False

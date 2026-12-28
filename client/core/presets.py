@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
@@ -11,6 +12,28 @@ from pathlib import Path
 from typing import Any
 
 from client.paths import get_data_dir, get_session_config_file, get_user_presets_file
+
+_LOG = logging.getLogger(__name__)
+SUPPORTED_UI_SCENARIOS: tuple[str, ...] = ("uaf", "ura")
+
+
+def _migrate_scenario(raw: Any) -> tuple[str, bool]:
+    """Normalize persisted scenario; migrate legacy ``larc`` (or invalid) values to ``uaf``."""
+    val = str(raw or "uaf").strip().lower()
+    if val in SUPPORTED_UI_SCENARIOS:
+        return (val, False)
+    return ("uaf", True)
+
+
+def _sanitize_model_path(raw: Any) -> tuple[str, bool]:
+    """Clear legacy L'Arc model path overrides so default UAF weights auto-load."""
+    s = str(raw or "").strip()
+    if not s:
+        return ("", False)
+    lowered = s.lower()
+    if "larc" in Path(s).name.lower() or "larc_standard" in lowered:
+        return ("", True)
+    return (s, False)
 
 
 @dataclass(frozen=True)
@@ -279,9 +302,10 @@ class DeckPreset:
             DeckSlotPreset(card_id=int(c["card_id"]), lb=int(c.get("lb", 4)))
             for c in (data.get("cards") or [])[:6]
         ]
+        scenario, _ = _migrate_scenario(data.get("scenario", "uaf"))
         return cls(
             name=str(data.get("name", "Default")),
-            scenario=str(data.get("scenario", "uaf")),
+            scenario=scenario,
             cards=cards,
             goal_key=str(data.get("goal_key", "cm_medium")),
             course=str(data.get("course", "东京 草 2400m")),
@@ -340,8 +364,11 @@ class SessionConfig:
             if isinstance(raw_deck, list) and raw_deck
             else cls().deck
         )
+        scenario, _ = _migrate_scenario(data.get("scenario", "uaf"))
+        model_high, _ = _sanitize_model_path(data.get("model_high", ""))
+        model_balanced, _ = _sanitize_model_path(data.get("model_balanced", ""))
         return cls(
-            scenario=str(data.get("scenario", "uaf")),
+            scenario=scenario,
             goal_key=str(data.get("goal_key", "cm_medium")),
             custom_goal=data.get("custom_goal"),
             course=str(data.get("course", "东京 草 2400m")),
@@ -357,8 +384,8 @@ class SessionConfig:
             always_on_top=bool(data.get("always_on_top", False)),
             window_geometry=str(data.get("window_geometry", "")),
             engine_executable=str(data.get("engine_executable", "")),
-            model_high=str(data.get("model_high", "")),
-            model_balanced=str(data.get("model_balanced", "")),
+            model_high=model_high,
+            model_balanced=model_balanced,
             active_preset_name=str(data.get("active_preset_name", "")),
         )
 
@@ -373,6 +400,7 @@ class PresetStore:
     ):
         self.presets_path = presets_path if presets_path is not None else get_user_presets_file()
         self.session_path = session_path if session_path is not None else get_session_config_file()
+        self.last_migration_notices: list[str] = []
 
     def load_presets(self) -> dict[str, DeckPreset]:
         if not self.presets_path.is_file():
@@ -408,12 +436,29 @@ class PresetStore:
         return True
 
     def load_session_config(self) -> SessionConfig:
+        self.last_migration_notices = []
         if not self.session_path.is_file():
             return SessionConfig()
         try:
             raw = json.loads(self.session_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                return SessionConfig.from_dict(raw)
+                _, scen_migrated = _migrate_scenario(raw.get("scenario", "uaf"))
+                _, hi_cleared = _sanitize_model_path(raw.get("model_high", ""))
+                _, bal_cleared = _sanitize_model_path(raw.get("model_balanced", ""))
+                cfg = SessionConfig.from_dict(raw)
+                notices: list[str] = []
+                if scen_migrated:
+                    notices.append("已移除凯旋门（L'Arc）剧本支持，旧会话已自动迁移至 UAF。")
+                if hi_cleared or bal_cleared:
+                    notices.append("已清理旧版凯旋门模型路径配置，将自动加载默认 UAF 模型。")
+                if notices:
+                    self.last_migration_notices = notices
+                    _LOG.warning("Session config migrated from legacy L'Arc settings: %s", " ".join(notices))
+                    try:
+                        self.save_session_config(cfg)
+                    except Exception:
+                        pass
+                return cfg
         except Exception:
             pass
         return SessionConfig()

@@ -43,11 +43,13 @@ VC_REDIST_DLLS = (
 EXPECTED_RELEASE_MODELS = (
     "uaf_standard_fp16.onnx",
     "uaf_standard_int8.onnx",
-    "larc_standard_fp16.onnx",
-    "larc_standard_int8.onnx",
     "vision/core_digit_net.onnx",
     "vision/core_slot_net.onnx",
     "vision/portrait_embed_mnv3.onnx",
+)
+
+OPTIONAL_FP32_MODELS = (
+    "uaf_standard.onnx",
 )
 
 FORBIDDEN_PATH_PARTS = {
@@ -201,15 +203,18 @@ def copy_models(
     dst_models.mkdir(parents=True, exist_ok=True)
     bundled: list[tuple[str, int, str]] = []
 
+    whitelist: tuple[str, ...] = EXPECTED_RELEASE_MODELS + (OPTIONAL_FP32_MODELS if include_fp32 else ())
+    allowed_set = set(whitelist) | set(OPTIONAL_FP32_MODELS)
+    unexpected: list[str] = []
+
     if models_dir.is_dir():
         for src in sorted(models_dir.rglob("*.onnx")):
             rel = src.relative_to(models_dir).as_posix()
-            # Skip unquantized FP32 policy weights (*_standard.onnx) unless explicitly requested
-            if (
-                not include_fp32
-                and "/" not in rel
-                and rel.endswith("_standard.onnx")
-            ):
+            if rel not in allowed_set:
+                unexpected.append(rel)
+        for rel in whitelist:
+            src = models_dir / rel
+            if not src.is_file():
                 continue
             dst = dst_models / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -218,10 +223,13 @@ def copy_models(
 
     bundled_names = {rel for rel, _, _ in bundled}
     missing = [m for m in EXPECTED_RELEASE_MODELS if m not in bundled_names]
-    if strict_models and missing:
-        raise RuntimeError(
-            "Strict model check failed; missing expected ONNX weights: " + ", ".join(missing)
-        )
+    if strict_models and (missing or unexpected):
+        parts: list[str] = []
+        if missing:
+            parts.append("missing expected ONNX weights: " + ", ".join(missing))
+        if unexpected:
+            parts.append("unexpected/non-whitelist ONNX weights in models/: " + ", ".join(unexpected))
+        raise RuntimeError("Strict model check failed; " + "; ".join(parts))
     return bundled, missing
 
 
@@ -278,18 +286,26 @@ def copy_third_party_licenses(stage_dir: Path) -> list[str]:
     return copied
 
 
-def verify_stage_hygiene(stage_dir: Path) -> None:
+def verify_stage_hygiene(stage_dir: Path, include_fp32: bool = False) -> None:
     violations: list[str] = []
+    allowed_models = set(EXPECTED_RELEASE_MODELS) | (set(OPTIONAL_FP32_MODELS) if include_fp32 else set())
     for path in stage_dir.rglob("*"):
         rel = path.relative_to(stage_dir)
+        rel_posix = rel.as_posix()
         for part in rel.parts:
             if part in FORBIDDEN_PATH_PARTS:
-                violations.append(f"forbidden path component '{part}': {rel.as_posix()}")
+                violations.append(f"forbidden path component '{part}': {rel_posix}")
         if path.is_file():
             if path.suffix.lower() in FORBIDDEN_SUFFIXES:
-                violations.append(f"forbidden suffix '{path.suffix}': {rel.as_posix()}")
+                violations.append(f"forbidden suffix '{path.suffix}': {rel_posix}")
             if path.name.lower() in ("uma_tests.exe", "uma_engine.old.exe", "master.mdb"):
-                violations.append(f"forbidden file '{path.name}': {rel.as_posix()}")
+                violations.append(f"forbidden file '{path.name}': {rel_posix}")
+            if "larc" in path.name.lower():
+                violations.append(f"forbidden L'Arc residual file '{path.name}': {rel_posix}")
+            if rel.parts and rel.parts[0] == "models" and path.suffix.lower() == ".onnx":
+                model_rel = rel.relative_to("models").as_posix()
+                if model_rel not in allowed_models:
+                    violations.append(f"non-whitelist ONNX model '{model_rel}': {rel_posix}")
     if violations:
         raise RuntimeError("Stage hygiene check failed:\n  - " + "\n  - ".join(violations[:20]))
 
@@ -359,7 +375,7 @@ def write_checksums_and_notes(
 
 ## v{version} 核心更新
 
-- **残局叶子直通终局（P0.1）**：非根叶子剩余回合 `<= 3`（UAF `T76` / L'Arc `T65`）直接 `HeuristicPolicy::rollout_to_end` 且不再展开为 `DecisionNode`，消除二次访问的同步 `batch=1` NN 调用，同时保留根完整展开。
+- **残局叶子直通终局（P0.1）**：非根叶子剩余回合 `<= 3`（UAF `T76`）直接 `HeuristicPolicy::rollout_to_end` 且不再展开为 `DecisionNode`，消除二次访问的同步 `batch=1` NN 调用，同时保留根完整展开。
 - **物理面板钳位与全链路 NaN/Inf 保护（P0.2）**：统一 `clamp_aux_final_panel`（消除 `cur > cap` 时 `std::clamp` UB，`T54+` 严格锁死当前上限，`T0~T53` 预留剩余继承上限增量至 `2800` internal，`std::isfinite` 先于 `std::lround`）；ONNX 输出解码提取 `decode_uaf_eval_outputs` 并在全部 5 处 MCTS NN 调用点透传/拦截非有限值及输出限频 `[uma_onnx]`/`[uma_mcts]` 诊断日志；`visits == 0` 候选保持 0 标记并统一按 `policy_prior` 降序破平局。
 - **`sims==0` 保护与两级兜底（P0.3）**：将 trivially-copyable `RootEvalCache` 挂载至 `WorkerContext`；`tid == 0 && w.sims_run == 0` 同步豁免外层与两处内层 `dispatch_deadline` 检查；极端 `total_sims == 0` 时按有/无根 NN 缓存两级兜底并统一按 `policy_prior` 降序排序（修复 LCB `risk_lambda != 0` 回退缺陷），保留 NN `max_simulations == 0` 直出与终局/必跑赛空动作边界。
 - **实机日志回放与强度延迟验收（零重训、零模型变化）**：沿用 `v0.1.3` 线上 UAF R6+AWR-C2 权重。230 条实机日志 OOD 回放 `sims == 0` 由 `5` 降至 `0`、已访问属性倒扣由 `29`（最大 `-148.25`）降至 `0`、`time_budget_ms = 1` 强制超时压测 `5/5` 稳定完成 `sims = 8`；同预算 `sims=512` 300 局强度持平略升（Mode A `+2.3 / +11.6`，Mode B `+1.5 / -0.4`），ORT/CUDA 延迟变动 `≤ +0.71%`。
@@ -436,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     copy_docs(stage_dir)
     bundled_licenses = copy_third_party_licenses(stage_dir)
-    verify_stage_hygiene(stage_dir)
+    verify_stage_hygiene(stage_dir, include_fp32=bool(args.include_fp32))
 
     stage_bytes = sum(p.stat().st_size for p in stage_dir.rglob("*") if p.is_file())
     print(f"[build_portable] Staged {stage_dir} ({format_mb(stage_bytes)})")

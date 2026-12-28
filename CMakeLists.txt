@@ -27,9 +27,7 @@ add_library(uma_core STATIC
     src/core/calibrator.cpp
     src/scenarios/ura/ura_scenario.cpp
     src/scenarios/uaf/uaf_scenario.cpp
-    src/scenarios/larc/larc_scenario.cpp
     src/nn/uaf_features.cpp
-    src/nn/larc_features.cpp
     src/nn/onnx_evaluator.cpp
     src/nn/selfplay.cpp
     src/server/http_server.cpp

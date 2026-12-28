@@ -645,15 +645,14 @@ nlohmann::json HttpServer::build_health_json() const {
     nlohmann::json scenarios = nlohmann::json::array();
     if (registry_.has("ura")) scenarios.push_back("ura");
     if (registry_.has("uaf")) scenarios.push_back("uaf");
-    if (registry_.has("larc")) scenarios.push_back("larc");
 
     const auto pick_active = [&]() -> const IUafEvaluator* {
         const auto high_any = (config_.uaf_high_eval && config_.uaf_high_eval->is_ready())
             ? config_.uaf_high_eval.get()
-            : ((config_.larc_high_eval && config_.larc_high_eval->is_ready()) ? config_.larc_high_eval.get() : nullptr);
+            : nullptr;
         const auto bal_any = (config_.uaf_balanced_eval && config_.uaf_balanced_eval->is_ready())
             ? config_.uaf_balanced_eval.get()
-            : ((config_.larc_balanced_eval && config_.larc_balanced_eval->is_ready()) ? config_.larc_balanced_eval.get() : nullptr);
+            : nullptr;
         if (resolved_profile_ == PerformanceProfile::Balanced) {
             if (bal_any) return bal_any;
             if (high_any) return high_any;
@@ -670,16 +669,14 @@ nlohmann::json HttpServer::build_health_json() const {
 
     const bool uaf_high_ready = config_.uaf_high_eval && config_.uaf_high_eval->is_ready();
     const bool uaf_bal_ready = config_.uaf_balanced_eval && config_.uaf_balanced_eval->is_ready();
-    const bool larc_high_ready = config_.larc_high_eval && config_.larc_high_eval->is_ready();
-    const bool larc_bal_ready = config_.larc_balanced_eval && config_.larc_balanced_eval->is_ready();
-    const bool high_ready = uaf_high_ready || larc_high_ready;
-    const bool bal_ready = uaf_bal_ready || larc_bal_ready;
+    const bool high_ready = uaf_high_ready;
+    const bool bal_ready = uaf_bal_ready;
     const std::string high_backend = uaf_high_ready
         ? std::string(config_.uaf_high_eval->backend_name())
-        : (larc_high_ready ? std::string(config_.larc_high_eval->backend_name()) : std::string("none"));
+        : std::string("none");
     const std::string bal_backend = uaf_bal_ready
         ? std::string(config_.uaf_balanced_eval->backend_name())
-        : (larc_bal_ready ? std::string(config_.larc_balanced_eval->backend_name()) : std::string("none"));
+        : std::string("none");
 
     return {
         {"status", "ok"},
@@ -701,9 +698,7 @@ nlohmann::json HttpServer::build_health_json() const {
             {"balanced_ready", bal_ready},
             {"balanced_backend", bal_backend},
             {"uaf_high_ready", uaf_high_ready},
-            {"uaf_balanced_ready", uaf_bal_ready},
-            {"larc_high_ready", larc_high_ready},
-            {"larc_balanced_ready", larc_bal_ready}
+            {"uaf_balanced_ready", uaf_bal_ready}
         }},
         {"db", {
             {"support_cards", db_.support_cards.size()},

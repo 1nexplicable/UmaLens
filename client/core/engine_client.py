@@ -24,45 +24,20 @@ def resolve_engine_models(
     scenario: str = "uaf",
     model_high: str | Path | None = None,
     model_balanced: str | Path | None = None,
-    larc_model_high: str | Path | None = None,
-    larc_model_balanced: str | Path | None = None,
 ) -> dict[str, Path | None]:
-    """Resolve UAF and L'Arc ONNX model paths with automatic ``models/`` fallback.
-
-    Custom ``model_high`` / ``model_balanced`` values override the active ``scenario``
-    while keeping default ``models/<scenario>_standard_<fp16|int8>.onnx`` weights loaded
-    for both UAF and L'Arc so runtime scenario switching works without restarting.
-    """
-    uaf_high: Path | None = None
-    uaf_bal: Path | None = None
-    larc_high: Path | None = Path(larc_model_high) if larc_model_high else None
-    larc_bal: Path | None = Path(larc_model_balanced) if larc_model_balanced else None
-
-    if scenario == "larc":
-        if model_high and larc_high is None:
-            larc_high = Path(model_high)
-        if model_balanced and larc_bal is None:
-            larc_bal = Path(model_balanced)
-    else:
-        if model_high:
-            uaf_high = Path(model_high)
-        if model_balanced:
-            uaf_bal = Path(model_balanced)
+    """Resolve UAF ONNX model paths with automatic ``models/`` fallback."""
+    _ = scenario
+    uaf_high: Path | None = Path(model_high) if model_high else None
+    uaf_bal: Path | None = Path(model_balanced) if model_balanced else None
 
     if uaf_high is None:
         uaf_high = find_default_model("uaf", "high")
     if uaf_bal is None:
         uaf_bal = find_default_model("uaf", "balanced")
-    if larc_high is None:
-        larc_high = find_default_model("larc", "high")
-    if larc_bal is None:
-        larc_bal = find_default_model("larc", "balanced")
 
     return {
         "model_high": uaf_high,
         "model_balanced": uaf_bal,
-        "larc_model_high": larc_high,
-        "larc_model_balanced": larc_bal,
     }
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -276,8 +251,6 @@ class EngineProcessManager:
         data_dir: str | Path | None = None,
         model_high: str | Path | None = None,
         model_balanced: str | Path | None = None,
-        larc_model_high: str | Path | None = None,
-        larc_model_balanced: str | Path | None = None,
         scenario: str = "uaf",
         startup_timeout_s: float = 15.0,
     ):
@@ -290,8 +263,6 @@ class EngineProcessManager:
         self.data_dir = Path(data_dir) if data_dir else get_data_dir()
         self.model_high = Path(model_high) if model_high else None
         self.model_balanced = Path(model_balanced) if model_balanced else None
-        self.larc_model_high = Path(larc_model_high) if larc_model_high else None
-        self.larc_model_balanced = Path(larc_model_balanced) if larc_model_balanced else None
         self.startup_timeout_s = float(startup_timeout_s)
 
         self._proc: subprocess.Popen[str] | None = None
@@ -367,10 +338,6 @@ class EngineProcessManager:
             cmd.extend(["--model-high", self._cli_path(self.model_high, base_dir)])
         if self.model_balanced and self.model_balanced.is_file():
             cmd.extend(["--model-balanced", self._cli_path(self.model_balanced, base_dir)])
-        if self.larc_model_high and self.larc_model_high.is_file():
-            cmd.extend(["--larc-model-high", self._cli_path(self.larc_model_high, base_dir)])
-        if self.larc_model_balanced and self.larc_model_balanced.is_file():
-            cmd.extend(["--larc-model-balanced", self._cli_path(self.larc_model_balanced, base_dir)])
         return cmd
 
     def start(self) -> EngineClient:

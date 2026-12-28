@@ -386,6 +386,9 @@ class UmaOverlayWindow(QMainWindow):
         self._build_ui()
         self._load_session_into_ui()
         self._restore_window_geometry()
+        migration_notices = list(getattr(self.config_store, "last_migration_notices", []) or [])
+        if migration_notices:
+            self.show_notice(" ".join(migration_notices), warn=True)
 
         if self.session_cfg.always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -441,7 +444,6 @@ class UmaOverlayWindow(QMainWindow):
         self.sync_label.setToolTip("画面识别同步状态：绿色已完整同步、琥珀色部分同步、灰色未同步")
 
         self.scenario_combo = QComboBox()
-        self.scenario_combo.addItem("凯旋门", "larc")
         self.scenario_combo.addItem("UAF", "uaf")
         self.scenario_combo.addItem("URA", "ura")
         self.scenario_combo.setMinimumWidth(88)
@@ -1062,8 +1064,6 @@ class UmaOverlayWindow(QMainWindow):
                 scenario="uaf",
                 model_high=resolved["model_high"],
                 model_balanced=resolved["model_balanced"],
-                larc_model_high=resolved["larc_model_high"],
-                larc_model_balanced=resolved["larc_model_balanced"],
             )
 
         self._submit_worker(
@@ -1203,7 +1203,7 @@ class UmaOverlayWindow(QMainWindow):
         btn.setEnabled(False)
         btn.setText("读取编成中...")
         settings = self.drawer.settings_tab.collect_settings()
-        scen = str(self.scenario_combo.currentData() or self.session_cfg.scenario or "larc")
+        scen = str(self.scenario_combo.currentData() or self.session_cfg.scenario or "uaf")
 
         def _do_scan_formation(cancel_event: threading.Event | None = None) -> FormationParseResult:
             ocr = self._get_ocr()
@@ -1294,7 +1294,7 @@ class UmaOverlayWindow(QMainWindow):
 
         self._stop_auto_watch(release_stream=False)
         settings = self.drawer.settings_tab.collect_settings()
-        scen = str(self.scenario_combo.currentData() or self.session_cfg.scenario or "larc")
+        scen = str(self.scenario_combo.currentData() or self.session_cfg.scenario or "uaf")
         try:
             session = self._session_pool.ensure_capture(dev, capture_backend=settings["capture_backend"])
             watcher = FrameStabilityWatcher(
@@ -1905,8 +1905,6 @@ class UmaOverlayWindow(QMainWindow):
             scenario="uaf",
             model_high=resolved["model_high"],
             model_balanced=resolved["model_balanced"],
-            larc_model_high=resolved["larc_model_high"],
-            larc_model_balanced=resolved["larc_model_balanced"],
         )
         self.start_or_probe_engine(restart=True, previous_manager=old_manager)
 

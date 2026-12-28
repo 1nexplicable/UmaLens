@@ -307,7 +307,7 @@ class CoreVisionPipeline:
         self,
         image: Image.Image,
         *,
-        scenario: str = "larc",
+        scenario: str = "uaf",
         ocr: OcrEngine | None = None,
         layout: dict[str, Any] | None = None,
         plugin: ScenarioVisionPlugin | None = None,

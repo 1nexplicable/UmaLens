@@ -8,10 +8,8 @@
 #include "uma/core/scenario_concept.hpp"
 #include "uma/core/support_card_effect.hpp"
 #include "uma/nn/evaluator.hpp"
-#include "uma/nn/larc_features.hpp"
 #include "uma/nn/selfplay.hpp"
 #include "uma/nn/uaf_features.hpp"
-#include "uma/scenarios/larc/larc_scenario.hpp"
 #include "uma/scenarios/uaf/uaf_scenario.hpp"
 #include "uma/scenarios/ura/ura_scenario.hpp"
 #include "uma/search/heuristic.hpp"
@@ -2291,161 +2289,34 @@ UMA_TEST(UraJsonTrainingDistributionAndStatCaps) {
     EXPECT_EQ(r_uaf.status_code, 200);
 }
 
-// 32. LarcScenarioMechanicsAndFullGame
-UMA_TEST(LarcScenarioMechanicsAndFullGame) {
-    const auto& db = get_db();
-    EXPECT_EQ(db.larc.total_turns, 67);
-    EXPECT_EQ(db.larc.stat_caps_raw[STAT_SPD], 1600);
-    EXPECT_EQ(db.larc.stat_caps_internal[STAT_SPD], 2000);
-    EXPECT_TRUE(db.larc.is_fixed_race_turn[11]);
-    EXPECT_TRUE(db.larc.is_fixed_race_turn[42]);
-    EXPECT_TRUE(db.larc.is_fixed_race_turn[66]);
-    EXPECT_TRUE(db.larc.is_link_chara(1007));
-    EXPECT_EQ(db.larc.link_special_effect(1007), 8);
-
-    // Action string round-trip for L'Arc actions
-    {
-        Action a{};
-        EXPECT_TRUE(string_to_action("ss_match", a));
-        EXPECT_EQ(a.kind, ACT_SS_MATCH);
-        EXPECT_EQ(action_to_string(a), std::string("ss_match"));
-        EXPECT_EQ(larc_action_to_policy_index(a), 40);
-
-        EXPECT_TRUE(string_to_action("outing_normal", a));
-        EXPECT_EQ(a.kind, ACT_OUTING);
-        EXPECT_EQ(a.param, 1);
-        EXPECT_EQ(action_to_string(a), std::string("outing_normal"));
-        EXPECT_EQ(larc_action_to_policy_index(a), 41);
-
-        EXPECT_TRUE(string_to_action("larc_buy50p_buypt10_train_speed", a));
-        EXPECT_EQ(a.kind, ACT_TRAIN_SPD);
-        EXPECT_EQ(larc_buy_mask_from_param(a.param), (LARC_BUY_50P | LARC_BUY_PT10));
-        EXPECT_EQ(action_to_string(a), std::string("larc_buy50p_buypt10_train_speed"));
-        EXPECT_EQ(larc_action_to_policy_index(a), 3 * 5 + 0);
-    }
-
-    // Full game simulation to turn 67 with Mei Satake SSR (30160)
-    Rng rng(20261214ULL);
-    BaseState s;
-    LarcExtraState extra;
-    const std::array<int, 6> deck = {30161, 30134, 30152, 30147, 30160, 30107};
-    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
-    EXPECT_TRUE(init_larc_game(s, extra, db, rng, 100101, 3, deck, lbs));
-    EXPECT_EQ(extra.mei_card_idx, 4);
-    EXPECT_EQ(extra.mei_rarity, 1);
-    EXPECT_EQ(extra.normal_card_count, 5);
-
-    bool saw_abroad = false;
-    bool saw_ss_legal = false;
-    int steps = 0;
-    while (!LarcScenario::is_terminal(s, extra) && steps < 100) {
-        if (extra.is_abroad) saw_abroad = true;
-        LarcScenario::ActionList legal;
-        LarcScenario::legal_actions(s, extra, db, legal);
-        EXPECT_TRUE(!legal.empty());
-        for (std::size_t i = 0; i < legal.size(); ++i) {
-            if (legal[i].kind == ACT_SS_MATCH) saw_ss_legal = true;
-            const int pidx = larc_action_to_policy_index(legal[i]);
-            EXPECT_TRUE(pidx >= 0 && pidx < kLarcPolicySize);
-        }
-        std::array<float, kLarcInputFloats> tok{};
-        EXPECT_TRUE(larc_encode_tokens(s, extra, GoalConfig{}, db, tok));
-        for (float v : tok) {
-            EXPECT_TRUE(std::isfinite(v));
-        }
-        const Action a = HeuristicPolicy<LarcScenario>::pick_action(s, extra, GoalConfig{}, db, rng);
-        LarcScenario::step(s, extra, a, db, rng);
-        steps++;
-    }
-    EXPECT_TRUE(LarcScenario::is_terminal(s, extra));
-    EXPECT_TRUE(saw_abroad);
-    EXPECT_TRUE(saw_ss_legal);
-    EXPECT_GT(extra.support_pt_all, 100000);
-    const double rating = evaluate_final_score(s, GoalConfig{}, db);
-    EXPECT_GT(rating, 15000.0);
-}
-
-// 33. LarcHttpServerAndSelfplaySmoke
-UMA_TEST(LarcHttpServerAndSelfplaySmoke) {
+// 32. UafOptionalRaceFilterEventEnergyAndLarcRemoved
+UMA_TEST(UafOptionalRaceFilterEventEnergyAndLarcRemoved) {
     const auto& db = get_db();
     EngineRegistry reg;
     register_ura_engine(reg);
     register_uaf_engine(reg);
-    register_larc_engine(reg);
-    HttpServer server(db, reg, HttpServerConfig{});
+    HttpServer server(db, reg, {"127.0.0.1", 0, "high"});
 
+    // 1) Health endpoint exposes UAF/URA only and no L'Arc keys
     const HttpResponse hresp = server.handle_http_request({"GET", "/api/v1/health", "/api/v1/health", {}, ""});
     EXPECT_EQ(hresp.status_code, 200);
     const auto hj = nlohmann::json::parse(hresp.body);
-    bool has_larc = false;
     for (const auto& sc : hj["scenarios"]) {
-        if (sc.get<std::string>() == "larc") has_larc = true;
+        EXPECT_TRUE(sc.get<std::string>() != "larc");
     }
-    EXPECT_TRUE(has_larc);
+    EXPECT_TRUE(!hj["models"].contains("larc_high_ready"));
+    EXPECT_TRUE(!hj["models"].contains("larc_balanced_ready"));
 
-    nlohmann::json req = {
+    // 2) Legacy "larc" infer request returns HTTP 400 cleanly
+    nlohmann::json larc_req = {{"protocol_version", "2.1"}, {"scenario", "larc"}};
+    const HttpResponse lresp = server.handle_http_request(
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, larc_req.dump()});
+    EXPECT_EQ(lresp.status_code, 400);
+
+    // 3) Turn 20 with allow_optional_race=false must exclude "race" from candidates
+    nlohmann::json t20_req = {
         {"protocol_version", "2.1"},
-        {"scenario", "larc"},
-        {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 64}, {"num_threads", 1}}},
-        {"goal", {{"mode", "rating"}}},
-        {"uma", {{"uma_id", 100101}, {"uma_stars", 3}}},
-        {"state", {
-            {"turn", 26},
-            {"stats", {720, 520, 580, 480, 560}},
-            {"skill_pt", 820},
-            {"energy", 64},
-            {"max_energy", 104},
-            {"mood", 4},
-            {"fans", 32000},
-            {"deck", {
-                {{"card_id", 30161}, {"lb", 4}, {"bond", 85}},
-                {{"card_id", 30134}, {"lb", 4}, {"bond", 80}},
-                {{"card_id", 30152}, {"lb", 4}, {"bond", 80}},
-                {{"card_id", 30147}, {"lb", 4}, {"bond", 85}},
-                {{"card_id", 30160}, {"lb", 4}, {"bond", 75}},
-                {{"card_id", 30107}, {"lb", 4}, {"bond", 80}}
-            }},
-            {"scenario_extra", {
-                {"expectation_pct", 50.0},
-                {"aptitude_pt", 240},
-                {"potential_levels", {2, 2, 1, 1, 0, 0, 0, 0, 0, 0}},
-                {"ss_persons_count", 5},
-                {"is_sss", false}
-            }}
-        }}
-    };
-    const HttpResponse tresp = server.handle_http_request(
-        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, req.dump()});
-    EXPECT_EQ(tresp.status_code, 200);
-    const auto tj = nlohmann::json::parse(tresp.body);
-    EXPECT_EQ(tj.value("scenario", std::string{}), std::string("larc"));
-    EXPECT_TRUE(!tj["candidates"].empty());
-
-    // Selfplay shard smoke test (2 games)
-    SelfplayConfig sp;
-    sp.games = 2;
-    sp.sims_per_turn = 16;
-    sp.threads = 1;
-    sp.max_depth = 3;
-    sp.out_dir = ".gemini/test_selfplay_larc_unit";
-    SelfplayStats st;
-    std::string err;
-    EXPECT_TRUE(generate_larc_selfplay_shards(db, sp, nullptr, &st, &err));
-    EXPECT_EQ(st.games_completed, 2);
-    EXPECT_GT(st.total_records, static_cast<std::size_t>(80));
-}
-
-// 34. LarcTurn1NoSsOptionalRaceFilterAndEventEnergyRecovery
-UMA_TEST(LarcTurn1NoSsOptionalRaceFilterAndEventEnergyRecovery) {
-    const auto& db = get_db();
-    EngineRegistry reg;
-    register_larc_engine(reg);
-    HttpServer server(db, reg, {"127.0.0.1", 0, "high"});
-
-    // 1) Turn 1 must NEVER propose ss_match even if client passed stale ss_persons_count=5
-    nlohmann::json t1_req = {
-        {"protocol_version", "2.1"},
-        {"scenario", "larc"},
+        {"scenario", "uaf"},
         {"search_config", {{"time_budget_ms", 0}, {"max_simulations", 64}, {"num_threads", 2}}},
         {"goal", {
             {"mode", "custom_weights"},
@@ -2457,49 +2328,32 @@ UMA_TEST(LarcTurn1NoSsOptionalRaceFilterAndEventEnergyRecovery) {
         }},
         {"uma", {{"uma_id", 100601}, {"uma_stars", 3}}},
         {"state", {
-            {"turn", 1},
-            {"stats", {183, 88, 213, 119, 105}},
-            {"skill_pt", 131},
+            {"turn", 20},
+            {"stats", {480, 320, 410, 290, 360}},
+            {"skill_pt", 420},
             {"energy", 86},
             {"max_energy", 100},
             {"mood", 3},
             {"deck", {
-                {{"card_id", 30161}, {"lb", 4}, {"bond", 30}},
-                {{"card_id", 30028}, {"lb", 4}, {"bond", 35}},
-                {{"card_id", 30019}, {"lb", 4}, {"bond", 30}},
-                {{"card_id", 30160}, {"lb", 4}, {"bond", 25}},
-                {{"card_id", 30170}, {"lb", 4}, {"bond", 30}},
-                {{"card_id", 30088}, {"lb", 3}, {"bond", 25}}
-            }},
-            {"scenario_extra", {
-                {"ss_persons_count", 5},
-                {"is_sss", true}
+                {{"card_id", 30161}, {"lb", 4}, {"bond", 60}},
+                {{"card_id", 30186}, {"lb", 4}, {"bond", 60}},
+                {{"card_id", 30183}, {"lb", 4}, {"bond", 60}},
+                {{"card_id", 30187}, {"lb", 4}, {"bond", 60}},
+                {{"card_id", 30172}, {"lb", 4}, {"bond", 60}},
+                {{"card_id", 30188}, {"lb", 4}, {"bond", 60}}
             }}
         }}
     };
-    const HttpResponse t1_resp = server.handle_http_request(
-        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, t1_req.dump()});
-    EXPECT_EQ(t1_resp.status_code, 200);
-    const auto t1_j = nlohmann::json::parse(t1_resp.body);
-    for (const auto& c : t1_j["candidates"]) {
-        EXPECT_TRUE(c["action"].get<std::string>() != "ss_match");
-        EXPECT_TRUE(c["action"].get<std::string>() != "race");
-    }
-
-    // 2) Turn 20 with allow_optional_race=false must exclude "race" from candidates
-    t1_req["state"]["turn"] = 20;
-    t1_req["state"]["scenario_extra"]["ss_persons_count"] = 0;
-    t1_req["state"]["scenario_extra"]["is_sss"] = false;
     const HttpResponse t20_resp = server.handle_http_request(
-        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, t1_req.dump()});
+        {"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, t20_req.dump()});
     EXPECT_EQ(t20_resp.status_code, 200);
     const auto t20_j = nlohmann::json::parse(t20_resp.body);
     for (const auto& c : t20_j["candidates"]) {
         EXPECT_TRUE(c["action"].get<std::string>() != "race");
     }
 
-    // 3) CRN event evaluation at low energy (35/100) must value +25 energy positively over neutral/no-op
-    nlohmann::json ev_req = t1_req;
+    // 4) CRN event evaluation at low energy (35/100) must value +25 energy positively over neutral/no-op
+    nlohmann::json ev_req = t20_req;
     ev_req["state"]["energy"] = 35;
     ev_req["state"]["mood"] = 5;
     ev_req["search_config"] = {{"time_budget_ms", 0}, {"max_simulations", 128}, {"num_threads", 2}};
@@ -3295,7 +3149,6 @@ UMA_TEST(PlanAFanEstimationFromSentinel) {
 UMA_TEST(ModeARatingFeatureCanonicalization) {
     const auto& db = get_db();
     const std::array<int, 6> uaf_deck = {30161, 30186, 30183, 30187, 30172, 30188};
-    const std::array<int, 6> larc_deck = {30161, 30134, 30152, 30147, 30160, 30107};
     const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
 
     const GoalConfig rating_default;
@@ -3324,28 +3177,6 @@ UMA_TEST(ModeARatingFeatureCanonicalization) {
         EXPECT_TRUE(uaf_encode_tokens(s, e, rating_default, db, tok_def));
         EXPECT_TRUE(uaf_encode_tokens(s, e, rating_perturbed, db, tok_pert));
         EXPECT_TRUE(uaf_encode_tokens(s, e, custom_perturbed, db, tok_cust));
-        EXPECT_EQ(std::memcmp(tok_def.data(), tok_pert.data(), tok_def.size() * sizeof(float)), 0);
-        EXPECT_NE(std::memcmp(tok_def.data(), tok_cust.data(), tok_def.size() * sizeof(float)), 0);
-        EXPECT_NEAR(tok_cust[15], 1.0f, 1e-6);
-        EXPECT_NEAR(tok_cust[16], 1650.0f / 2000.0f, 1e-6);
-        EXPECT_NEAR(tok_cust[31], 0.9f, 1e-6);
-    }
-
-    // L'Arc
-    {
-        BaseState s;
-        LarcExtraState e;
-        Rng rng(202643ULL);
-        EXPECT_TRUE(init_larc_game(s, e, db, rng, 100101, 3, larc_deck, lbs));
-        s.turn = 25;
-        LarcScenario::calculate_training(s, e, db);
-
-        std::array<float, kLarcInputFloats> tok_def{};
-        std::array<float, kLarcInputFloats> tok_pert{};
-        std::array<float, kLarcInputFloats> tok_cust{};
-        EXPECT_TRUE(larc_encode_tokens(s, e, rating_default, db, tok_def));
-        EXPECT_TRUE(larc_encode_tokens(s, e, rating_perturbed, db, tok_pert));
-        EXPECT_TRUE(larc_encode_tokens(s, e, custom_perturbed, db, tok_cust));
         EXPECT_EQ(std::memcmp(tok_def.data(), tok_pert.data(), tok_def.size() * sizeof(float)), 0);
         EXPECT_NE(std::memcmp(tok_def.data(), tok_cust.data(), tok_def.size() * sizeof(float)), 0);
         EXPECT_NEAR(tok_cust[15], 1.0f, 1e-6);
@@ -3604,14 +3435,11 @@ nlohmann::json serialize_search_result_for_check(const SearchResult& sr) {
 // 45. V014EndgameLeafTerminalRollout
 UMA_TEST(V014EndgameLeafTerminalRollout) {
     using UafMcts = StochasticMcts<UafScenario>;
-    using LarcMcts = StochasticMcts<LarcScenario>;
     EXPECT_EQ(UafMcts::kTerminalRolloutRemTurns, 3);
-    EXPECT_EQ(LarcMcts::kTerminalRolloutRemTurns, 3);
 
     const auto& db = get_db();
     const GoalConfig goal;
     const std::array<int, 6> uaf_deck = {30161, 30186, 30183, 30187, 30172, 30188};
-    const std::array<int, 6> larc_deck = {30161, 30134, 30152, 30147, 30160, 30107};
     const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
 
     // 1) UAF evaluate_leaf turn boundary: T72 (rem 6) -> NN, T74 (rem 4) -> NN, T76 (rem 2) -> rollout
@@ -3654,33 +3482,7 @@ UMA_TEST(V014EndgameLeafTerminalRollout) {
         EXPECT_TRUE(std::isfinite(r76.score));
     }
 
-    // 2) L'Arc evaluate_leaf turn boundary (total_turns=67): T63 (rem 4) -> NN, T65 (rem 2) -> rollout
-    {
-        BaseState s;
-        LarcExtraState e;
-        Rng rng(20264502ULL);
-        EXPECT_TRUE(init_larc_game(s, e, db, rng, 100101, 3, larc_deck, lbs));
-        s.mandatory_race_mask = {0, 0};
-        s.is_mandatory_race_turn = false;
-        s.energy = 80;
-        ConfigurableMockEvaluator eval;
-        LarcMcts::WorkerContext wc(54321ULL);
-
-        s.turn = 63;  // rem = 4
-        LarcScenario::calculate_training(s, e, db);
-        const RolloutResult r63 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
-        EXPECT_EQ(eval.batch_calls.load(), 1);
-        EXPECT_GT(r63.residual_var, 0.0);
-
-        s.turn = 65;  // rem = 2
-        LarcScenario::calculate_training(s, e, db);
-        const RolloutResult r65 = wc.evaluate_leaf(s, e, goal, db, rng, &eval);
-        EXPECT_EQ(eval.batch_calls.load(), 1);
-        EXPECT_NEAR(r65.residual_var, 0.0, 1e-12);
-        EXPECT_TRUE(std::isfinite(r65.score));
-    }
-
-    // 3) Re-visited T76 leaf from T74 root: zero NN calls & zero re-expansion in BOTH
+    // 2) Re-visited T76 leaf from T74 root: zero NN calls & zero re-expansion in BOTH
     //    simulate_with_action (batch=1) and collect_root_batch_nn (batch>1)
     {
         BaseState s;

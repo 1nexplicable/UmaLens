@@ -500,7 +500,7 @@ class ManualCorrectionTab(QWidget):
         root.setSpacing(theme.SPACE_SM)
 
         # Prominent top controls for friend card state (prevents Ryoka stage=0 mis-recommendations)
-        friend_hdr = QLabel("友人状态（防凉花/佐岳误判）")
+        friend_hdr = QLabel("友人状态（防凉花误判）")
         friend_hdr.setObjectName("sectionLabel")
         root.addWidget(friend_hdr)
 
@@ -602,38 +602,6 @@ class ManualCorrectionTab(QWidget):
         custom_row.addWidget(self.custom_status_edit, 1)
         root.addLayout(custom_row)
 
-        # L'Arc scenario-specific quick overrides (shown only when scenario == "larc")
-        self.larc_section = QWidget()
-        larc_lay = QVBoxLayout(self.larc_section)
-        larc_lay.setContentsMargins(0, 0, 0, 0)
-        larc_lay.setSpacing(theme.SPACE_SM)
-
-        larc_hdr = QLabel("凯旋门专属状态 (期待度 / 适性Pt / SS)")
-        larc_hdr.setObjectName("sectionLabel")
-        larc_lay.addWidget(larc_hdr)
-
-        larc_grid = QGridLayout()
-        larc_grid.setSpacing(6)
-        self.larc_exp_spin = _compact_dspin(0.0, 250.0, 5.0, 1, 0.0)
-        self.larc_exp_spin.setSuffix("%")
-        self.larc_apt_spin = _compact_spin(0, 9999, 0)
-        self.larc_ss_spin = _compact_spin(0, 5, 0)
-        self.larc_sss_cb = QCheckBox("SSS 对决")
-        self.larc_abroad_cb = QCheckBox("海外远征")
-
-        larc_grid.addWidget(QLabel("期待度"), 0, 0)
-        larc_grid.addWidget(self.larc_exp_spin, 0, 1)
-        larc_grid.addWidget(QLabel("适性Pt"), 0, 2)
-        larc_grid.addWidget(self.larc_apt_spin, 0, 3)
-        larc_grid.addWidget(QLabel("SS人数"), 1, 0)
-        larc_grid.addWidget(self.larc_ss_spin, 1, 1)
-        larc_grid.addWidget(self.larc_sss_cb, 1, 2)
-        larc_grid.addWidget(self.larc_abroad_cb, 1, 3)
-        larc_grid.setColumnStretch(1, 1)
-        larc_grid.setColumnStretch(3, 1)
-        larc_lay.addLayout(larc_grid)
-        root.addWidget(self.larc_section)
-
         self.apply_btn = QPushButton("应用纠偏并重算")
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self._emit_apply)
@@ -641,8 +609,8 @@ class ManualCorrectionTab(QWidget):
         root.addStretch(1)
 
     def set_scenario(self, scenario: str) -> None:
-        """Show scenario-specific controls only when relevant to the active scenario."""
-        self.larc_section.setVisible(str(scenario or "").lower() == "larc")
+        """Hook for scenario-specific manual override controls."""
+        _ = scenario
 
     def _on_friend_controls_changed(self) -> None:
         if self._loading_state:
@@ -695,13 +663,6 @@ class ManualCorrectionTab(QWidget):
                 cb.setChecked(key in active_set)
             extras = [s for s in state.statuses if s not in known_keys]
             self.custom_status_edit.setText(", ".join(extras))
-
-            le = state.larc_extra or {}
-            self.larc_exp_spin.setValue(float(le.get("expectation_pct", 0.0)))
-            self.larc_apt_spin.setValue(int(le.get("aptitude_pt", 0)))
-            self.larc_ss_spin.setValue(max(0, min(5, int(le.get("ss_persons_count", 0)))))
-            self.larc_sss_cb.setChecked(bool(le.get("is_sss", False)))
-            self.larc_abroad_cb.setChecked(bool(le.get("is_abroad", False)))
         finally:
             self._loading_state = False
 
@@ -731,13 +692,6 @@ class ManualCorrectionTab(QWidget):
             "friend_outing_unlocked": f_stage >= 2,
             "facility_levels": [int(f.value()) for f in self.facility_spins],
             "statuses": statuses,
-            "larc_extra": {
-                "expectation_pct": round(float(self.larc_exp_spin.value()), 1),
-                "aptitude_pt": int(self.larc_apt_spin.value()),
-                "ss_persons_count": int(self.larc_ss_spin.value()),
-                "is_sss": bool(self.larc_sss_cb.isChecked()),
-                "is_abroad": bool(self.larc_abroad_cb.isChecked()),
-            },
         }
 
 
@@ -1590,18 +1544,17 @@ class DeviceAndEngineTab(QWidget):
             return "+".join(parts) if parts else "未加载"
 
         uaf_str = _fmt_pair(bool(models.get("uaf_high_ready")), bool(models.get("uaf_balanced_ready")))
-        larc_str = _fmt_pair(bool(models.get("larc_high_ready")), bool(models.get("larc_balanced_ready")))
         lines = [
             f"地址: {status_res.base_url} · 协议 v{h.get('protocol_version', '?')}",
             f"档位: {h.get('active_profile')} · 线程: {h.get('worker_threads')}/{h.get('hardware_threads')} · 硬件: {gpu} ({vram}MB)",
-            f"后端: {h.get('onnx_backend', 'none')} | UAF={uaf_str} · L'Arc={larc_str}",
+            f"后端: {h.get('onnx_backend', 'none')} | UAF={uaf_str}",
         ]
         detail = "\n".join(lines)
         self.diag_label.setText(detail)
         prof = str(h.get("active_profile") or "auto")
         backend = str(h.get("onnx_backend") or "")
         hw_short = gpu.replace("NVIDIA GeForce ", "") if "DirectML" in backend else "CPU"
-        model_brief = f"UAF:{uaf_str} / L'Arc:{larc_str}"
+        model_brief = f"UAF:{uaf_str}"
         self.engine_summary_label.setText(f"推理引擎：运行正常（{prof} · {hw_short} · {model_brief}）")
         self.engine_summary_label.setToolTip(detail)
 

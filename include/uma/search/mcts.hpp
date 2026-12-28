@@ -7,7 +7,6 @@
 #include "uma/core/state.hpp"
 #include "uma/core/types.hpp"
 #include "uma/nn/evaluator.hpp"
-#include "uma/nn/larc_features.hpp"
 #include "uma/nn/uaf_features.hpp"
 #include "uma/search/heuristic.hpp"
 
@@ -115,24 +114,6 @@ struct ScenarioNnTraits<UafScenario> {
     static double score_scale(const GoalConfig& goal) noexcept { return uaf_score_scale(goal); }
     static double denormalize_score(double v, const GoalConfig& goal) noexcept {
         return uaf_denormalize_score(v, goal);
-    }
-};
-
-template <>
-struct ScenarioNnTraits<LarcScenario> {
-    static constexpr bool supported = true;
-    static int action_to_policy_index(Action a) noexcept { return larc_action_to_policy_index(a); }
-    static bool encode_tokens(
-        const BaseState& s,
-        const LarcExtraState& extra,
-        const GoalConfig& goal,
-        const GameDatabase& db,
-        std::span<float> out) noexcept {
-        return larc_encode_tokens(s, extra, goal, db, out);
-    }
-    static double score_scale(const GoalConfig& goal) noexcept { return larc_score_scale(goal); }
-    static double denormalize_score(double v, const GoalConfig& goal) noexcept {
-        return larc_denormalize_score(v, goal);
     }
 };
 

@@ -687,59 +687,62 @@ def test_worker_submission_entry_points_and_cancel_forwarding(
         qt_app.processEvents()
 
 
-def test_larc_client_actions_tracker_and_ui(qt_app: QApplication, tmp_path: Path) -> None:
-    assert format_action_cn("ss_match") == "SS 对决"
+def test_legacy_larc_session_and_presets_migrate_to_uaf(qt_app: QApplication, tmp_path: Path) -> None:
     assert format_action_cn("outing_normal") == "普通外出"
-    assert format_action_cn("larc_buy50p_train_speed") == "买+50% · 速度训练"
-    assert format_action_cn("larc_buy50p_buypt10_train_power") == "买+50%+Pt+10 · 力量训练"
-    assert format_action_cn("larc_buyvital20_train_guts") == "买体耗-20% · 根性训练"
-
-    tracker = StateTracker(scenario="larc")
-    assert tracker.state.scenario == "larc"
-    assert any(slot.card_id == 30160 for slot in tracker.state.deck)
-    tracker.override_turn(38)
-    tracker.override_larc_extra(
-        {
-            "expectation_pct": 85.5,
-            "aptitude_pt": 420,
-            "ss_persons_count": 5,
-            "is_sss": True,
-        }
-    )
-    payload = tracker.build_turn_request(goal={"mode": "rating"})
-    assert payload["scenario"] == "larc"
-    extra = payload["state"]["scenario_extra"]
-    assert extra["expectation_pct"] == pytest.approx(85.5)
-    assert extra["aptitude_pt"] == 420
-    assert extra["ss_persons_count"] == 5
-    assert extra["is_sss"] is True
-    assert extra["is_abroad"] is True
 
     store = _make_store(tmp_path)
+    store.session_path.write_text(
+        json.dumps(
+            {
+                "scenario": "larc",
+                "model_high": "models/larc_standard_fp16.onnx",
+                "model_balanced": "C:/old/larc_standard_int8.onnx",
+                "larc_model_high": "models/larc_standard_fp16.onnx",
+                "uma_id": 100601,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store.presets_path.write_text(
+        json.dumps(
+            {
+                "presets": {
+                    "旧凯旋门预设": {
+                        "name": "旧凯旋门预设",
+                        "scenario": "larc",
+                        "uma_id": 100601,
+                        "uma_stars": 3,
+                        "cards": [{"card_id": 30161, "lb": 4}],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    presets = store.load_presets()
+    assert presets["旧凯旋门预设"].scenario == "uaf"
+
     win = UmaOverlayWindow(
         config_store=store,
         auto_start_engine=False,
         auto_discover_devices=False,
     )
     try:
-        idx = win.scenario_combo.findData("larc")
-        assert idx >= 0
-        win.scenario_combo.setCurrentIndex(idx)
-        qt_app.processEvents()
-        assert win.tracker.state.scenario == "larc"
-
-        mt = win.drawer.manual_tab
-        mt.larc_exp_spin.setValue(62.5)
-        mt.larc_apt_spin.setValue(310)
-        mt.larc_ss_spin.setValue(4)
-        mt.larc_sss_cb.setChecked(True)
-        mt.larc_abroad_cb.setChecked(True)
-        ov = mt.collect_overrides()
-        assert ov["larc_extra"]["expectation_pct"] == pytest.approx(62.5)
-        assert ov["larc_extra"]["aptitude_pt"] == 310
-        assert ov["larc_extra"]["ss_persons_count"] == 4
-        assert ov["larc_extra"]["is_sss"] is True
-        assert ov["larc_extra"]["is_abroad"] is True
+        assert win.scenario_combo.findData("larc") == -1
+        assert win.scenario_combo.findData("uaf") == 0
+        assert win.session_cfg.scenario == "uaf"
+        assert win.session_cfg.model_high == ""
+        assert win.session_cfg.model_balanced == ""
+        assert win.tracker.state.scenario == "uaf"
+        assert "迁移至 UAF" in win.notice_banner.text()
+        assert not hasattr(win.drawer.manual_tab, "larc_section")
+        # Persisted config was migrated so a second load emits no duplicate notices
+        cfg_reloaded = store.load_session_config()
+        assert cfg_reloaded.scenario == "uaf"
+        assert store.last_migration_notices == []
     finally:
         win.close()
         qt_app.processEvents()
@@ -1073,12 +1076,10 @@ def test_default_models_auto_loaded_on_fresh_launch_and_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fresh launch and restart must auto-discover default UAF and L'Arc ONNX weights."""
+    """Fresh launch and restart must auto-discover default UAF ONNX weights only (never L'Arc)."""
     fake_models = {
         ("uaf", "high"): tmp_path / "uaf_standard_fp16.onnx",
         ("uaf", "balanced"): tmp_path / "uaf_standard_int8.onnx",
-        ("larc", "high"): tmp_path / "larc_standard_fp16.onnx",
-        ("larc", "balanced"): tmp_path / "larc_standard_int8.onnx",
     }
     for p in fake_models.values():
         p.write_bytes(b"onnx")
@@ -1093,7 +1094,7 @@ def test_default_models_auto_loaded_on_fresh_launch_and_restart(
     args = parser.parse_args(
         [
             "--scenario",
-            "larc",
+            "uaf",
             "--engine",
             str(tmp_path / "missing_engine.exe"),
             "--no-device-scan",
@@ -1106,16 +1107,16 @@ def test_default_models_auto_loaded_on_fresh_launch_and_restart(
         assert mgr.scenario == "uaf"
         assert mgr.model_high == fake_models[("uaf", "high")]
         assert mgr.model_balanced == fake_models[("uaf", "balanced")]
-        assert mgr.larc_model_high == fake_models[("larc", "high")]
-        assert mgr.larc_model_balanced == fake_models[("larc", "balanced")]
+        assert not hasattr(mgr, "larc_model_high")
+        assert not hasattr(mgr, "larc_model_balanced")
 
         cmd = mgr.build_command(tmp_path / "uma_engine.exe", 18765)
         assert "--model-high" in cmd and str(fake_models[("uaf", "high")]) in cmd
         assert "--model-balanced" in cmd and str(fake_models[("uaf", "balanced")]) in cmd
-        assert "--larc-model-high" in cmd and str(fake_models[("larc", "high")]) in cmd
-        assert "--larc-model-balanced" in cmd and str(fake_models[("larc", "balanced")]) in cmd
+        assert "--larc-model-high" not in cmd
+        assert "--larc-model-balanced" not in cmd
 
-        # Restart with blank custom model fields in UAF mode must still auto-load both scenarios
+        # Restart with blank custom model fields in UAF mode must still auto-load UAF models
         idx_uaf = win.scenario_combo.findData("uaf")
         win.scenario_combo.setCurrentIndex(idx_uaf)
         settings = win.drawer.settings_tab.collect_settings()
@@ -1126,8 +1127,6 @@ def test_default_models_auto_loaded_on_fresh_launch_and_restart(
         assert mgr2 is not None
         assert mgr2.model_high == fake_models[("uaf", "high")]
         assert mgr2.model_balanced == fake_models[("uaf", "balanced")]
-        assert mgr2.larc_model_high == fake_models[("larc", "high")]
-        assert mgr2.larc_model_balanced == fake_models[("larc", "balanced")]
     finally:
         win.close()
         qt_app.processEvents()
