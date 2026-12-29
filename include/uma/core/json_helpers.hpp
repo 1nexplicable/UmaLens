@@ -62,6 +62,14 @@ inline SearchConfig parse_search_config_from_json(const nlohmann::json& req) {
     cfg.max_depth = std::max(1, sc.value("max_depth", cfg.max_depth));
     cfg.nn_leaf_batch_size = std::clamp(sc.value("nn_leaf_batch_size", 8), 1, 64);
     cfg.risk_lambda = sc.value("risk_lambda", 0.0);
+    cfg.use_afterstate = 0u;
+    if (sc.contains("use_afterstate")) {
+        if (sc["use_afterstate"].is_boolean()) {
+            cfg.use_afterstate = sc["use_afterstate"].get<bool>() ? 1u : 0u;
+        } else if (sc["use_afterstate"].is_number_integer()) {
+            cfg.use_afterstate = (sc["use_afterstate"].get<int>() != 0) ? 1u : 0u;
+        }
+    }
     cfg.seed = sc.value("seed", 42ULL);
     return cfg;
 }

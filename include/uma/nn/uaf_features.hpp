@@ -21,6 +21,7 @@ inline constexpr int kUafPolicySize = 54;  // 0..49 = xt*5 + train, 50=rest, 51=
 int uaf_action_to_policy_index(Action a) noexcept;
 
 // Encodes 13x48 = 624 float entity tokens (Tokens 0..11: v1-exact layout; Token 12: v2 meta/planning features).
+// When is_afterstate is true, directly omits all post-deal slots matching uaf_apply_afterstate_mask (§7.4).
 // Writes exactly kUafInputFloats floats; returns true on success.
 bool uaf_encode_tokens(
     const BaseState& s,
@@ -29,6 +30,10 @@ bool uaf_encode_tokens(
     const GameDatabase& db,
     std::span<float> out_tokens,
     bool is_afterstate = false) noexcept;
+
+// Applies the frozen §7.4 afterstate mask in place on a 13x48 = 624 float token buffer
+// (zeroes all deal/color-dependent slots and sets Token 12[0] = 1.0f).
+void uaf_apply_afterstate_mask(std::span<float> tokens) noexcept;
 
 // Encodes 54-byte binary legal action mask (1 = legal, 0 = illegal).
 bool uaf_encode_legal_mask(

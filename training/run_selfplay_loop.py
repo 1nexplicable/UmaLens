@@ -145,7 +145,13 @@ def build_train_cmd(
         "--preload", args.preload,
     ]
     if args.afterstate:
-        cmd.extend(["--afterstate", "--afterstate-value-weight", str(args.afterstate_value_weight)])
+        cmd.extend(
+            [
+                "--afterstate",
+                "--afterstate-value-weight", str(args.afterstate_value_weight),
+                "--afterstate-huber-beta", str(args.afterstate_huber_beta),
+            ]
+        )
     if cur_ckpt and os.path.isfile(cur_ckpt):
         cmd.extend(["--init-ckpt", cur_ckpt])
     return cmd
@@ -227,6 +233,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--npc-missing-prob", type=float, default=-1.0)
     ap.add_argument("--afterstate", action="store_true", help="M2 hook: forward --afterstate to training")
     ap.add_argument("--afterstate-value-weight", type=float, default=0.5, help="M2 hook: afterstate value loss weight")
+    ap.add_argument("--afterstate-huber-beta", type=float, default=-1.0, help="M2 hook: afterstate Huber beta (<0 inherits)")
     ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "off"), default="bf16")
     ap.add_argument("--preload", choices=("auto", "gpu", "cpu"), default="gpu")
     ap.add_argument("--compare-games", type=int, default=30)
@@ -316,6 +323,7 @@ def main() -> None:
             "npc_missing_prob": args.npc_missing_prob,
             "afterstate": bool(args.afterstate),
             "afterstate_value_weight": float(args.afterstate_value_weight),
+            "afterstate_huber_beta": float(args.afterstate_huber_beta),
             "eval_manifest": args.eval_manifest,
             "baseline_model": args.baseline_model,
             "selfplay": sp_stats,

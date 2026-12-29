@@ -401,6 +401,38 @@ try:
     import torch
     from torch.utils.data import Dataset
 
+    def apply_afterstate_mask(tokens: torch.Tensor) -> torch.Tensor:
+        """Apply exact V020_ARCHITECTURE §7.4 afterstate mask (non-mutating clone).
+
+        Accepts ``[B, 13, 48]`` or ``[13, 48]`` floating-point tensors and always
+        returns a cloned tensor with deal/color-dependent slots zeroed and
+        ``Token12[0] = 1.0``. Raises ``ValueError`` on invalid shape or dtype.
+        """
+        if not torch.is_floating_point(tokens):
+            raise ValueError(f"apply_afterstate_mask expects floating-point tensor, got dtype={tokens.dtype}")
+        if tokens.dim() not in (2, 3) or tokens.shape[-2] != V2_NUM_TOKENS or tokens.shape[-1] != TOKEN_DIM:
+            raise ValueError(
+                f"apply_afterstate_mask expects shape (13, 48) or (B, 13, 48), got {tuple(tokens.shape)}"
+            )
+
+        out = tokens.clone()
+        view = out.unsqueeze(0) if out.dim() == 2 else out
+
+        # Token 0 (Global + Goal): keep all 48 slots (incl. tok[6] aux Pt base, tok[36..42], tok[47]).
+        # Tokens 1..6 (6 Support Cards): zero tok[24] (is_hint), tok[25:30] (card_pos), tok[47] (is_card_shining).
+        view[:, 1:7, 24:30] = 0.0
+        view[:, 1:7, 47] = 0.0
+        # Tokens 7..11 (5 Training Facilities):
+        # zero tok[0:3], tok[6:18], tok[25:28], tok[38:48];
+        # keep tok[3:6], tok[18:25], tok[28:32] (incl. tok[28] raw_stat/2000 aux base), tok[32:38].
+        view[:, 7:12, 0:3] = 0.0
+        view[:, 7:12, 6:18] = 0.0
+        view[:, 7:12, 25:28] = 0.0
+        view[:, 7:12, 38:48] = 0.0
+        # Token 12 (Meta + Planning): keep tok[1:48] (incl. tok[47] best_opt_race_tier), set tok[0] = 1.0.
+        view[:, 12, 0] = 1.0
+        return out
+
     def compute_aux_target(
         tokens: torch.Tensor,
         final_stats: torch.Tensor,
@@ -652,6 +684,7 @@ try:
                     )
 
 except ImportError:  # pragma: no cover
+    apply_afterstate_mask = None  # type: ignore[assignment]
     compute_aux_target = None  # type: ignore[assignment]
     UafTorchDataset = None  # type: ignore[misc,assignment]
     UafTensorBatcher = None  # type: ignore[misc,assignment]

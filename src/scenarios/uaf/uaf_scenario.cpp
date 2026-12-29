@@ -55,7 +55,7 @@ void uaf_check_new_heat_buffs(UafExtraState& extra, const UafScenarioData& uaf) 
 void uaf_distribute_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& rng) noexcept {
     Rng card_rng = rng.split();
     Rng color_rng = rng.split();
-    uaf_check_ryoka_unique(s, extra, db);
+    uaf_refresh_persistent_derived(s, extra, db);
     const bool yellow_active = extra.heat_buff_charges[UAF_YELLOW] > 0;
     distribute_cards(s, db, card_rng, !yellow_active);
 
@@ -340,7 +340,7 @@ void resolve_turn_events(BaseState& s, UafExtraState& extra, const GameDatabase&
     }
 }
 
-void advance_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& event_rng, Rng& dist_rng) noexcept {
+void advance_turn_to_afterstate(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rng& event_rng) noexcept {
     while (s.turn < s.total_turns) {
         resolve_turn_events(s, extra, db, event_rng);
         s.turn++;
@@ -353,10 +353,7 @@ void advance_turn(BaseState& s, UafExtraState& extra, const GameDatabase& db, Rn
             break;
         }
     }
-
-    if (!UafScenario::is_terminal(s, extra)) {
-        uaf_distribute_turn(s, extra, db, dist_rng);
-    }
+    uaf_refresh_persistent_derived(s, extra, db);
 }
 
 // Heuristic scoring helpers for UAF
@@ -1252,6 +1249,36 @@ void uaf_check_ryoka_unique(BaseState& s, UafExtraState& extra, const GameDataba
     }
 }
 
+void uaf_refresh_persistent_derived(BaseState& s, UafExtraState& extra, const GameDatabase& db) noexcept {
+    uaf_check_ryoka_unique(s, extra, db);
+
+    const UafScenarioData& uaf = db.uaf;
+    const int comp_done = uaf_competition_finished_num(s, uaf);
+    extra.scenario_training_bonus = 0;
+    extra.have_lose = false;
+    for (int col = 0; col < 3; ++col) {
+        extra.have_lose_color[col] = false;
+        int lv_total = 0;
+        for (int t = 0; t < 5; ++t) lv_total += extra.sport_levels[col][t];
+
+        int wins = 0;
+        for (int comp = 0; comp < comp_done; ++comp) {
+            for (int t = 0; t < 5; ++t) {
+                if (extra.has_won(comp, col, t)) {
+                    wins++;
+                } else {
+                    extra.have_lose = true;
+                    extra.have_lose_color[col] = true;
+                }
+            }
+        }
+        extra.color_level_total[col] = static_cast<int16_t>(lv_total);
+        extra.color_win_count[col] = static_cast<int8_t>(wins);
+        extra.scenario_training_bonus = static_cast<int16_t>(
+            extra.scenario_training_bonus + uaf.win_num_training_bonus[std::clamp(wins, 0, 25)]);
+    }
+}
+
 void UafScenario::init_extra(BaseState& s, ExtraState& extra, const GameDatabase& db, Rng& rng) noexcept {
     extra = ExtraState{};
     for (auto& row : extra.sport_levels) row.fill(1);
@@ -1339,30 +1366,7 @@ void UafScenario::calculate_training(BaseState& s, ExtraState& extra, const Game
     const CoreConstants& c = db.constants;
     const UafScenarioData& uaf = db.uaf;
 
-    const int comp_done = uaf_competition_finished_num(s, uaf);
-    extra.scenario_training_bonus = 0;
-    extra.have_lose = false;
-    for (int col = 0; col < 3; ++col) {
-        extra.have_lose_color[col] = false;
-        int lv_total = 0;
-        for (int t = 0; t < 5; ++t) lv_total += extra.sport_levels[col][t];
-
-        int wins = 0;
-        for (int comp = 0; comp < comp_done; ++comp) {
-            for (int t = 0; t < 5; ++t) {
-                if (extra.has_won(comp, col, t)) {
-                    wins++;
-                } else {
-                    extra.have_lose = true;
-                    extra.have_lose_color[col] = true;
-                }
-            }
-        }
-        extra.color_level_total[col] = static_cast<int16_t>(lv_total);
-        extra.color_win_count[col] = static_cast<int8_t>(wins);
-        extra.scenario_training_bonus = static_cast<int16_t>(
-            extra.scenario_training_bonus + uaf.win_num_training_bonus[std::clamp(wins, 0, 25)]);
-    }
+    uaf_refresh_persistent_derived(s, extra, db);
 
     std::array<int, 5> card_num_by_t = {0, 0, 0, 0, 0};
     std::array<bool, 6> shining_by_pid = {false, false, false, false, false, false};
@@ -1524,16 +1528,16 @@ void UafScenario::calculate_training(BaseState& s, ExtraState& extra, const Game
     }
 }
 
-void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const GameDatabase& db, Rng& rng) noexcept {
+void UafScenario::step_to_afterstate(
+    BaseState& s,
+    ExtraState& extra,
+    Action action,
+    const GameDatabase& db,
+    Rng& action_rng,
+    Rng& event_rng) noexcept {
     if (is_terminal(s, extra)) return;
     const CoreConstants& c = db.constants;
     const UafScenarioData& uaf = db.uaf;
-
-    // Decouple RNG streams for Common Random Numbers (CRN): action randomness,
-    // turn events, and next-turn distribution draw from independent sub-streams.
-    Rng action_rng = rng.split();
-    Rng event_rng = rng.split();
-    Rng dist_rng = rng.split();
 
     if (action.is_training()) {
         const int t = static_cast<int>(action.kind);
@@ -1674,7 +1678,28 @@ void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const Gam
         extra.last_turn_not_train = true;
     }
 
-    advance_turn(s, extra, db, event_rng, dist_rng);
+    advance_turn_to_afterstate(s, extra, db, event_rng);
+}
+
+void UafScenario::distribute_from_afterstate(
+    BaseState& s,
+    ExtraState& extra,
+    const GameDatabase& db,
+    Rng& dist_rng) noexcept {
+    if (!is_terminal(s, extra)) {
+        uaf_distribute_turn(s, extra, db, dist_rng);
+    }
+}
+
+void UafScenario::step(BaseState& s, ExtraState& extra, Action action, const GameDatabase& db, Rng& rng) noexcept {
+    if (is_terminal(s, extra)) return;
+    // Decouple RNG streams for Common Random Numbers (CRN): action randomness,
+    // turn events, and next-turn distribution draw from independent sub-streams.
+    Rng action_rng = rng.split();
+    Rng event_rng = rng.split();
+    Rng dist_rng = rng.split();
+    step_to_afterstate(s, extra, action, db, action_rng, event_rng);
+    distribute_from_afterstate(s, extra, db, dist_rng);
 }
 
 bool UafScenario::is_terminal(const BaseState& s, const ExtraState& extra) noexcept {

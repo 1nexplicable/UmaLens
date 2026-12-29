@@ -1,4 +1,4 @@
-"""AlphaZero multi-head PyTorch training loop for UafStandardNet (v1 compat + v2 M1)."""
+"""AlphaZero multi-head PyTorch training loop for UafStandardNet (v1 compat + v2 M1/M2)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ try:
         UafSelfplayShardReader,
         UafTensorBatcher,
         V2_NUM_TOKENS,
+        apply_afterstate_mask,
         compute_aux_target,
         resolve_aux_mode,
         split_indices_by_game,
@@ -25,6 +26,7 @@ except ImportError:
         UafSelfplayShardReader,
         UafTensorBatcher,
         V2_NUM_TOKENS,
+        apply_afterstate_mask,
         compute_aux_target,
         resolve_aux_mode,
         split_indices_by_game,
@@ -196,18 +198,34 @@ def run_epoch(
     npc_missing_prob: float = 0.0,
     force_npc_mask: bool = False,
     aug_generator: torch.Generator | None = None,
+    has_afterstate: bool = False,
+    afterstate_value_weight: float = 0.5,
+    afterstate_huber_beta: float = -1.0,
 ) -> Dict[str, float]:
     is_train = optimizer is not None
     model.train(is_train)
     resolved_aux = str(aux_mode).lower()
     if resolved_aux not in ("residual", "absolute"):
         raise ValueError(f"Unsupported aux_mode {aux_mode!r}; expected 'residual' or 'absolute'.")
+    use_afterstate = bool(has_afterstate)
+    w_after = float(afterstate_value_weight)
+    if use_afterstate and not (0.0 < w_after < 1.0):
+        raise ValueError(f"afterstate_value_weight must be strictly in (0, 1), got {afterstate_value_weight}")
+    eff_after_beta = (
+        float(value_huber_beta) if float(afterstate_huber_beta) < 0.0 else float(afterstate_huber_beta)
+    )
+    if use_afterstate and eff_after_beta <= 0.0:
+        raise ValueError(f"afterstate_huber_beta must be > 0 (or < 0 to inherit value_huber_beta), got {afterstate_huber_beta}")
 
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     total_pol = torch.zeros((), device=device, dtype=torch.float32)
     total_kl = torch.zeros((), device=device, dtype=torch.float32)
     total_val = torch.zeros((), device=device, dtype=torch.float32)
+    total_val_dec = torch.zeros((), device=device, dtype=torch.float32)
+    total_val_after = torch.zeros((), device=device, dtype=torch.float32)
     total_val_mae = torch.zeros((), device=device, dtype=torch.float32)
+    total_val_after_mae = torch.zeros((), device=device, dtype=torch.float32)
+    total_after_minus_dec = torch.zeros((), device=device, dtype=torch.float32)
     total_aux = torch.zeros((), device=device, dtype=torch.float32)
     n_batches = 0
 
@@ -241,26 +259,57 @@ def run_epoch(
 
             # Online NPC missingness augmentation ONLY on a cloned copy (never mutates batcher buffers).
             if (is_train and npc_missing_prob > 0.0) or force_npc_mask:
-                tokens_in = apply_npc_missingness_aug(
+                tokens_dec = apply_npc_missingness_aug(
                     tokens,
                     npc_missing_prob if is_train else 0.0,
                     generator=aug_generator,
                     force_mask=force_npc_mask,
                 )
             else:
-                tokens_in = tokens
+                tokens_dec = tokens
+
+            bsz = int(tokens_dec.shape[0])
+            if use_afterstate:
+                tokens_after = apply_afterstate_mask(tokens_dec)
+                tokens_2b = torch.cat([tokens_dec, tokens_after], dim=0)
+            else:
+                tokens_2b = tokens_dec
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                p_logits, v_out, a_out = model(tokens_in)
+                if use_afterstate:
+                    outs_2b = model(tokens_2b)
+                    if len(outs_2b) != 4:
+                        raise ValueError(
+                            f"has_afterstate=True requires a 4-output model, got {len(outs_2b)} outputs."
+                        )
+                    p_logits_2b, v_dec_2b, v_after_2b, a_out_2b = outs_2b
+                    p_logits = p_logits_2b[:bsz]
+                    v_out = v_dec_2b[:bsz]
+                    v_after_out = v_after_2b[bsz:]
+                    a_out_dec = a_out_2b[:bsz]
+                    a_out_after = a_out_2b[bsz:]
+                else:
+                    outs = model(tokens_dec)
+                    if len(outs) != 3:
+                        raise ValueError(
+                            f"has_afterstate=False requires a 3-output model, got {len(outs)} outputs."
+                        )
+                    p_logits, v_out, a_out = outs
+                    v_after_out = None
+                    a_out_dec = a_out
+                    a_out_after = None
+
                 if ref_model is not None:
-                    # §6.2: ref_model receives the exact same augmented tokens_in.
+                    # §6.2: ref_model receives the exact same augmented tokens_dec;
+                    # advantage MUST come strictly from ref_V_dec(tokens_dec), never V_after.
                     with torch.no_grad():
-                        ref_p_logits, ref_v_out, _ = ref_model(tokens_in)
+                        ref_outs = ref_model(tokens_dec)
+                        ref_p_logits, ref_v_out = ref_outs[0], ref_outs[1]
 
             # Compute ALL targets and losses strictly in FP32 outside autocast.
             if final_stats is not None and final_pt is not None:
                 # Always bypass any precomputed batch["aux_target"] when raw final_stats/final_pt are present.
-                aux_target = compute_aux_target(tokens_in, final_stats, final_pt, resolved_aux)
+                aux_target = compute_aux_target(tokens_dec, final_stats, final_pt, resolved_aux)
             elif resolved_aux == "absolute" and "aux_target" in batch:
                 aux_target = batch["aux_target"].to(device, non_blocking=True).float()
             else:
@@ -286,16 +335,41 @@ def run_epoch(
                 l_pol = masked_policy_loss(p_logits.float(), legal_mask, policy_target.float())
                 l_kl = torch.zeros((), device=device, dtype=torch.float32)
 
-            l_val = gaussian_value_loss(
+            rq_f = root_q_target.float() if root_q_target is not None else None
+            l_val_dec = gaussian_value_loss(
                 v_out.float(),
                 value_target.float(),
-                root_q_target=root_q_target.float() if root_q_target is not None else None,
+                root_q_target=rq_f,
                 has_root_q=has_root_q,
                 root_q_alpha=root_q_alpha,
                 huber_beta=value_huber_beta,
             )
-            val_mae = (v_out[:, 0].float() - value_target.float()).abs().mean()
-            l_aux = F.smooth_l1_loss(a_out.float(), aux_target.float(), beta=0.1)
+            val_dec_mae = (v_out[:, 0].float() - value_target.float()).abs().mean()
+            if use_afterstate:
+                assert v_after_out is not None and a_out_after is not None
+                l_val_after = gaussian_value_loss(
+                    v_after_out.float(),
+                    value_target.float(),
+                    root_q_target=rq_f,
+                    has_root_q=has_root_q,
+                    root_q_alpha=root_q_alpha,
+                    huber_beta=eff_after_beta,
+                )
+                l_val = (1.0 - w_after) * l_val_dec + w_after * l_val_after
+                val_after_mae = (v_after_out[:, 0].float() - value_target.float()).abs().mean()
+                after_minus_dec = (v_after_out[:, 0].float() - v_out[:, 0].float()).mean()
+                # §6.2: both dec and after preserve Token7..11[28] & Token0[6], sharing residual target.
+                l_aux = 0.5 * (
+                    F.smooth_l1_loss(a_out_dec.float(), aux_target.float(), beta=0.1)
+                    + F.smooth_l1_loss(a_out_after.float(), aux_target.float(), beta=0.1)
+                )
+            else:
+                l_val_after = torch.zeros((), device=device, dtype=torch.float32)
+                l_val = l_val_dec
+                val_after_mae = torch.zeros((), device=device, dtype=torch.float32)
+                after_minus_dec = torch.zeros((), device=device, dtype=torch.float32)
+                l_aux = F.smooth_l1_loss(a_out_dec.float(), aux_target.float(), beta=0.1)
+
             loss = (
                 l_pol
                 + (float(kl_coef) * l_kl if ref_model is not None else 0.0)
@@ -320,12 +394,16 @@ def run_epoch(
             total_pol += l_pol.detach()
             total_kl += l_kl.detach()
             total_val += l_val.detach()
-            total_val_mae += val_mae.detach()
+            total_val_dec += l_val_dec.detach()
+            total_val_after += l_val_after.detach()
+            total_val_mae += val_dec_mae.detach()
+            total_val_after_mae += val_after_mae.detach()
+            total_after_minus_dec += after_minus_dec.detach()
             total_aux += l_aux.detach()
             n_batches += 1
 
     denom = max(1, n_batches)
-    return {
+    metrics: Dict[str, float] = {
         "loss": float(total_loss.item()) / denom,
         "policy": float(total_pol.item()) / denom,
         "kl": float(total_kl.item()) / denom,
@@ -333,6 +411,13 @@ def run_epoch(
         "val_mae": float(total_val_mae.item()) / denom,
         "aux": float(total_aux.item()) / denom,
     }
+    if use_afterstate:
+        metrics["val_dec"] = float(total_val_dec.item()) / denom
+        metrics["val_after"] = float(total_val_after.item()) / denom
+        metrics["val_dec_mae"] = float(total_val_mae.item()) / denom
+        metrics["val_after_mae"] = float(total_val_after_mae.item()) / denom
+        metrics["after_minus_dec"] = float(total_after_minus_dec.item()) / denom
+    return metrics
 
 
 def _make_adamw(model: torch.nn.Module, lr: float, weight_decay: float, device: torch.device) -> torch.optim.AdamW:
@@ -357,6 +442,19 @@ def main() -> None:
     ap.add_argument("--value-loss-weight", type=float, default=8.0, help="Weight on value head loss")
     ap.add_argument("--root-q-alpha", type=float, default=0.5, help="Blend weight on MCTS root Q target for value mu")
     ap.add_argument("--value-huber-beta", type=float, default=0.10, help="Smooth-L1 beta for value mu")
+    ap.add_argument("--afterstate", action="store_true", help="Enable M2 4-output afterstate_value_head dual-branch training (13 tokens)")
+    ap.add_argument(
+        "--afterstate-value-weight",
+        type=float,
+        default=0.5,
+        help="Blend weight w_after strictly in (0, 1) inside total value_loss_weight",
+    )
+    ap.add_argument(
+        "--afterstate-huber-beta",
+        type=float,
+        default=-1.0,
+        help="Smooth-L1 beta for afterstate value mu (<0 inherits --value-huber-beta)",
+    )
     ap.add_argument("--token-slice", type=int, choices=(0, 12, 13), default=0, help="0=auto from shard, or 12/13")
     ap.add_argument(
         "--aux-mode",
@@ -415,6 +513,20 @@ def main() -> None:
         raise ValueError(f"--npc-missing-prob must be in [0, 1], got {resolved_npc_prob}")
     if num_tokens < V2_NUM_TOKENS and resolved_npc_prob > 0.0:
         raise ValueError("--npc-missing-prob > 0 requires 13-token input (Token12 NPC slots 36..39).")
+    use_afterstate = bool(args.afterstate)
+    w_after = float(args.afterstate_value_weight)
+    eff_after_beta = (
+        float(args.value_huber_beta) if float(args.afterstate_huber_beta) < 0.0 else float(args.afterstate_huber_beta)
+    )
+    if use_afterstate:
+        if num_tokens != V2_NUM_TOKENS:
+            raise ValueError(f"--afterstate requires 13-token input, got num_tokens={num_tokens}.")
+        if not (0.0 < w_after < 1.0):
+            raise ValueError(f"--afterstate-value-weight must be strictly in (0, 1), got {w_after}.")
+        if eff_after_beta <= 0.0:
+            raise ValueError(
+                f"--afterstate-huber-beta must be > 0 (or < 0 to inherit --value-huber-beta), got {args.afterstate_huber_beta}."
+            )
 
     has_root_q_pct = 100.0 * float(reader.has_root_q.mean()) if n > 0 else 0.0
     train_idx, val_idx = split_indices_by_game(reader, val_frac=args.val_frac, seed=args.seed)
@@ -448,7 +560,7 @@ def main() -> None:
     base_model = UafStandardNet(
         value_hidden=args.value_hidden,
         num_tokens=num_tokens,
-        has_afterstate=False,
+        has_afterstate=use_afterstate,
         aux_mode=resolved_aux_mode,
     ).to(device)
     ref_model: torch.nn.Module | None = None
@@ -464,7 +576,7 @@ def main() -> None:
             init_ck,
             target_num_tokens=num_tokens,
             target_aux_mode=resolved_aux_mode,
-            target_has_afterstate=False,
+            target_has_afterstate=use_afterstate,
         )
         sd = init_ck["model"] if isinstance(init_ck, dict) and "model" in init_ck else init_ck
         model_sd = base_model.state_dict()
@@ -522,8 +634,9 @@ def main() -> None:
     residency = "gpu-vram" if train_loader.on_gpu else "cpu-pinned"
     load_s = time.perf_counter() - t_start
     mode_str = f"rl-awr(beta={args.awr_beta},kl={args.kl_coef})" if ref_model is not None else "supervised"
+    after_label = f"True(w={w_after},beta={eff_after_beta})" if use_afterstate else "False"
     print(
-        f"Model UafStandardNet(tokens={num_tokens}, aux={resolved_aux_mode}, after=False, vh={args.value_hidden}) "
+        f"Model UafStandardNet(tokens={num_tokens}, aux={resolved_aux_mode}, after={after_label}, vh={args.value_hidden}) "
         f"params={count_parameters(base_model):,}, mode={mode_str}, device={device}, amp={amp_label}, "
         f"shard_v={shard_version}, npc_miss_p={resolved_npc_prob:.2f}, "
         f"data={residency} ({(train_loader.total_bytes + val_loader.total_bytes) / (1024**2):.1f} MB, "
@@ -555,6 +668,9 @@ def main() -> None:
             npc_missing_prob=resolved_npc_prob,
             force_npc_mask=False,
             aug_generator=aug_gen,
+            has_afterstate=use_afterstate,
+            afterstate_value_weight=w_after,
+            afterstate_huber_beta=args.afterstate_huber_beta,
         )
         va_full = run_epoch(
             model,
@@ -572,6 +688,9 @@ def main() -> None:
             aux_mode=resolved_aux_mode,
             npc_missing_prob=0.0,
             force_npc_mask=False,
+            has_afterstate=use_afterstate,
+            afterstate_value_weight=w_after,
+            afterstate_huber_beta=args.afterstate_huber_beta,
         )
         va_sim: Dict[str, float] | None = None
         if num_tokens == V2_NUM_TOKENS:
@@ -591,21 +710,33 @@ def main() -> None:
                 aux_mode=resolved_aux_mode,
                 npc_missing_prob=0.0,
                 force_npc_mask=True,
+                has_afterstate=use_afterstate,
+                afterstate_value_weight=w_after,
+                afterstate_huber_beta=args.afterstate_huber_beta,
             )
         scheduler.step()
         ep_dt = time.perf_counter() - ep_t0
         sps = train_loader.num_samples / max(1e-6, ep_dt)
         tr_kl_s = f", kl={tr['kl']:.4f}" if ref_model is not None else ""
         va_kl_s = f", kl={va_full['kl']:.4f}" if ref_model is not None else ""
+
+        def _fmt_mae(d: Dict[str, float]) -> str:
+            if use_afterstate:
+                return (
+                    f"dec_mae={d['val_dec_mae']:.4f}, after_mae={d['val_after_mae']:.4f}, "
+                    f"after_minus_dec={d['after_minus_dec']:+.4f}"
+                )
+            return f"mae={d['val_mae']:.4f}"
+
         msg = (
             f"[Epoch {epoch:02d}/{args.epochs:02d}] "
-            f"train_loss={tr['loss']:.4f} (pol={tr['policy']:.4f}{tr_kl_s}, val={tr['value']:.4f}, mae={tr['val_mae']:.4f}, aux={tr['aux']:.4f}) | "
-            f"val_full_known={va_full['loss']:.4f} (pol={va_full['policy']:.4f}{va_kl_s}, val={va_full['value']:.4f}, mae={va_full['val_mae']:.4f}, aux={va_full['aux']:.4f})"
+            f"train_loss={tr['loss']:.4f} (pol={tr['policy']:.4f}{tr_kl_s}, val={tr['value']:.4f}, {_fmt_mae(tr)}, aux={tr['aux']:.4f}) | "
+            f"val_full_known={va_full['loss']:.4f} (pol={va_full['policy']:.4f}{va_kl_s}, val={va_full['value']:.4f}, {_fmt_mae(va_full)}, aux={va_full['aux']:.4f})"
         )
         if va_sim is not None:
             msg += (
                 f" | val_sim_missing={va_sim['loss']:.4f} (pol={va_sim['policy']:.4f}, "
-                f"val={va_sim['value']:.4f}, mae={va_sim['val_mae']:.4f}, aux={va_sim['aux']:.4f})"
+                f"val={va_sim['value']:.4f}, {_fmt_mae(va_sim)}, aux={va_sim['aux']:.4f})"
             )
         msg += f" | {ep_dt:.2f}s ({sps:,.0f} rec/s)"
         print(msg)
@@ -618,13 +749,16 @@ def main() -> None:
                 "epoch": epoch,
                 "arch_config": base_model.config_dict(),
                 "num_tokens": num_tokens,
-                "has_afterstate": False,
+                "has_afterstate": use_afterstate,
                 "aux_mode": resolved_aux_mode,
                 "shard_version": shard_version,
                 "shard_hashes": shard_hashes,
                 "token_slice": num_tokens,
                 "npc_missing_prob": resolved_npc_prob,
             }
+            if use_afterstate:
+                ckpt_payload["afterstate_value_weight"] = w_after
+                ckpt_payload["afterstate_huber_beta"] = eff_after_beta
             if va_sim is not None:
                 ckpt_payload["val_sim_missing"] = dict(va_sim)
             torch.save(ckpt_payload, args.out)

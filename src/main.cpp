@@ -446,7 +446,8 @@ GamePlayResult play_nn_mcts_game(
     uint8_t root_select_by_visits = 1,
     double fpu_reduction = 0.8,
     double pw_c = 0.8,
-    double pw_alpha = 0.35) {
+    double pw_alpha = 0.35,
+    uint8_t use_afterstate = 0) {
     Rng rng(tc.seed);
     BaseState s;
     typename Scenario::ExtraState extra;
@@ -462,6 +463,7 @@ GamePlayResult play_nn_mcts_game(
     cfg.pw_c = pw_c;
     cfg.pw_alpha = pw_alpha;
     cfg.root_select_by_visits = root_select_by_visits;
+    cfg.use_afterstate = use_afterstate;
 
     double sum_sims = 0.0;
     int turns = 0;
@@ -493,7 +495,8 @@ int cmd_trace_scenario(
     double fpu_reduction = 0.8,
     double pw_c = 0.8,
     double pw_alpha = 0.35,
-    int max_depth_override = -1) {
+    int max_depth_override = -1,
+    uint8_t use_afterstate = 0) {
     GoalConfig goal;
     goal.mode = goal_mode;
     if (goal_mode == GoalMode::CustomWeights) {
@@ -517,6 +520,7 @@ int cmd_trace_scenario(
     cfg.pw_c = pw_c;
     cfg.pw_alpha = pw_alpha;
     cfg.root_select_by_visits = root_select_by_visits;
+    cfg.use_afterstate = use_afterstate;
 
     const char* mode_label = (goal_mode == GoalMode::CustomWeights) ? "custom" : "rating";
     const double score_center = ScenarioNnTraits<Scenario>::supported
@@ -529,6 +533,7 @@ int cmd_trace_scenario(
     std::cout << "=== " << label << " Trace (mode=" << mode_label
               << ", sims=" << sims << ", threads=" << threads
               << ", seed=" << seed
+              << ", use_afterstate=" << static_cast<int>(cfg.use_afterstate)
               << ", nn=" << (eval && eval->is_ready() ? eval->backend_name() : "none") << ") ===\n";
     while (!Scenario::is_terminal(s, extra)) {
         cfg.seed = rng.next_u64();
@@ -588,6 +593,7 @@ struct CompareOptions {
     double pw_c = 0.8;
     double pw_alpha = 0.35;
     uint8_t root_select_by_visits = 1;
+    uint8_t use_afterstate = 0;
     bool skip_baselines = false;
     std::string scenario = "uaf";
     std::string eval_manifest_path;
@@ -651,7 +657,8 @@ int cmd_compare_scenario(
               << ", c_puct=" << opts.c_puct
               << ", fpu=" << opts.fpu_reduction
               << ", pw=" << opts.pw_c << "/" << opts.pw_alpha
-              << ", root_select=" << (opts.root_select_by_visits ? "visits" : "lcb") << ") ===\n";
+              << ", root_select=" << (opts.root_select_by_visits ? "visits" : "lcb")
+              << ", use_afterstate=" << static_cast<int>(opts.use_afterstate) << ") ===\n";
     if (is_track_b) {
         std::cout << "Manifest: " << opts.eval_manifest_path << "\n";
     }
@@ -679,6 +686,7 @@ int cmd_compare_scenario(
         {"pw_c", opts.pw_c},
         {"pw_alpha", opts.pw_alpha},
         {"root_select", opts.root_select_by_visits ? "visits" : "lcb"},
+        {"use_afterstate", opts.use_afterstate != 0},
         {"skip_baselines", opts.skip_baselines}
     };
     report["models"] = nlohmann::json::object();
@@ -843,7 +851,7 @@ int cmd_compare_scenario(
                 const GamePlayResult sr = play_nn_mcts_game<Scenario>(
                     db, goal, opts.sims, opts.time_budget_ms, threads_per_game, max_depth, leaf_batch,
                     tc, arms[a].eval, opts.c_puct, opts.root_select_by_visits,
-                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha);
+                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha, opts.use_afterstate);
                 g_score[a][g] = sr.score;
                 g_avg_sims[a][g] = sr.avg_sims;
                 g_turns[a][g] = sr.turns;
@@ -854,7 +862,7 @@ int cmd_compare_scenario(
                 const GamePlayResult dr = play_nn_mcts_game<Scenario>(
                     db, goal, 0, 0, 1, 1, 1,
                     tc, arms[a].eval, opts.c_puct, opts.root_select_by_visits,
-                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha);
+                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha, opts.use_afterstate);
                 g_score_0s[a][g] = dr.score;
             });
         }
@@ -1468,13 +1476,15 @@ int cmd_selfplay(
     const std::string& model_path,
     const std::string& backend_arg,
     int concurrent_games_arg,
-    int eval_batch_size_arg) {
+    int eval_batch_size_arg,
+    uint8_t use_afterstate) {
     SelfplayConfig cfg;
     cfg.games = games;
     cfg.sims_per_turn = sims;
     cfg.threads = threads;
     cfg.seed = seed;
     cfg.out_dir = out_dir;
+    cfg.use_afterstate = use_afterstate;
 
     std::shared_ptr<OnnxUafEvaluator> raw_eval;
     std::shared_ptr<AsyncBatchedUafEvaluator> batched;
@@ -1634,6 +1644,7 @@ int main(int argc, char** argv) {
     double pw_alpha = 0.35;
     int max_depth_override = -1;
     std::string root_select_arg = "visits";
+    std::string use_afterstate_arg = "0";
     uint64_t seed = 20260401ULL;
     std::string data_dir = "data";
     std::string scenario = "ura";
@@ -1694,6 +1705,7 @@ int main(int argc, char** argv) {
         else if (arg == "--pw-alpha" && i + 1 < argc) pw_alpha = std::clamp(std::atof(argv[++i]), 0.0, 1.0);
         else if (arg == "--max-depth" && i + 1 < argc) max_depth_override = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--root-select" && i + 1 < argc) root_select_arg = argv[++i];
+        else if (arg == "--use-afterstate" && i + 1 < argc) use_afterstate_arg = argv[++i];
         else if (arg == "--skip-baselines") skip_baselines = true;
         else if (arg == "--seed" && i + 1 < argc) seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (arg == "--out" && i + 1 < argc) selfplay_out = argv[++i];
@@ -1753,6 +1765,15 @@ int main(int argc, char** argv) {
         if (scenario == "ura" || scenario == "all") rc |= cmd_bench_scenario<UraScenario>("URA", db, games, threads);
         if (scenario == "uaf" || scenario == "all") rc |= cmd_bench_scenario<UafScenario>("UAF", db, games, threads);
     }
+    uint8_t use_afterstate = 0u;
+    if (use_afterstate_arg == "0") {
+        use_afterstate = 0u;
+    } else if (use_afterstate_arg == "1") {
+        use_afterstate = 1u;
+    } else {
+        std::cerr << "Invalid --use-afterstate: " << use_afterstate_arg << " (expected 0|1)\n";
+        return 1;
+    }
     const uint8_t root_select_by_visits = (root_select_arg == "visits" || root_select_arg == "visit") ? 1u : 0u;
     if (do_compare) {
         if (time_budget_ms > 0 && sims == 0) {
@@ -1773,6 +1794,7 @@ int main(int argc, char** argv) {
         cmp_opts.pw_c = pw_c;
         cmp_opts.pw_alpha = pw_alpha;
         cmp_opts.root_select_by_visits = root_select_by_visits;
+        cmp_opts.use_afterstate = use_afterstate;
         cmp_opts.skip_baselines = skip_baselines;
         cmp_opts.scenario = scenario;
         cmp_opts.eval_manifest_path = eval_manifest_path;
@@ -1824,7 +1846,7 @@ int main(int argc, char** argv) {
     }
     if (do_infer) rc |= cmd_infer_sample(db, scenario);
     if (do_calibrate) rc |= cmd_calibrate(db, calibrate_path, json_output);
-    if (do_selfplay) rc |= cmd_selfplay(db, scenario, games, sims, threads, seed, selfplay_out, model_path, backend_arg, concurrent_games, eval_batch_size);
+    if (do_selfplay) rc |= cmd_selfplay(db, scenario, games, sims, threads, seed, selfplay_out, model_path, backend_arg, concurrent_games, eval_batch_size, use_afterstate);
     if (do_trace) {
         const GoalMode tr_mode = (mode_arg == "custom" || mode_arg == "custom_weights")
             ? GoalMode::CustomWeights
@@ -1836,8 +1858,8 @@ int main(int argc, char** argv) {
             ? (tr_is_int8 ? OnnxBackendPref::Cpu : OnnxBackendPref::Auto)
             : parse_backend_pref(backend_arg);
         auto tr_eval = make_batched_onnx_eval(tr_model, tr_pref, 2, 16, 200);
-        if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
-        else rc |= cmd_trace_scenario<UraScenario>("URA", db, std::max(16, sims), threads, seed, tr_mode, nullptr, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+        if (scenario == "uaf") rc |= cmd_trace_scenario<UafScenario>("UAF", db, sims, threads, seed, tr_mode, tr_eval.get(), c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override, use_afterstate);
+        else rc |= cmd_trace_scenario<UraScenario>("URA", db, std::max(16, sims), threads, seed, tr_mode, nullptr, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha, max_depth_override, use_afterstate);
     }
     if (do_bench_nn) {
         rc |= cmd_bench_nn_for_scenario<UafScenario>("UAF", db, model_high_path, model_balanced_path);

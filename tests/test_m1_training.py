@@ -247,11 +247,11 @@ def test_model_v2_defaults_and_param_counts() -> None:
     assert len(outs) == 3
     assert outs[0].shape == (2, 54) and outs[1].shape == (2, 2) and outs[2].shape == (2, 6)
 
-    # M1 explicitly forbids enabling afterstate head prematurely.
+    # M2 unlocked 13-token has_afterstate=True, while 12-token afterstate remains forbidden.
     _assert_raises(
-        NotImplementedError,
-        lambda: UafStandardNet(num_tokens=13, has_afterstate=True),
-        "has_afterstate=True should fail in M1",
+        ValueError,
+        lambda: UafStandardNet(num_tokens=12, has_afterstate=True),
+        "12-token has_afterstate=True must fail",
     )
 
 

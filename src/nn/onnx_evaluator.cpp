@@ -45,47 +45,85 @@ void log_onnx_diag(std::atomic<uint64_t>& counter, const char* msg) {
 void decode_uaf_eval_outputs(
     const float* p_logits,
     const float* p_val,
+    const float* p_after_val,
     const float* p_aux,
     int batch_size,
     UafEvalOutput* out_batch,
     UafAuxMode aux_mode,
     const float* tokens_batch,
-    int eval_stride) {
+    int eval_stride,
+    bool supports_afterstate) {
     if (!p_logits || !p_val || !p_aux || !out_batch || batch_size <= 0) {
         return;
     }
     const bool is_residual = (aux_mode == UafAuxMode::Residual);
     const bool has_valid_tokens =
         (tokens_batch != nullptr) && (eval_stride >= kUafV1InputFloats);
+    const bool has_after_flag_slot =
+        (tokens_batch != nullptr) && (eval_stride >= kUafInputFloats);
     for (int b = 0; b < batch_size; ++b) {
         UafEvalOutput& dst = out_batch[b];
-        const float* lp = p_logits + static_cast<std::size_t>(b) * kUafPolicySize;
-        bool bad_policy = false;
-        for (int k = 0; k < kUafPolicySize; ++k) {
-            dst.policy_logits[k] = lp[k];
-            if (!std::isfinite(lp[k])) {
-                bad_policy = true;
+        const bool row_is_after =
+            supports_afterstate && has_after_flag_slot &&
+            (tokens_batch[static_cast<std::size_t>(b) * static_cast<std::size_t>(eval_stride) +
+                          static_cast<std::size_t>(kUafV1NumTokens * kUafTokenDim)] > 0.5f);
+
+        if (row_is_after) {
+            // §6.1: policy_logits and value_mu_logstd are unused/untrained on afterstate rows;
+            // zero policy_logits and run P0.2 checks ONLY on afterstate_value_mu_logstd & aux_final_panel.
+            dst.policy_logits.fill(0.0f);
+            if (!p_after_val) {
+                static std::atomic<uint64_t> after_missing_counter{0};
+                log_onnx_diag(after_missing_counter, "missing afterstate_value_mu_logstd buffer");
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                dst.value_mu = qnan;
+                dst.value_sigma = qnan;
+            } else {
+                const float mu = p_after_val[static_cast<std::size_t>(b) * 2 + 0];
+                const float raw_logstd = p_after_val[static_cast<std::size_t>(b) * 2 + 1];
+                if (!std::isfinite(mu)) {
+                    static std::atomic<uint64_t> after_mu_nf_counter{0};
+                    log_onnx_diag(after_mu_nf_counter, "non-finite afterstate_value_mu detected");
+                }
+                dst.value_mu = mu;
+
+                if (!std::isfinite(raw_logstd)) {
+                    static std::atomic<uint64_t> after_logstd_nf_counter{0};
+                    log_onnx_diag(after_logstd_nf_counter, "non-finite afterstate logstd detected");
+                    dst.value_sigma = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    dst.value_sigma = std::exp(std::clamp(raw_logstd, -4.0f, 2.5f));
+                }
             }
-        }
-        if (bad_policy) {
-            static std::atomic<uint64_t> policy_nf_counter{0};
-            log_onnx_diag(policy_nf_counter, "non-finite policy_logits detected");
-        }
-
-        const float mu = p_val[static_cast<std::size_t>(b) * 2 + 0];
-        const float raw_logstd = p_val[static_cast<std::size_t>(b) * 2 + 1];
-        if (!std::isfinite(mu)) {
-            static std::atomic<uint64_t> mu_nf_counter{0};
-            log_onnx_diag(mu_nf_counter, "non-finite value_mu detected");
-        }
-        dst.value_mu = mu;
-
-        if (!std::isfinite(raw_logstd)) {
-            static std::atomic<uint64_t> logstd_nf_counter{0};
-            log_onnx_diag(logstd_nf_counter, "non-finite logstd detected");
-            dst.value_sigma = std::numeric_limits<float>::quiet_NaN();
         } else {
-            dst.value_sigma = std::exp(std::clamp(raw_logstd, -4.0f, 2.5f));
+            const float* lp = p_logits + static_cast<std::size_t>(b) * kUafPolicySize;
+            bool bad_policy = false;
+            for (int k = 0; k < kUafPolicySize; ++k) {
+                dst.policy_logits[k] = lp[k];
+                if (!std::isfinite(lp[k])) {
+                    bad_policy = true;
+                }
+            }
+            if (bad_policy) {
+                static std::atomic<uint64_t> policy_nf_counter{0};
+                log_onnx_diag(policy_nf_counter, "non-finite policy_logits detected");
+            }
+
+            const float mu = p_val[static_cast<std::size_t>(b) * 2 + 0];
+            const float raw_logstd = p_val[static_cast<std::size_t>(b) * 2 + 1];
+            if (!std::isfinite(mu)) {
+                static std::atomic<uint64_t> mu_nf_counter{0};
+                log_onnx_diag(mu_nf_counter, "non-finite value_mu detected");
+            }
+            dst.value_mu = mu;
+
+            if (!std::isfinite(raw_logstd)) {
+                static std::atomic<uint64_t> logstd_nf_counter{0};
+                log_onnx_diag(logstd_nf_counter, "non-finite logstd detected");
+                dst.value_sigma = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                dst.value_sigma = std::exp(std::clamp(raw_logstd, -4.0f, 2.5f));
+            }
         }
 
         const float* ap = p_aux + static_cast<std::size_t>(b) * 6;
@@ -157,6 +195,19 @@ void decode_uaf_eval_outputs(
     const float* p_val,
     const float* p_aux,
     int batch_size,
+    UafEvalOutput* out_batch,
+    UafAuxMode aux_mode,
+    const float* tokens_batch,
+    int eval_stride) {
+    decode_uaf_eval_outputs(
+        p_logits, p_val, nullptr, p_aux, batch_size, out_batch, aux_mode, tokens_batch, eval_stride, false);
+}
+
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
     UafEvalOutput* out_batch) {
     decode_uaf_eval_outputs(
         p_logits, p_val, p_aux, batch_size, out_batch, UafAuxMode::Absolute, nullptr, 0);
@@ -210,7 +261,8 @@ struct OnnxUafEvaluator::Impl {
     Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "uma_uaf_eval"};
     std::unique_ptr<Ort::Session> session;
     std::string input_name;
-    std::array<std::string, 3> output_names;
+    std::array<std::string, 4> output_names;
+    std::size_t output_count = 3;
     bool input_is_3d = true;
     bool use_dml = false;
     bool use_cuda = false;
@@ -485,7 +537,13 @@ OnnxUafEvaluator::OnnxUafEvaluator(
             impl_->session.reset();
             return;
         }
-        impl_->output_names = {"policy_logits", "value_mu_logstd", "aux_final_panel"};
+        if (supports_afterstate_) {
+            impl_->output_names = {"policy_logits", "value_mu_logstd", "afterstate_value_mu_logstd", "aux_final_panel"};
+            impl_->output_count = 4;
+        } else {
+            impl_->output_names = {"policy_logits", "value_mu_logstd", "aux_final_panel", ""};
+            impl_->output_count = 3;
+        }
 
         backend_name_ = used_cuda ? "onnxruntime (CUDA)"
                                   : (used_dml ? "onnxruntime (DirectML)" : "onnxruntime (CPU EP)");
@@ -535,10 +593,11 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
             shape_len);
 
         const char* in_names[1] = {impl_->input_name.c_str()};
-        const char* out_names[3] = {
+        const char* out_names[4] = {
             impl_->output_names[0].c_str(),
             impl_->output_names[1].c_str(),
-            impl_->output_names[2].c_str()
+            impl_->output_names[2].c_str(),
+            impl_->output_names[3].c_str()
         };
 
         std::vector<Ort::Value> outputs;
@@ -553,25 +612,42 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
                 &in_tensor,
                 1,
                 out_names,
-                3);
+                impl_->output_count);
         }
 
-        if (outputs.size() != 3) return false;
-        const std::array<int64_t, 3> expected_dims = {kUafPolicySize, 2, 6};
-        for (std::size_t i = 0; i < 3; ++i) {
-            if (!outputs[i].IsTensor()) return false;
-            const auto info = outputs[i].GetTensorTypeAndShapeInfo();
-            if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return false;
-            const auto shape = info.GetShape();
-            if (shape.size() != 2 || shape[0] != batch_size || shape[1] != expected_dims[i]) return false;
+        if (outputs.size() != impl_->output_count) return false;
+        if (impl_->output_count == 4) {
+            const std::array<int64_t, 4> expected_dims = {kUafPolicySize, 2, 2, 6};
+            for (std::size_t i = 0; i < 4; ++i) {
+                if (!outputs[i].IsTensor()) return false;
+                const auto info = outputs[i].GetTensorTypeAndShapeInfo();
+                if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return false;
+                const auto shape = info.GetShape();
+                if (shape.size() != 2 || shape[0] != batch_size || shape[1] != expected_dims[i]) return false;
+            }
+            const float* p_logits = outputs[0].GetTensorData<float>();
+            const float* p_val = outputs[1].GetTensorData<float>();
+            const float* p_after_val = outputs[2].GetTensorData<float>();
+            const float* p_aux = outputs[3].GetTensorData<float>();
+            decode_uaf_eval_outputs(
+                p_logits, p_val, p_after_val, p_aux, batch_size, out_batch,
+                aux_mode_, tokens_batch, eval_stride_, true);
+        } else {
+            const std::array<int64_t, 3> expected_dims = {kUafPolicySize, 2, 6};
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!outputs[i].IsTensor()) return false;
+                const auto info = outputs[i].GetTensorTypeAndShapeInfo();
+                if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return false;
+                const auto shape = info.GetShape();
+                if (shape.size() != 2 || shape[0] != batch_size || shape[1] != expected_dims[i]) return false;
+            }
+            const float* p_logits = outputs[0].GetTensorData<float>();
+            const float* p_val = outputs[1].GetTensorData<float>();
+            const float* p_aux = outputs[2].GetTensorData<float>();
+            decode_uaf_eval_outputs(
+                p_logits, p_val, nullptr, p_aux, batch_size, out_batch,
+                aux_mode_, tokens_batch, eval_stride_, false);
         }
-
-        const float* p_logits = outputs[0].GetTensorData<float>();
-        const float* p_val = outputs[1].GetTensorData<float>();
-        const float* p_aux = outputs[2].GetTensorData<float>();
-
-        decode_uaf_eval_outputs(
-            p_logits, p_val, p_aux, batch_size, out_batch, aux_mode_, tokens_batch, eval_stride_);
         return true;
     } catch (...) {
         return false;

@@ -98,6 +98,20 @@ struct UafScenario {
 
     static void calculate_training(BaseState& s, ExtraState& extra, const GameDatabase& db) noexcept;
 
+    static void step_to_afterstate(
+        BaseState& s,
+        ExtraState& extra,
+        Action action,
+        const GameDatabase& db,
+        Rng& action_rng,
+        Rng& event_rng) noexcept;
+
+    static void distribute_from_afterstate(
+        BaseState& s,
+        ExtraState& extra,
+        const GameDatabase& db,
+        Rng& dist_rng) noexcept;
+
     static void step(BaseState& s, ExtraState& extra, Action action, const GameDatabase& db, Rng& rng) noexcept;
 
     static bool is_terminal(const BaseState& s, const ExtraState& extra) noexcept;
@@ -119,6 +133,7 @@ int uaf_effective_level(const BaseState& s, const UafExtraState& extra, int trai
 bool uaf_is_consult_legal(const UafExtraState& extra, int16_t xt) noexcept;
 void uaf_apply_consult(BaseState& s, UafExtraState& extra, int16_t xt, const GameDatabase& db) noexcept;
 void uaf_check_ryoka_unique(BaseState& s, UafExtraState& extra, const GameDatabase& db) noexcept;
+void uaf_refresh_persistent_derived(BaseState& s, UafExtraState& extra, const GameDatabase& db) noexcept;
 
 // Helper to initialize a complete UAF game from Uma ID + 6 SSR cards.
 bool init_uaf_game(

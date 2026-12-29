@@ -119,7 +119,8 @@ struct ScenarioNnTraits {
         const typename Scenario::ExtraState&,
         const GoalConfig&,
         const GameDatabase&,
-        std::span<float>) noexcept {
+        std::span<float>,
+        bool = false) noexcept {
         return false;
     }
     static double score_scale(const GoalConfig&) noexcept { return 1.0; }
@@ -135,8 +136,9 @@ struct ScenarioNnTraits<UafScenario> {
         const UafExtraState& extra,
         const GoalConfig& goal,
         const GameDatabase& db,
-        std::span<float> out) noexcept {
-        return uaf_encode_tokens(s, extra, goal, db, out);
+        std::span<float> out,
+        bool is_afterstate = false) noexcept {
+        return uaf_encode_tokens(s, extra, goal, db, out, is_afterstate);
     }
     static double score_scale(const GoalConfig& goal) noexcept { return uaf_score_scale(goal); }
     static double denormalize_score(double v, const GoalConfig& goal) noexcept {
@@ -248,8 +250,10 @@ public:
         int decision_node_idx = -1;
         int visits = 0;
         int virtual_loss = 0;
-        int pending_batch_slot = -1;
+        int pending_after_slot = -1;
+        int pending_dec_slot = -1;
         int next_sibling = -1;
+        // Strictly reserved for dec (is_afterstate=0) evaluations; NEVER populated by V_after.
         bool has_cached_nn = false;
         double cached_value_mu = 0.0;
         std::array<float, kUafPolicySize> cached_policy_logits{};
@@ -263,6 +267,7 @@ public:
             BaseState leaf_s{};
             ExtraState leaf_e{};
             bool needs_nn = false;
+            bool is_afterstate_eval = false;
             int batch_slot = -1;
             RolloutResult res{};
         };
@@ -580,6 +585,17 @@ public:
             return best_i;
         }
 
+        static bool use_afterstate_leaf(const SearchConfig& cfg, const IUafEvaluator* eval) noexcept {
+            if constexpr (ScenarioNnTraits<Scenario>::supported) {
+                return cfg.use_afterstate != 0 && eval != nullptr && eval->is_ready() &&
+                       eval->supports_afterstate();
+            } else {
+                (void)cfg;
+                (void)eval;
+                return false;
+            }
+        }
+
         RolloutResult evaluate_leaf(
             const BaseState& s,
             const ExtraState& extra,
@@ -589,7 +605,8 @@ public:
             const IUafEvaluator* eval,
             ChanceNode* cache_target = nullptr,
             bool allow_endgame_rollout = true,
-            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
+            int terminal_rollout_rem_turns = kTerminalRolloutRemTurns,
+            bool is_afterstate = false) {
             if (Scenario::is_terminal(s, extra)) {
                 RolloutResult r;
                 r.score = evaluate_final_score(s, goal, db);
@@ -608,9 +625,10 @@ public:
             }
             if constexpr (ScenarioNnTraits<Scenario>::supported) {
                 if (eval != nullptr && eval->is_ready()) {
+                    const bool effective_after = is_afterstate && eval->supports_afterstate();
                     std::array<float, kUafInputFloats> tokens{};
                     UafEvalOutput nn_out{};
-                    if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
+                    if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens, effective_after) &&
                         detail::evaluate_uaf_single_encoded(eval, tokens, nn_out)) {
                         const bool raw_finite =
                             std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
@@ -624,7 +642,7 @@ public:
                         const double res_var = sigma_raw * sigma_raw;
                         if (raw_finite && std::isfinite(denorm_mu) &&
                             std::isfinite(sigma_raw) && std::isfinite(res_var)) {
-                            if (cache_target != nullptr) {
+                            if (cache_target != nullptr && !effective_after) {
                                 cache_target->cached_policy_logits = nn_out.policy_logits;
                                 cache_target->cached_value_mu = denorm_mu;
                                 cache_target->has_cached_nn = true;
@@ -646,6 +664,7 @@ public:
             } else {
                 (void)eval;
                 (void)cache_target;
+                (void)is_afterstate;
             }
             return HeuristicPolicy<Scenario>::rollout_to_end(s, extra, goal, db, active_rng);
         }
@@ -754,13 +773,24 @@ public:
             }
 
             RolloutResult res;
+            const bool use_after = use_afterstate_leaf(cfg, eval);
             const bool is_term = Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra);
             const bool is_endgame = !is_term &&
                 is_endgame_rollout_leaf(c_nodes[c_idx].state, c_nodes[c_idx].extra, terminal_rollout_rem_turns);
-            if (was_new || depth + 1 >= cfg.max_depth || is_term || is_endgame) {
+            if (is_term || is_endgame) {
+                res = evaluate_leaf(
+                    c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, active_rng, nullptr,
+                    nullptr, true, terminal_rollout_rem_turns, false);
+            } else if (was_new || depth + 1 >= cfg.max_depth) {
+                // M2 Step 1: when use_after is active, evaluate V_after without caching policy_logits.
                 res = evaluate_leaf(
                     c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, active_rng, eval,
-                    &c_nodes[c_idx], true, terminal_rollout_rem_turns);
+                    use_after ? nullptr : &c_nodes[c_idx], true, terminal_rollout_rem_turns, use_after);
+            } else if (use_after && c_nodes[c_idx].decision_node_idx < 0 && !c_nodes[c_idx].has_cached_nn) {
+                // M2 Step 2: Visit 2 performs one dec eval to cache policy_logits and backprops V_dec.
+                res = evaluate_leaf(
+                    c_nodes[c_idx].state, c_nodes[c_idx].extra, goal, db, active_rng, eval,
+                    &c_nodes[c_idx], true, terminal_rollout_rem_turns, false);
             } else {
                 if (c_nodes[c_idx].decision_node_idx < 0) {
                     const std::array<float, kUafPolicySize>* cached_ptr =
@@ -882,36 +912,94 @@ public:
                         c_nodes[c_idx].virtual_loss++;
                         ps.path_chances.push_back(c_idx);
 
-                        const bool same_batch_pending = (c_nodes[c_idx].pending_batch_slot >= 0);
+                        const bool use_after = use_afterstate_leaf(cfg, fallback_eval);
                         const bool is_term = Scenario::is_terminal(c_nodes[c_idx].state, c_nodes[c_idx].extra);
                         const bool is_endgame = !is_term &&
                             is_endgame_rollout_leaf(
                                 c_nodes[c_idx].state, c_nodes[c_idx].extra, terminal_rollout_rem_turns);
-                        if (was_new || same_batch_pending || depth + 1 >= cfg.max_depth || is_term || is_endgame) {
+                        if (is_term || is_endgame) {
                             ps.leaf_c_idx = c_idx;
                             ps.leaf_s = c_nodes[c_idx].state;
                             ps.leaf_e = c_nodes[c_idx].extra;
-                            if (is_term || is_endgame) {
-                                ps.res = evaluate_leaf(
-                                    ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr,
-                                    nullptr, true, terminal_rollout_rem_turns);
-                                ps.res.residual_var = 0.0;
-                            } else if (same_batch_pending) {
-                                ps.needs_nn = true;
-                                ps.batch_slot = c_nodes[c_idx].pending_batch_slot;
-                            } else {
-                                std::array<float, kUafInputFloats> tok{};
-                                if (ScenarioNnTraits<Scenario>::encode_tokens(ps.leaf_s, ps.leaf_e, goal, db, tok)) {
-                                    ps.needs_nn = true;
-                                    ps.batch_slot = io_global_slot++;
-                                    c_nodes[c_idx].pending_batch_slot = ps.batch_slot;
-                                    shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
-                                } else {
-                                    ps.res = HeuristicPolicy<Scenario>::rollout_to_end(
-                                        ps.leaf_s, ps.leaf_e, goal, db, active_rng);
-                                }
-                            }
+                            ps.res = evaluate_leaf(
+                                ps.leaf_s, ps.leaf_e, goal, db, active_rng, nullptr,
+                                nullptr, true, terminal_rollout_rem_turns, false);
+                            ps.res.residual_var = 0.0;
                             break;
+                        }
+
+                        if (use_after) {
+                            if (was_new || depth + 1 >= cfg.max_depth) {
+                                // M2 Step 1: Visit 1 (or max-depth leaf) -> V_after, coalescing on pending_after_slot.
+                                ps.leaf_c_idx = c_idx;
+                                ps.leaf_s = c_nodes[c_idx].state;
+                                ps.leaf_e = c_nodes[c_idx].extra;
+                                ps.is_afterstate_eval = true;
+                                if (c_nodes[c_idx].pending_after_slot >= 0) {
+                                    ps.needs_nn = true;
+                                    ps.batch_slot = c_nodes[c_idx].pending_after_slot;
+                                } else {
+                                    std::array<float, kUafInputFloats> tok{};
+                                    if (ScenarioNnTraits<Scenario>::encode_tokens(ps.leaf_s, ps.leaf_e, goal, db, tok, true)) {
+                                        ps.needs_nn = true;
+                                        ps.batch_slot = io_global_slot++;
+                                        c_nodes[c_idx].pending_after_slot = ps.batch_slot;
+                                        shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
+                                    } else {
+                                        ps.res = HeuristicPolicy<Scenario>::rollout_to_end(
+                                            ps.leaf_s, ps.leaf_e, goal, db, active_rng);
+                                    }
+                                }
+                                break;
+                            }
+                            if (c_nodes[c_idx].decision_node_idx < 0 && !c_nodes[c_idx].has_cached_nn) {
+                                // M2 Step 2: Visit 2 -> dec eval, coalescing on pending_dec_slot (zero sync batch=1).
+                                ps.leaf_c_idx = c_idx;
+                                ps.leaf_s = c_nodes[c_idx].state;
+                                ps.leaf_e = c_nodes[c_idx].extra;
+                                ps.is_afterstate_eval = false;
+                                if (c_nodes[c_idx].pending_dec_slot >= 0) {
+                                    ps.needs_nn = true;
+                                    ps.batch_slot = c_nodes[c_idx].pending_dec_slot;
+                                } else {
+                                    std::array<float, kUafInputFloats> tok{};
+                                    if (ScenarioNnTraits<Scenario>::encode_tokens(ps.leaf_s, ps.leaf_e, goal, db, tok, false)) {
+                                        ps.needs_nn = true;
+                                        ps.batch_slot = io_global_slot++;
+                                        c_nodes[c_idx].pending_dec_slot = ps.batch_slot;
+                                        shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
+                                    } else {
+                                        ps.res = HeuristicPolicy<Scenario>::rollout_to_end(
+                                            ps.leaf_s, ps.leaf_e, goal, db, active_rng);
+                                    }
+                                }
+                                break;
+                            }
+                            // M2 Step 3: Visit 3+ -> create DecisionNode from cached dec logits and descend.
+                        } else {
+                            const bool same_batch_pending = (c_nodes[c_idx].pending_dec_slot >= 0);
+                            if (was_new || same_batch_pending || depth + 1 >= cfg.max_depth) {
+                                ps.leaf_c_idx = c_idx;
+                                ps.leaf_s = c_nodes[c_idx].state;
+                                ps.leaf_e = c_nodes[c_idx].extra;
+                                ps.is_afterstate_eval = false;
+                                if (same_batch_pending) {
+                                    ps.needs_nn = true;
+                                    ps.batch_slot = c_nodes[c_idx].pending_dec_slot;
+                                } else {
+                                    std::array<float, kUafInputFloats> tok{};
+                                    if (ScenarioNnTraits<Scenario>::encode_tokens(ps.leaf_s, ps.leaf_e, goal, db, tok, false)) {
+                                        ps.needs_nn = true;
+                                        ps.batch_slot = io_global_slot++;
+                                        c_nodes[c_idx].pending_dec_slot = ps.batch_slot;
+                                        shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
+                                    } else {
+                                        ps.res = HeuristicPolicy<Scenario>::rollout_to_end(
+                                            ps.leaf_s, ps.leaf_e, goal, db, active_rng);
+                                    }
+                                }
+                                break;
+                            }
                         }
 
                         if (c_nodes[c_idx].decision_node_idx < 0) {
@@ -973,7 +1061,8 @@ public:
                         const double res_var = sigma_raw * sigma_raw;
                         if (raw_finite && std::isfinite(denorm_mu) &&
                             std::isfinite(sigma_raw) && std::isfinite(res_var)) {
-                            if (ps.leaf_c_idx >= 0) {
+                            // CRITICAL (§7.2): never cache policy_logits/has_cached_nn from an afterstate V_after eval.
+                            if (ps.leaf_c_idx >= 0 && !ps.is_afterstate_eval) {
                                 c_nodes[ps.leaf_c_idx].cached_policy_logits = nn_out.policy_logits;
                                 c_nodes[ps.leaf_c_idx].cached_value_mu = denorm_mu;
                                 c_nodes[ps.leaf_c_idx].has_cached_nn = true;
@@ -999,7 +1088,8 @@ public:
                 // Undo virtual-loss counts and pending batch tags before applying exact Welford backups
                 for (const auto& ps : sims) {
                     if (ps.leaf_c_idx >= 0) {
-                        c_nodes[ps.leaf_c_idx].pending_batch_slot = -1;
+                        c_nodes[ps.leaf_c_idx].pending_after_slot = -1;
+                        c_nodes[ps.leaf_c_idx].pending_dec_slot = -1;
                     }
                     for (const auto& [d_i, a_i] : ps.path_edges) {
                         d_nodes[d_i].virtual_loss[a_i]--;

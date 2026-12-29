@@ -262,6 +262,7 @@ struct SearchConfig {
     double pw_c = 0.8;
     double pw_alpha = 0.35;
     uint8_t root_select_by_visits = 1;
+    uint8_t use_afterstate = 0;
     uint64_t seed = 42;
 };
 

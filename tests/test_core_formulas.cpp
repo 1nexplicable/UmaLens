@@ -3747,7 +3747,8 @@ UMA_TEST(V014AuxClampAndNanInfProtection) {
             EXPECT_TRUE(std::isfinite(sim.res.score));
             EXPECT_TRUE(std::isfinite(sim.res.residual_var));
             if (sim.leaf_c_idx >= 0) {
-                EXPECT_EQ(wc.c_nodes[sim.leaf_c_idx].pending_batch_slot, -1);
+                EXPECT_EQ(wc.c_nodes[sim.leaf_c_idx].pending_after_slot, -1);
+                EXPECT_EQ(wc.c_nodes[sim.leaf_c_idx].pending_dec_slot, -1);
                 EXPECT_TRUE(!wc.c_nodes[sim.leaf_c_idx].has_cached_nn);
             }
         }
@@ -4485,9 +4486,11 @@ UMA_TEST(V020M1Token12ContractAndV1Parity) {
     std::array<float, kUafInputFloats> tok_after{};
     EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec, false));
     EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_after, true));
-    // Tokens 0..11 must be bit-for-bit identical regardless of is_afterstate param (until M2 mask)
+    // Tokens 0..11 with is_afterstate=true must be bit-for-bit identical to encode(false) + §7.4 afterstate mask
+    std::array<float, kUafInputFloats> tok_dec_masked = tok_dec;
+    uaf_apply_afterstate_mask(tok_dec_masked);
     for (int i = 0; i < kUafV1InputFloats; ++i) {
-        EXPECT_EQ(tok_dec[i], tok_after[i]);
+        EXPECT_EQ(tok_dec_masked[i], tok_after[i]);
     }
     const float* t12 = tok_dec.data() + kUafV1NumTokens * kUafTokenDim;
     EXPECT_NEAR(t12[0], 0.0f, 1e-6);
@@ -5083,6 +5086,615 @@ UMA_TEST(V020M1ShardV3AndUnifiedSelfplay) {
 #endif
 
     std::filesystem::remove_all(base_dir, ec);
+}
+
+// 56. V020M2AfterstateMaskEvaluatorAndMcts
+UMA_TEST(V020M2AfterstateMaskEvaluatorAndMcts) {
+    const auto& db = get_db();
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // 1) step_to_afterstate + distribute_from_afterstate is bit-exact with step(),
+    //    and post-afterstate encode(true) == post-step encode(false) + uaf_apply_afterstate_mask bit-for-bit!
+    auto check_afterstate_parity = [&](const BaseState& s0, const UafExtraState& e0, Action act,
+                                       const GoalConfig& goal, uint64_t seed) {
+        BaseState s_full = s0;
+        UafExtraState e_full = e0;
+        Rng r_full(seed);
+        UafScenario::step(s_full, e_full, act, db, r_full);
+
+        BaseState s_split = s0;
+        UafExtraState e_split = e0;
+        Rng r_split(seed);
+        Rng act_rng = r_split.split();
+        Rng evt_rng = r_split.split();
+        Rng dist_rng = r_split.split();
+        UafScenario::step_to_afterstate(s_split, e_split, act, db, act_rng, evt_rng);
+
+        // Encode afterstate BEFORE dealing, vs full step + encode(false) + mask
+        std::array<float, kUafInputFloats> tok_after_pre{};
+        std::array<float, kUafInputFloats> tok_full_dec{};
+        EXPECT_TRUE(uaf_encode_tokens(s_split, e_split, goal, db, tok_after_pre, true));
+        EXPECT_TRUE(uaf_encode_tokens(s_full, e_full, goal, db, tok_full_dec, false));
+        std::array<float, kUafInputFloats> tok_full_masked = tok_full_dec;
+        uaf_apply_afterstate_mask(tok_full_masked);
+
+        EXPECT_EQ(std::memcmp(tok_after_pre.data(), tok_full_masked.data(),
+                              sizeof(float) * kUafInputFloats), 0);
+
+        // Verify exact §7.4 masked slots are 0.0f and Token12[0] == 1.0f
+        EXPECT_EQ(tok_after_pre[kUafV1NumTokens * kUafTokenDim + 0], 1.0f);
+        for (int i = 0; i < 6; ++i) {
+            const float* t = tok_after_pre.data() + (1 + i) * kUafTokenDim;
+            EXPECT_EQ(t[24], 0.0f);
+            for (int k = 25; k <= 29; ++k) EXPECT_EQ(t[k], 0.0f);
+            EXPECT_EQ(t[47], 0.0f);
+        }
+        for (int f = 0; f < 5; ++f) {
+            const float* t = tok_after_pre.data() + (7 + f) * kUafTokenDim;
+            for (int k = 0; k <= 2; ++k) EXPECT_EQ(t[k], 0.0f);
+            for (int k = 6; k <= 17; ++k) EXPECT_EQ(t[k], 0.0f);
+            EXPECT_EQ(t[24], 1.0f);  // Facility marker MUST stay 1.0f
+            for (int k = 25; k <= 27; ++k) EXPECT_EQ(t[k], 0.0f);
+            for (int k = 38; k <= 47; ++k) EXPECT_EQ(t[k], 0.0f);
+        }
+
+        // Complete distribution and verify bit-exact equality with step()
+        UafScenario::distribute_from_afterstate(s_split, e_split, db, dist_rng);
+        EXPECT_EQ(std::memcmp(&s_full, &s_split, sizeof(BaseState)), 0);
+        EXPECT_EQ(std::memcmp(&e_full, &e_split, sizeof(UafExtraState)), 0);
+    };
+
+    {
+        GoalConfig goal;
+        Rng rng(20265601ULL);
+        BaseState s;
+        UafExtraState e;
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+
+        // Full career sweep covering consultations, optional races, competitions, terminal
+        int opt_race_seen = 0;
+        int comp_end_seen = 0;
+        int yellow_heat_seen = 0;
+        int ryoka_cross_seen = 0;
+        int consult_seen = 0;
+        for (int step_i = 0; step_i < 90 && !UafScenario::is_terminal(s, e); ++step_i) {
+            UafScenario::ActionList legal;
+            UafScenario::legal_actions(s, e, db, legal);
+            EXPECT_TRUE(!legal.empty());
+            Action chosen = HeuristicPolicy<UafScenario>::pick_action(s, e, goal, db, rng);
+            if (s.turn == 23 || s.turn == 35 || s.turn == 47 || s.turn == 59 || s.turn == 71) {
+                comp_end_seen++;
+            }
+            if (e.consultations_left > 0 && s.turn >= 12) {
+                consult_seen++;
+            }
+            if (e.heat_buff_charges[UAF_YELLOW] > 0) {
+                yellow_heat_seen++;
+            }
+            for (std::size_t li = 0; li < legal.size(); ++li) {
+                if (legal[li].kind == ACT_RACE && opt_race_seen < 3) {
+                    chosen = legal[li];
+                    opt_race_seen++;
+                    break;
+                }
+            }
+            const bool ry_before = e.ryoka_unique_active;
+            check_afterstate_parity(s, e, chosen, goal, 90000ULL + static_cast<uint64_t>(step_i));
+            UafScenario::step(s, e, chosen, db, rng);
+            if (!ry_before && e.ryoka_unique_active) {
+                ryoka_cross_seen++;
+            }
+        }
+        EXPECT_GT(comp_end_seen, 0);
+        EXPECT_GT(consult_seen, 0);
+        EXPECT_GT(opt_race_seen, 0);
+
+        // Targeted edge cases:
+        // (a) Ryoka unique crossing + Token0[47] preserved
+        {
+            BaseState sr;
+            UafExtraState er;
+            Rng rr(20265602ULL);
+            EXPECT_TRUE(init_uaf_game(sr, er, db, rr, 100101, 3, deck, lbs));
+            EXPECT_GE(er.ryoka_card_idx, 0);
+            er.ryoka_unique_active = false;
+            sr.persons[er.ryoka_card_idx].bond = static_cast<int8_t>(db.uaf.ryoka.high_bond_threshold);
+            check_afterstate_parity(sr, er, Action{ACT_REST, 0}, goal, 7701ULL);
+            BaseState sa = sr;
+            UafExtraState ea = er;
+            Rng r1(7701ULL);
+            Rng a1 = r1.split();
+            Rng e1 = r1.split();
+            UafScenario::step_to_afterstate(sa, ea, Action{ACT_REST, 0}, db, a1, e1);
+            EXPECT_TRUE(ea.ryoka_unique_active);
+            std::array<float, kUafInputFloats> tok{};
+            EXPECT_TRUE(uaf_encode_tokens(sa, ea, goal, db, tok, true));
+            EXPECT_EQ(tok[47], 1.0f);
+            EXPECT_GT(tok[6], 0.0f);  // Token0[6] skill_pt/4000 preserved (even if small/positive after step)
+        }
+        // (b) Competition end with mixed win/loss updating Token0[36..42] & Token12[44..46]
+        {
+            BaseState sc;
+            UafExtraState ec;
+            Rng rc(20265603ULL);
+            EXPECT_TRUE(init_uaf_game(sc, ec, db, rc, 100101, 3, deck, lbs));
+            sc.turn = 23;
+            sc.is_mandatory_race_turn = false;
+            ec.sport_levels[0] = {15, 15, 15, 15, 15};
+            ec.sport_levels[1] = {15, 15, 15, 15, 5};  // 1 loss -> have_lose = true, 14 wins (all_12_alive = true)
+            ec.sport_levels[2] = {15, 15, 15, 15, 15};
+            check_afterstate_parity(sc, ec, Action{ACT_REST, 0}, goal, 7702ULL);
+            BaseState sa = sc;
+            UafExtraState ea = ec;
+            Rng r2(7702ULL);
+            Rng a2 = r2.split();
+            Rng e2 = r2.split();
+            UafScenario::step_to_afterstate(sa, ea, Action{ACT_REST, 0}, db, a2, e2);
+            EXPECT_TRUE(ea.have_lose);
+            EXPECT_EQ(ea.color_win_count[0], 5);
+            EXPECT_EQ(ea.color_win_count[1], 4);
+            EXPECT_EQ(ea.color_win_count[2], 5);
+            std::array<float, kUafInputFloats> tok{};
+            EXPECT_TRUE(uaf_encode_tokens(sa, ea, goal, db, tok, true));
+            EXPECT_EQ(tok[12 * kUafTokenDim + 44], 0.0f);  // all_15_alive == false
+            EXPECT_EQ(tok[12 * kUafTokenDim + 45], 1.0f);  // all_12_alive == true
+            EXPECT_NEAR(tok[40], 4.0f / 25.0f, 1e-6);      // color_win_count[1]
+            EXPECT_NEAR(tok[42], static_cast<float>(ea.scenario_training_bonus) / 60.0f, 1e-6);
+            EXPECT_NEAR(tok[7 * kUafTokenDim + 28],
+                        static_cast<float>(internal_to_raw_stat(sa.stats[0])) / 2000.0f, 1e-6);
+        }
+        // (c) Yellow heat active + G1 optional race tier preserved in Token12[47]
+        {
+            BaseState sy;
+            UafExtraState ey;
+            Rng ry(20265604ULL);
+            EXPECT_TRUE(init_uaf_game(sy, ey, db, ry, 100101, 3, deck, lbs));
+            ey.heat_buff_charges[UAF_YELLOW] = 2;
+            sy.turn = 21;
+            sy.fans = 50000;
+            sy.energy = 80;
+            sy.is_mandatory_race_turn = false;
+            check_afterstate_parity(sy, ey, Action{ACT_REST, 0}, goal, 7703ULL);
+            BaseState sa = sy;
+            UafExtraState ea = ey;
+            Rng r3(7703ULL);
+            Rng a3 = r3.split();
+            Rng e3 = r3.split();
+            UafScenario::step_to_afterstate(sa, ea, Action{ACT_REST, 0}, db, a3, e3);
+            std::array<float, kUafInputFloats> tok_a{}, tok_d{};
+            EXPECT_TRUE(uaf_encode_tokens(sa, ea, goal, db, tok_a, true));
+            Rng d3 = r3.split();
+            UafScenario::distribute_from_afterstate(sa, ea, db, d3);
+            EXPECT_TRUE(uaf_encode_tokens(sa, ea, goal, db, tok_d, false));
+            EXPECT_EQ(tok_a[12 * kUafTokenDim + 47], tok_d[12 * kUafTokenDim + 47]);
+            EXPECT_GT(tok_a[12 * kUafTokenDim + 47], 0.0f);  // optional race tier preserved
+            uaf_apply_afterstate_mask(tok_d);
+            EXPECT_EQ(std::memcmp(tok_a.data(), tok_d.data(), sizeof(float) * kUafInputFloats), 0);
+        }
+        (void)yellow_heat_seen;
+        (void)ryoka_cross_seen;
+    }
+
+    // 2) Mixed dec/after batch decoding (§6.1 P0.2 isolation + residual aux)
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> tokens(static_cast<std::size_t>(4) * kUafInputFloats, 0.0f);
+        for (int b = 0; b < 4; ++b) {
+            float* row = tokens.data() + static_cast<std::size_t>(b) * kUafInputFloats;
+            row[6] = (400.0f + 100.0f * b) / 4000.0f;
+            for (int k = 0; k < 5; ++k) {
+                row[(7 + k) * kUafTokenDim + 28] = (500.0f + 50.0f * b) / 2000.0f;
+            }
+            row[12 * kUafTokenDim + 0] = (b == 0) ? 0.0f : 1.0f;  // row 0=dec, rows 1..3=after
+        }
+        std::vector<float> logits(static_cast<std::size_t>(4) * kUafPolicySize, 0.0f);
+        logits[3] = 2.5f;
+        // Poison policy_logits and value_mu_logstd on row 1 (afterstate) with NaN/Inf
+        for (int k = 0; k < kUafPolicySize; ++k) logits[1 * kUafPolicySize + k] = qnan;
+        std::vector<float> val = {
+            0.2f, 0.0f,                                        // row 0 dec -> mu=0.2, sigma=1.0
+            qnan, std::numeric_limits<float>::infinity(),      // row 1 after (MUST be ignored!)
+            0.9f, 0.0f,                                        // row 2 after (MUST be ignored!)
+            0.1f, 0.0f                                         // row 3 after (unused)
+        };
+        std::vector<float> after_val = {
+            qnan, qnan,   // row 0 dec (MUST be ignored!)
+            0.75f, 0.0f,  // row 1 after -> mu=0.75, sigma=1.0
+            qnan, 0.0f,   // row 2 after -> NaN MUST be caught!
+            0.3f, 0.0f    // row 3 after (tested with nullptr below)
+        };
+        std::vector<float> aux(static_cast<std::size_t>(4) * 6, 0.5f);  // +500 stat, +1000 pt
+
+        std::array<UafEvalOutput, 3> out3{};
+        std::string cap_mixed;
+        {
+            ScopedCerrCapture cap;
+            decode_uaf_eval_outputs(
+                logits.data(), val.data(), after_val.data(), aux.data(),
+                2, out3.data(), UafAuxMode::Residual, tokens.data(), kUafInputFloats, true);
+            cap_mixed = cap.str();
+        }
+        // Zero [uma_onnx] warnings despite NaN/Inf in unused branches of BOTH rows 0 and 1!
+        EXPECT_EQ(cap_mixed.find("[uma_onnx]"), std::string::npos);
+        EXPECT_NEAR(out3[0].policy_logits[3], 2.5f, 1e-6);
+        EXPECT_NEAR(out3[0].value_mu, 0.2f, 1e-6);
+        EXPECT_NEAR(out3[0].aux_final_stats[0], 1000.0f, 1e-4);
+        EXPECT_NEAR(out3[0].aux_final_pt, 1400.0f, 1e-4);
+
+        for (int k = 0; k < kUafPolicySize; ++k) EXPECT_EQ(out3[1].policy_logits[k], 0.0f);
+        EXPECT_NEAR(out3[1].value_mu, 0.75f, 1e-6);
+        EXPECT_NEAR(out3[1].value_sigma, 1.0f, 1e-6);
+        EXPECT_NEAR(out3[1].aux_final_stats[0], 1050.0f, 1e-4);
+        EXPECT_NEAR(out3[1].aux_final_pt, 1500.0f, 1e-4);
+
+        // Row 2: NaN in afterstate_value_mu MUST be caught & warned
+        {
+            UafEvalOutput out_bad{};
+            std::string cap_bad;
+            {
+                ScopedCerrCapture cap;
+                decode_uaf_eval_outputs(
+                    logits.data() + 2 * kUafPolicySize, val.data() + 4, after_val.data() + 4, aux.data() + 12,
+                    1, &out_bad, UafAuxMode::Residual, tokens.data() + 2 * kUafInputFloats, kUafInputFloats, true);
+                cap_bad = cap.str();
+            }
+            EXPECT_TRUE(std::isnan(out_bad.value_mu));
+            EXPECT_TRUE(cap_bad.find("[uma_onnx]") != std::string::npos);
+        }
+        // Row 3: nullptr after_val buffer fails safe to NaN & warns
+        {
+            UafEvalOutput out_null{};
+            std::string cap_null;
+            {
+                ScopedCerrCapture cap;
+                decode_uaf_eval_outputs(
+                    logits.data() + 3 * kUafPolicySize, val.data() + 6, nullptr, aux.data() + 18,
+                    1, &out_null, UafAuxMode::Residual, tokens.data() + 3 * kUafInputFloats, kUafInputFloats, true);
+                cap_null = cap.str();
+            }
+            EXPECT_TRUE(std::isnan(out_null.value_mu));
+            EXPECT_TRUE(std::isnan(out_null.value_sigma));
+            EXPECT_TRUE(cap_null.find("[uma_onnx]") != std::string::npos);
+        }
+    }
+
+    // 3) M2 2-step MCTS batch state machine + AsyncBatched mixed routing + use_afterstate=0 rollback
+    class AfterstateMockEval final : public IUafEvaluator {
+    public:
+        bool after_supported = true;
+        bool nan_dec_value = false;
+        float dec_mu = 0.4f;
+        float after_mu = 0.8f;
+        int preferred_dec_policy = 4;  // ACT_TRAIN_WIT
+        mutable std::mutex mu;
+        mutable std::vector<std::vector<int>> batch_flags;
+
+        int num_tokens() const noexcept override { return kUafNumTokens; }
+        bool supports_afterstate() const noexcept override { return after_supported; }
+        UafAuxMode aux_mode() const noexcept override { return UafAuxMode::Residual; }
+        std::string_view backend_name() const noexcept override { return "m2_afterstate_mock"; }
+        bool is_ready() const noexcept override { return true; }
+
+        void reset_log() {
+            std::lock_guard<std::mutex> lk(mu);
+            batch_flags.clear();
+        }
+
+        bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+            if (!tokens_batch || !out_batch || batch_size <= 0) return false;
+            std::vector<int> flags(static_cast<std::size_t>(batch_size), 0);
+            for (int b = 0; b < batch_size; ++b) {
+                const float* row = tokens_batch + static_cast<std::size_t>(b) * kUafInputFloats;
+                const bool is_after = after_supported && (row[12 * kUafTokenDim + 0] > 0.5f);
+                flags[static_cast<std::size_t>(b)] = is_after ? 1 : 0;
+                UafEvalOutput& o = out_batch[b];
+                if (is_after) {
+                    // Poison policy_logits with NaN to prove M2 NEVER caches them into ChanceNode!
+                    o.policy_logits.fill(std::numeric_limits<float>::quiet_NaN());
+                    o.value_mu = after_mu;
+                    o.value_sigma = 0.1f;
+                } else {
+                    o.policy_logits.fill(0.0f);
+                    o.policy_logits[preferred_dec_policy] = 8.0f;
+                    o.value_mu = nan_dec_value ? std::numeric_limits<float>::quiet_NaN() : dec_mu;
+                    o.value_sigma = 0.1f;
+                }
+                for (int k = 0; k < 5; ++k) {
+                    o.aux_final_stats[k] = row[(7 + k) * kUafTokenDim + 28] * 2000.0f + 200.0f;
+                }
+                o.aux_final_pt = row[6] * 4000.0f + 500.0f;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                batch_flags.push_back(std::move(flags));
+            }
+            return true;
+        }
+    };
+
+    // SearchConfig / SelfplayConfig POD + JSON parsing defaults
+    {
+        static_assert(std::is_trivially_copyable_v<SearchConfig>);
+        const SearchConfig def_cfg{};
+        EXPECT_EQ(def_cfg.use_afterstate, static_cast<uint8_t>(0));
+        const SelfplayConfig def_sp{};
+        EXPECT_EQ(def_sp.use_afterstate, static_cast<uint8_t>(0));
+        const nlohmann::json req_def = {{"search_config", nlohmann::json::object()}};
+        EXPECT_EQ(json_helpers::parse_search_config_from_json(req_def).use_afterstate, static_cast<uint8_t>(0));
+        const nlohmann::json req_on = {{"search_config", {{"use_afterstate", 1}}}};
+        EXPECT_EQ(json_helpers::parse_search_config_from_json(req_on).use_afterstate, static_cast<uint8_t>(1));
+        const nlohmann::json req_on_bool = {{"search_config", {{"use_afterstate", true}}}};
+        EXPECT_EQ(json_helpers::parse_search_config_from_json(req_on_bool).use_afterstate, static_cast<uint8_t>(1));
+        const nlohmann::json req_off = {{"search_config", {{"use_afterstate", 0}}}};
+        EXPECT_EQ(json_helpers::parse_search_config_from_json(req_off).use_afterstate, static_cast<uint8_t>(0));
+        const nlohmann::json req_bool = {{"search_config", {{"use_afterstate", false}}}};
+        EXPECT_EQ(json_helpers::parse_search_config_from_json(req_bool).use_afterstate, static_cast<uint8_t>(0));
+    }
+
+    GoalConfig goal;
+    goal.mode = GoalMode::Rating;
+    BaseState s0;
+    UafExtraState e0;
+    {
+        Rng rng(20265610ULL);
+        EXPECT_TRUE(init_uaf_game(s0, e0, db, rng, 100101, 3, deck, lbs));
+        s0.turn = 10;
+        s0.is_mandatory_race_turn = false;
+    }
+
+    // 3a) Step-by-step Visit 1 -> Visit 2 (coalesced x3) -> Visit 3 state machine verification
+    {
+        AfterstateMockEval mock;
+        SearchConfig cfg;
+        cfg.max_simulations = 32;
+        cfg.num_threads = 1;
+        cfg.max_depth = 3;
+        cfg.nn_leaf_batch_size = 8;
+        cfg.pw_c = 0.1;
+        cfg.pw_alpha = 0.0;  // Force max_chance == 1 so repeated visits hit the same ChanceNode
+        cfg.use_afterstate = 1;
+
+        using Wctx = StochasticMcts<UafScenario>::WorkerContext;
+        Wctx w(42ULL);
+        w.create_decision_node(s0, e0, goal, db, &mock, nullptr, true);
+        mock.reset_log();
+
+        const double v_after_raw = uaf_denormalize_score(mock.after_mu, goal);
+        const double v_dec_raw = uaf_denormalize_score(mock.dec_mu, goal);
+
+        // Batch 1 (k=1): Visit 1 (was_new) -> MUST send [1] (after), NOT set has_cached_nn, backprop V_after
+        w.simulate_root_batch_nn(1, s0, e0, goal, cfg, db, 0, &mock);
+        EXPECT_EQ(mock.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock.batch_flags[0], (std::vector<int>{1}));
+        EXPECT_EQ(w.c_nodes.size(), static_cast<std::size_t>(1));
+        EXPECT_TRUE(!w.c_nodes[0].has_cached_nn);
+        EXPECT_EQ(w.c_nodes[0].decision_node_idx, -1);
+        EXPECT_EQ(w.c_nodes[0].pending_after_slot, -1);
+        EXPECT_EQ(w.c_nodes[0].pending_dec_slot, -1);
+        EXPECT_EQ(w.c_nodes[0].visits, 1);
+        EXPECT_EQ(w.c_nodes[0].virtual_loss, 0);
+        const int a0 = w.d_nodes[0].first_chance_idx[0] >= 0 ? 0 : [&]() {
+            for (std::size_t i = 0; i < w.d_nodes[0].actions.size(); ++i) {
+                if (w.d_nodes[0].first_chance_idx[i] == 0) return static_cast<int>(i);
+            }
+            return -1;
+        }();
+        EXPECT_GE(a0, 0);
+        EXPECT_NEAR(w.d_nodes[0].mean_score[a0], v_after_raw, 1e-2);
+
+        // Batch 2: force Visit 2 x3 directly via collect/finish with min_warmup selecting a0, OR just use
+        // a single-action root? Even cleaner: pick a root where policy prior overwhelmingly picks a0 (rest=50)!
+        AfterstateMockEval mock2;
+        mock2.preferred_dec_policy = 50;  // ACT_REST
+        Wctx w2(42ULL);
+        w2.create_decision_node(s0, e0, goal, db, &mock2, nullptr, true);
+        mock2.reset_log();
+        int rest_idx = -1;
+        for (std::size_t i = 0; i < w2.d_nodes[0].actions.size(); ++i) {
+            if (w2.d_nodes[0].actions[i].kind == ACT_REST) {
+                rest_idx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_GE(rest_idx, 0);
+
+        // Visit 1
+        w2.simulate_root_batch_nn(2, s0, e0, goal, cfg, db, 0, &mock2);
+        // k=0 creates c_nodes[0] (after), k=1 hits c_nodes[0] (dec) in the same batch!
+        EXPECT_EQ(mock2.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock2.batch_flags[0], (std::vector<int>{1, 0}));
+        EXPECT_EQ(w2.c_nodes.size(), static_cast<std::size_t>(1));
+        EXPECT_TRUE(w2.c_nodes[0].has_cached_nn);
+        EXPECT_NEAR(w2.c_nodes[0].cached_policy_logits[50], 8.0f, 1e-5);
+        EXPECT_NEAR(w2.c_nodes[0].cached_value_mu, v_dec_raw, 1e-2);
+        EXPECT_EQ(w2.c_nodes[0].pending_after_slot, -1);
+        EXPECT_EQ(w2.c_nodes[0].pending_dec_slot, -1);
+        EXPECT_EQ(w2.c_nodes[0].visits, 2);
+        EXPECT_NEAR(w2.d_nodes[0].mean_score[rest_idx], 0.5 * (v_after_raw + v_dec_raw), 1e-2);
+
+        // Step-by-step separated Visit 1 -> Visit 2 (coalesced x3) -> Visit 3 using collect/finish!
+        mock2.reset_log();
+        Wctx w3(42ULL);
+        w3.create_decision_node(s0, e0, goal, db, &mock2, nullptr, true);
+        mock2.reset_log();
+        // Visit 1 (single item): after only
+        w3.simulate_root_batch_nn(1, s0, e0, goal, cfg, db, 0, &mock2);
+        EXPECT_EQ(mock2.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock2.batch_flags[0], (std::vector<int>{1}));
+        EXPECT_TRUE(!w3.c_nodes[0].has_cached_nn);
+
+        // Visit 2 (batch_k=3 all hitting c_nodes[0]): MUST coalesce into EXACTLY 1 dec eval!
+        mock2.reset_log();
+        w3.simulate_root_batch_nn(3, s0, e0, goal, cfg, db, 0, &mock2);
+        EXPECT_EQ(mock2.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock2.batch_flags[0], (std::vector<int>{0}));
+        EXPECT_TRUE(w3.c_nodes[0].has_cached_nn);
+        EXPECT_EQ(w3.c_nodes[0].decision_node_idx, -1);
+        EXPECT_EQ(w3.c_nodes[0].pending_after_slot, -1);
+        EXPECT_EQ(w3.c_nodes[0].pending_dec_slot, -1);
+        EXPECT_NEAR(w3.c_nodes[0].cached_policy_logits[50], 8.0f, 1e-5);
+        EXPECT_EQ(w3.c_nodes[0].visits, 4);
+        EXPECT_EQ(w3.c_nodes[0].virtual_loss, 0);
+        EXPECT_NEAR(w3.d_nodes[0].mean_score[rest_idx], (v_after_raw + 3.0 * v_dec_raw) / 4.0, 1e-2);
+
+        // Visit 3 (batch_k=2): expands c_nodes[0] from cached dec logits (ZERO sync dec eval!),
+        // creates DecisionNode[1] and evaluates child at depth=1 (after + dec mixed in 1 batch!)
+        mock2.reset_log();
+        w3.simulate_root_batch_nn(2, s0, e0, goal, cfg, db, 0, &mock2);
+        EXPECT_EQ(mock2.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock2.batch_flags[0], (std::vector<int>{1, 0}));
+        EXPECT_GE(w3.c_nodes[0].decision_node_idx, 1);
+        EXPECT_EQ(w3.c_nodes[0].pending_after_slot, -1);
+        EXPECT_EQ(w3.c_nodes[0].pending_dec_slot, -1);
+        // Verify child DecisionNode priors came from dec logits (ACT_REST dominant), NOT NaN from after
+        const auto& child_dn = w3.d_nodes[static_cast<std::size_t>(w3.c_nodes[0].decision_node_idx)];
+        int child_rest = -1;
+        for (std::size_t i = 0; i < child_dn.actions.size(); ++i) {
+            EXPECT_TRUE(std::isfinite(child_dn.priors[i]));
+            if (child_dn.actions[i].kind == ACT_REST) child_rest = static_cast<int>(i);
+        }
+        EXPECT_GE(child_rest, 0);
+        EXPECT_GT(child_dn.priors[child_rest], 0.9);
+    }
+
+    // 3b) Non-finite dec on Visit 2 must NOT poison has_cached_nn
+    {
+        AfterstateMockEval bad_dec;
+        bad_dec.preferred_dec_policy = 50;
+        bad_dec.nan_dec_value = true;
+        SearchConfig cfg;
+        cfg.max_simulations = 8;
+        cfg.num_threads = 1;
+        cfg.max_depth = 3;
+        cfg.nn_leaf_batch_size = 4;
+        cfg.pw_c = 0.1;
+        cfg.pw_alpha = 0.0;
+        cfg.use_afterstate = 1;
+
+        using Wctx = StochasticMcts<UafScenario>::WorkerContext;
+        Wctx w(42ULL);
+        bad_dec.nan_dec_value = false;
+        w.create_decision_node(s0, e0, goal, db, &bad_dec, nullptr, true);
+        bad_dec.nan_dec_value = true;
+        std::string cap_3b;
+        {
+            ScopedCerrCapture cap;
+            w.simulate_root_batch_nn(2, s0, e0, goal, cfg, db, 0, &bad_dec);
+            cap_3b = cap.str();
+        }
+        (void)cap_3b;
+        EXPECT_TRUE(!w.c_nodes[0].has_cached_nn);
+        EXPECT_EQ(w.c_nodes[0].pending_after_slot, -1);
+        EXPECT_EQ(w.c_nodes[0].pending_dec_slot, -1);
+        EXPECT_EQ(w.c_nodes[0].visits, 2);
+        EXPECT_EQ(w.c_nodes[0].virtual_loss, 0);
+        // Retry dec once value is finite again -> must recover cleanly and populate cache
+        bad_dec.nan_dec_value = false;
+        w.simulate_root_batch_nn(1, s0, e0, goal, cfg, db, 0, &bad_dec);
+        EXPECT_TRUE(w.c_nodes[0].has_cached_nn);
+        EXPECT_NEAR(w.c_nodes[0].cached_policy_logits[50], 8.0f, 1e-5);
+        EXPECT_EQ(w.c_nodes[0].visits, 3);
+        EXPECT_EQ(w.c_nodes[0].virtual_loss, 0);
+    }
+
+    // 3c) Non-batched simulate_root path follows the same 2-step state machine
+    {
+        AfterstateMockEval mock;
+        mock.preferred_dec_policy = 50;
+        SearchConfig cfg;
+        cfg.max_simulations = 16;
+        cfg.num_threads = 1;
+        cfg.max_depth = 3;
+        cfg.nn_leaf_batch_size = 1;
+        cfg.pw_c = 0.1;
+        cfg.pw_alpha = 0.0;
+        cfg.use_afterstate = 1;
+
+        using Wctx = StochasticMcts<UafScenario>::WorkerContext;
+        Wctx w(42ULL);
+        w.create_decision_node(s0, e0, goal, db, &mock, nullptr, true);
+        mock.reset_log();
+        (void)w.simulate_root(s0, e0, goal, cfg, db, 0, &mock);
+        EXPECT_EQ(mock.batch_flags.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(mock.batch_flags[0], (std::vector<int>{1}));
+        EXPECT_TRUE(!w.c_nodes[0].has_cached_nn);
+        (void)w.simulate_root(s0, e0, goal, cfg, db, 0, &mock);
+        EXPECT_EQ(mock.batch_flags.size(), static_cast<std::size_t>(2));
+        EXPECT_EQ(mock.batch_flags[1], (std::vector<int>{0}));
+        EXPECT_TRUE(w.c_nodes[0].has_cached_nn);
+        (void)w.simulate_root(s0, e0, goal, cfg, db, 0, &mock);
+        EXPECT_GE(w.c_nodes[0].decision_node_idx, 1);
+    }
+
+    // 3d) use_afterstate=0 rollback emits ZERO afterstate calls and matches single-stage V_dec bit-for-bit
+    {
+        AfterstateMockEval mock_after_off;
+        mock_after_off.after_supported = true;
+        mock_after_off.preferred_dec_policy = 4;
+
+        AfterstateMockEval mock_single_stage;
+        mock_single_stage.after_supported = false;
+        mock_single_stage.preferred_dec_policy = 4;
+
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 32;
+        cfg.num_threads = 1;
+        cfg.max_depth = 3;
+        cfg.nn_leaf_batch_size = 8;
+        cfg.seed = 20265699ULL;
+        cfg.use_afterstate = 0;
+
+        const SearchResult res_off = StochasticMcts<UafScenario>::search_with_nn(
+            s0, e0, goal, cfg, db, &mock_after_off);
+        const SearchResult res_v1 = StochasticMcts<UafScenario>::search_with_nn(
+            s0, e0, goal, cfg, db, &mock_single_stage);
+
+        for (const auto& bf : mock_after_off.batch_flags) {
+            for (int f : bf) EXPECT_EQ(f, 0);
+        }
+        EXPECT_EQ(res_off.best_action, res_v1.best_action);
+        EXPECT_EQ(res_off.candidates.size(), res_v1.candidates.size());
+        for (std::size_t i = 0; i < res_off.candidates.size(); ++i) {
+            EXPECT_EQ(res_off.candidates[i].action, res_v1.candidates[i].action);
+            EXPECT_EQ(res_off.candidates[i].visits, res_v1.candidates[i].visits);
+            EXPECT_EQ(res_off.candidates[i].score_mean, res_v1.candidates[i].score_mean);
+            EXPECT_EQ(res_off.candidates[i].score_std, res_v1.candidates[i].score_std);
+        }
+    }
+
+    // 3e) Mixed dec/after batch via AsyncBatchedUafEvaluator completes cleanly
+    {
+        auto mock_async = std::make_shared<AfterstateMockEval>();
+        mock_async->preferred_dec_policy = 4;
+        AsyncBatchedUafEvaluator batched(mock_async, BatchedEvalConfig{16, 1000});
+        EXPECT_TRUE(batched.supports_afterstate());
+        EXPECT_EQ(batched.aux_mode(), UafAuxMode::Residual);
+
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 48;
+        cfg.num_threads = 2;
+        cfg.max_depth = 3;
+        cfg.nn_leaf_batch_size = 8;
+        cfg.seed = 20265688ULL;
+        cfg.use_afterstate = 1;
+
+        const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(
+            s0, e0, goal, cfg, db, &batched);
+        EXPECT_EQ(sr.simulations_run, 48);
+        bool saw_after = false;
+        bool saw_dec = false;
+        for (const auto& bf : mock_async->batch_flags) {
+            for (int f : bf) {
+                if (f == 1) saw_after = true;
+                else saw_dec = true;
+            }
+        }
+        EXPECT_TRUE(saw_after);
+        EXPECT_TRUE(saw_dec);
+    }
 }
 
 int main() {

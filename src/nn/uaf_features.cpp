@@ -25,6 +25,43 @@ int uaf_action_to_policy_index(Action a) noexcept {
     }
 }
 
+void uaf_apply_afterstate_mask(std::span<float> tokens) noexcept {
+    if (tokens.size() < static_cast<std::size_t>(kUafInputFloats)) {
+        return;
+    }
+    // Token 0: keep all 48 slots.
+    // Tokens 1..6 (cards): zero tok[24] (is_hint), tok[25..29] (card_pos), tok[47] (is_card_shining).
+    for (int i = 0; i < 6; ++i) {
+        float* tok = tokens.data() + (1 + i) * kUafTokenDim;
+        tok[24] = 0.0f;
+        for (int k = 25; k <= 29; ++k) {
+            tok[k] = 0.0f;
+        }
+        tok[47] = 0.0f;
+    }
+    // Tokens 7..11 (facilities): zero tok[0..2] (turn_colors), tok[6] (uaf_effective_level),
+    // tok[7] (train_level_gain), tok[8..13] (train_value), tok[14] (train_energy),
+    // tok[15] (train_fail_rate), tok[16] (train_shining_num), tok[17] (color_counts),
+    // tok[25..27] (has_director/reporter/noncard_ryoka), tok[38..47] (post-consult summary & heat trig).
+    for (int t = 0; t < 5; ++t) {
+        float* tok = tokens.data() + (7 + t) * kUafTokenDim;
+        for (int k = 0; k <= 2; ++k) {
+            tok[k] = 0.0f;
+        }
+        for (int k = 6; k <= 17; ++k) {
+            tok[k] = 0.0f;
+        }
+        for (int k = 25; k <= 27; ++k) {
+            tok[k] = 0.0f;
+        }
+        for (int k = 38; k <= 47; ++k) {
+            tok[k] = 0.0f;
+        }
+    }
+    // Token 12: keep tok[1..47], set tok[0] = 1.0f.
+    tokens[kUafV1NumTokens * kUafTokenDim] = 1.0f;
+}
+
 bool uaf_encode_tokens(
     const BaseState& s,
     const UafExtraState& extra,
@@ -37,24 +74,26 @@ bool uaf_encode_tokens(
     }
     std::fill(out_tokens.begin(), out_tokens.begin() + kUafInputFloats, 0.0f);
 
-    // Precompute card facility positions (0..4, or -1 if absent)
+    // Precompute card facility positions (0..4, or -1 if absent); skipped when is_afterstate.
     std::array<int, 6> card_pos{-1, -1, -1, -1, -1, -1};
     std::array<bool, 5> has_director{false, false, false, false, false};
     std::array<bool, 5> has_reporter{false, false, false, false, false};
     std::array<bool, 5> has_noncard_ryoka{false, false, false, false, false};
 
-    for (int t = 0; t < 5; ++t) {
-        for (int h = 0; h < 5; ++h) {
-            const int pid = s.distribution[t][h];
-            if (pid < 0) break;
-            if (pid < 6) {
-                card_pos[pid] = t;
-            } else if (pid == 6) {
-                has_director[t] = true;
-            } else if (pid == 7) {
-                has_reporter[t] = true;
-            } else if (pid == 8) {
-                has_noncard_ryoka[t] = true;
+    if (!is_afterstate) {
+        for (int t = 0; t < 5; ++t) {
+            for (int h = 0; h < 5; ++h) {
+                const int pid = s.distribution[t][h];
+                if (pid < 0) break;
+                if (pid < 6) {
+                    card_pos[pid] = t;
+                } else if (pid == 6) {
+                    has_director[t] = true;
+                } else if (pid == 7) {
+                    has_reporter[t] = true;
+                } else if (pid == 8) {
+                    has_noncard_ryoka[t] = true;
+                }
             }
         }
     }
@@ -195,10 +234,11 @@ bool uaf_encode_tokens(
             (p.kind == PERSON_SUPPORT_CARD && p.bond >= db.constants.shining_bond_threshold) ||
             (p.kind == PERSON_GROUP_CARD && p.friend_stage == 3);
         tok[23] = shining_ready ? 1.0f : 0.0f;
-        tok[24] = p.is_hint ? 1.0f : 0.0f;
-
-        if (card_pos[i] >= 0 && card_pos[i] < 5) {
-            tok[25 + card_pos[i]] = 1.0f;
+        if (!is_afterstate) {
+            tok[24] = p.is_hint ? 1.0f : 0.0f;
+            if (card_pos[i] >= 0 && card_pos[i] < 5) {
+                tok[25 + card_pos[i]] = 1.0f;
+            }
         }
         tok[30] = static_cast<float>(p.friend_stage) / 3.0f;
         tok[31] = static_cast<float>(cr.card_level) / 50.0f;
@@ -227,17 +267,14 @@ bool uaf_encode_tokens(
                 static_cast<float>(db.uaf.ryoka.high_bond_threshold - static_cast<int>(p.bond)) / 60.0f,
                 0.0f, 1.0f);
         }
-        tok[47] = (card_pos[i] >= 0 && card_pos[i] < 5 &&
-                   is_card_shining(s, i, card_pos[i], db.constants)) ? 1.0f : 0.0f;
+        if (!is_afterstate) {
+            tok[47] = (card_pos[i] >= 0 && card_pos[i] < 5 &&
+                       is_card_shining(s, i, card_pos[i], db.constants)) ? 1.0f : 0.0f;
+        }
     }
 
-    // Precompute color counts & post-consultation per-facility reachable summaries
+    // Precompute color counts & post-consultation per-facility reachable summaries (skipped when is_afterstate).
     std::array<int, 3> color_counts{0, 0, 0};
-    for (int t = 0; t < 5; ++t) {
-        const int col = std::clamp<int>(extra.turn_colors[t], 0, 2);
-        color_counts[col]++;
-    }
-
     std::array<std::array<int, 3>, 5> best_primary{};
     std::array<std::array<int, 3>, 5> best_pt{};
     std::array<std::array<int, 3>, 5> best_lv_sum{};
@@ -249,37 +286,44 @@ bool uaf_encode_tokens(
         best_heat_trig[t] = 0;
     }
 
-    auto record_board = [&](const BaseState& sb, const UafExtraState& eb, int filter_dst_color) noexcept {
-        std::array<int, 3> lv_gain_sum{0, 0, 0};
-        for (int i = 0; i < 5; ++i) {
-            const int c = std::clamp<int>(eb.turn_colors[i], 0, 2);
-            const int cur_lv = static_cast<int>(eb.sport_levels[c][i]);
-            const int d = std::max(0, std::min(max_sport_lv - cur_lv, static_cast<int>(eb.train_level_gain[i])));
-            lv_gain_sum[c] += d;
-        }
-        std::array<int, 3> trig_by_color{0, 0, 0};
-        for (int c = 0; c < 3; ++c) {
-            trig_by_color[c] = (live_color_lv[c] + lv_gain_sum[c]) / heat_step - live_color_lv[c] / heat_step;
-        }
+    if (!is_afterstate) {
         for (int t = 0; t < 5; ++t) {
-            const int c = std::clamp<int>(eb.turn_colors[t], 0, 2);
-            if (filter_dst_color >= 0 && c != filter_dst_color) continue;
-            best_primary[t][c] = std::max(best_primary[t][c], static_cast<int>(sb.train_value[t][t]));
-            best_pt[t][c] = std::max(best_pt[t][c], static_cast<int>(sb.train_value[t][STAT_PT]));
-            best_lv_sum[t][c] = std::max(best_lv_sum[t][c], lv_gain_sum[c]);
-            best_heat_trig[t] = std::max(best_heat_trig[t], trig_by_color[c]);
+            const int col = std::clamp<int>(extra.turn_colors[t], 0, 2);
+            color_counts[col]++;
         }
-    };
 
-    record_board(s, extra, -1);
-    if (!s.is_mandatory_race_turn && s.turn < s.total_turns && extra.consultations_left > 0) {
-        static constexpr std::array<int8_t, 10> kConsultTo = {-1, 1, 2, 0, 2, 0, 1, 0, 1, 2};
-        for (int16_t xt = 1; xt <= 9; ++xt) {
-            if (!uaf_is_consult_legal(extra, xt)) continue;
-            BaseState s_tmp = s;
-            UafExtraState e_tmp = extra;
-            uaf_apply_consult(s_tmp, e_tmp, xt, db);
-            record_board(s_tmp, e_tmp, kConsultTo[xt]);
+        auto record_board = [&](const BaseState& sb, const UafExtraState& eb, int filter_dst_color) noexcept {
+            std::array<int, 3> lv_gain_sum{0, 0, 0};
+            for (int i = 0; i < 5; ++i) {
+                const int c = std::clamp<int>(eb.turn_colors[i], 0, 2);
+                const int cur_lv = static_cast<int>(eb.sport_levels[c][i]);
+                const int d = std::max(0, std::min(max_sport_lv - cur_lv, static_cast<int>(eb.train_level_gain[i])));
+                lv_gain_sum[c] += d;
+            }
+            std::array<int, 3> trig_by_color{0, 0, 0};
+            for (int c = 0; c < 3; ++c) {
+                trig_by_color[c] = (live_color_lv[c] + lv_gain_sum[c]) / heat_step - live_color_lv[c] / heat_step;
+            }
+            for (int t = 0; t < 5; ++t) {
+                const int c = std::clamp<int>(eb.turn_colors[t], 0, 2);
+                if (filter_dst_color >= 0 && c != filter_dst_color) continue;
+                best_primary[t][c] = std::max(best_primary[t][c], static_cast<int>(sb.train_value[t][t]));
+                best_pt[t][c] = std::max(best_pt[t][c], static_cast<int>(sb.train_value[t][STAT_PT]));
+                best_lv_sum[t][c] = std::max(best_lv_sum[t][c], lv_gain_sum[c]);
+                best_heat_trig[t] = std::max(best_heat_trig[t], trig_by_color[c]);
+            }
+        };
+
+        record_board(s, extra, -1);
+        if (!s.is_mandatory_race_turn && s.turn < s.total_turns && extra.consultations_left > 0) {
+            static constexpr std::array<int8_t, 10> kConsultTo = {-1, 1, 2, 0, 2, 0, 1, 0, 1, 2};
+            for (int16_t xt = 1; xt <= 9; ++xt) {
+                if (!uaf_is_consult_legal(extra, xt)) continue;
+                BaseState s_tmp = s;
+                UafExtraState e_tmp = extra;
+                uaf_apply_consult(s_tmp, e_tmp, xt, db);
+                record_board(s_tmp, e_tmp, kConsultTo[xt]);
+            }
         }
     }
 
@@ -299,29 +343,33 @@ bool uaf_encode_tokens(
     const float consecutive_races_norm = std::clamp(static_cast<float>(s.consecutive_races) / 4.0f, 0.0f, 1.0f);
     for (int t = 0; t < 5; ++t) {
         float* tok = out_tokens.data() + (7 + t) * kUafTokenDim;
-        const int col = std::clamp<int>(extra.turn_colors[t], 0, 2);
-        tok[col] = 1.0f;
         for (int c = 0; c < 3; ++c) {
             tok[3 + c] = static_cast<float>(extra.sport_levels[c][t]) / 100.0f;
         }
-        const int eff_lv = uaf_effective_level(s, extra, t, db);
-        tok[6] = static_cast<float>(eff_lv) / 4.0f;
-        tok[7] = static_cast<float>(extra.train_level_gain[t]) / 16.0f;
-        for (int i = 0; i < 6; ++i) {
-            tok[8 + i] = static_cast<float>(s.train_value[t][i]) / 100.0f;
+        if (!is_afterstate) {
+            const int col = std::clamp<int>(extra.turn_colors[t], 0, 2);
+            tok[col] = 1.0f;
+            const int eff_lv = uaf_effective_level(s, extra, t, db);
+            tok[6] = static_cast<float>(eff_lv) / 4.0f;
+            tok[7] = static_cast<float>(extra.train_level_gain[t]) / 16.0f;
+            for (int i = 0; i < 6; ++i) {
+                tok[8 + i] = static_cast<float>(s.train_value[t][i]) / 100.0f;
+            }
+            tok[14] = static_cast<float>(s.train_energy[t]) / 50.0f;
+            tok[15] = static_cast<float>(s.train_fail_rate[t]) / 100.0f;
+            tok[16] = static_cast<float>(s.train_shining_num[t]) / 5.0f;
+            tok[17] = static_cast<float>(color_counts[col]) / 5.0f;
         }
-        tok[14] = static_cast<float>(s.train_energy[t]) / 50.0f;
-        tok[15] = static_cast<float>(s.train_fail_rate[t]) / 100.0f;
-        tok[16] = static_cast<float>(s.train_shining_num[t]) / 5.0f;
-        tok[17] = static_cast<float>(color_counts[col]) / 5.0f;
         // Reuse slot 18 (previously exact duplicate of tok[32 + col]) for consecutive_races_norm,
         // keeping 12x48 tensor shape & 2608B shard format invariant with zero unique info loss.
         tok[18] = consecutive_races_norm;
         tok[19 + t] = 1.0f;  // Facility identity one-hot
         tok[24] = 1.0f;      // Facility token marker
-        tok[25] = has_director[t] ? 1.0f : 0.0f;
-        tok[26] = has_reporter[t] ? 1.0f : 0.0f;
-        tok[27] = has_noncard_ryoka[t] ? 1.0f : 0.0f;
+        if (!is_afterstate) {
+            tok[25] = has_director[t] ? 1.0f : 0.0f;
+            tok[26] = has_reporter[t] ? 1.0f : 0.0f;
+            tok[27] = has_noncard_ryoka[t] ? 1.0f : 0.0f;
+        }
         const int raw_stat = internal_to_raw_stat(static_cast<int>(s.stats[t]));
         const int raw_cap = internal_to_raw_stat(static_cast<int>(s.stat_caps[t]));
         tok[28] = static_cast<float>(raw_stat) / 2000.0f;
@@ -336,11 +384,15 @@ bool uaf_encode_tokens(
                 tok[32 + c] = std::clamp(static_cast<float>(c_gap) / 50.0f, -1.0f, 1.0f);
             }
             tok[35 + c] = static_cast<float>(eff_lv_for_color(c, t)) / 4.0f;
-            tok[38 + c] = std::clamp(static_cast<float>(best_primary[t][c]) / 100.0f, 0.0f, 3.0f);
-            tok[41 + c] = std::clamp(static_cast<float>(best_pt[t][c]) / 100.0f, 0.0f, 3.0f);
-            tok[44 + c] = std::clamp(static_cast<float>(best_lv_sum[t][c]) / 40.0f, 0.0f, 2.0f);
+            if (!is_afterstate) {
+                tok[38 + c] = std::clamp(static_cast<float>(best_primary[t][c]) / 100.0f, 0.0f, 3.0f);
+                tok[41 + c] = std::clamp(static_cast<float>(best_pt[t][c]) / 100.0f, 0.0f, 3.0f);
+                tok[44 + c] = std::clamp(static_cast<float>(best_lv_sum[t][c]) / 40.0f, 0.0f, 2.0f);
+            }
         }
-        tok[47] = std::clamp(static_cast<float>(best_heat_trig[t]) * 0.5f, 0.0f, 1.0f);
+        if (!is_afterstate) {
+            tok[47] = std::clamp(static_cast<float>(best_heat_trig[t]) * 0.5f, 0.0f, 1.0f);
+        }
     }
 
     // Token 12: v2 Meta & Planning Features (48 floats, frozen contract §5.2)

@@ -91,13 +91,24 @@ def infer_ckpt_metadata(ckpt: Any) -> Dict[str, Any]:
     if num_tokens not in (V1_NUM_TOKENS, V2_NUM_TOKENS):
         raise ValueError(f"Unsupported checkpoint num_tokens={num_tokens}; expected 12 or 13.")
 
+    sd_has_after = isinstance(sd, dict) and any(k.startswith("afterstate_value_head.") for k in sd)
     cfg_after = arch_cfg.get("has_afterstate")
     top_after = ckpt.get("has_afterstate") if is_dict else None
     if cfg_after is not None and top_after is not None and bool(cfg_after) != bool(top_after):
         raise ValueError(
             f"Checkpoint has_afterstate conflict: arch_config={cfg_after}, top_level={top_after}"
         )
-    has_afterstate = bool(cfg_after if cfg_after is not None else (top_after if top_after is not None else False))
+    explicit_after = cfg_after if cfg_after is not None else top_after
+    if explicit_after is not None and bool(explicit_after) != sd_has_after:
+        raise ValueError(
+            f"Checkpoint has_afterstate conflict: metadata={bool(explicit_after)}, "
+            f"state_dict_has_afterstate_head={sd_has_after}"
+        )
+    has_afterstate = bool(explicit_after) if explicit_after is not None else sd_has_after
+    if has_afterstate and num_tokens != V2_NUM_TOKENS:
+        raise ValueError(
+            f"Checkpoint has_afterstate=True requires num_tokens=13, got num_tokens={num_tokens}."
+        )
 
     cfg_aux = arch_cfg.get("aux_mode")
     top_aux = ckpt.get("aux_mode") if is_dict else None
@@ -157,9 +168,9 @@ if HAS_TORCH:
     class UafStandardNet(nn.Module):
         """
         Entity-Attention + ResMLP primary network.
-        M1 defaults to 13x48 input, 3 outputs (has_afterstate=False), residual aux head
-        (~1,268,222 params; v1 12-token control = ~1,268,094 params).
-        The 4th afterstate_value_head is added in M2.
+        Supports 12-token v1 compat (3 outputs), 13-token M1 (3 outputs, residual aux,
+        1,268,222 params), and 13-token M2 (4 independent FP32 outputs with
+        afterstate_value_head, 1,309,824 params; zero in-graph torch.where).
         """
 
         def __init__(
@@ -182,13 +193,14 @@ if HAS_TORCH:
             aux = str(aux_mode).lower()
             if aux not in ("residual", "absolute"):
                 raise ValueError(f"Unsupported aux_mode={aux_mode!r}; expected 'residual' or 'absolute'.")
-            if bool(has_afterstate):
-                raise NotImplementedError(
-                    "afterstate_value_head is scheduled for M2; use has_afterstate=False in M1."
+            has_after = bool(has_afterstate)
+            if has_after and nt != V2_NUM_TOKENS:
+                raise ValueError(
+                    f"has_afterstate=True requires num_tokens={V2_NUM_TOKENS}, got {nt}."
                 )
 
             self.num_tokens = nt
-            self.has_afterstate = False
+            self.has_afterstate = has_after
             self.aux_mode = aux
             self.input_floats = nt * TOKEN_DIM
 
@@ -201,7 +213,7 @@ if HAS_TORCH:
                 "num_res_blocks": int(num_res_blocks),
                 "value_hidden": int(value_hidden),
                 "num_tokens": nt,
-                "has_afterstate": False,
+                "has_afterstate": has_after,
                 "aux_mode": aux,
             }
             self.token_proj = nn.Linear(TOKEN_DIM, d_model)
@@ -224,15 +236,19 @@ if HAS_TORCH:
             self.res_blocks = nn.ModuleList([_ResBlock(res_hidden) for _ in range(num_res_blocks)])
 
             self.policy_head = nn.Linear(res_hidden, POLICY_SIZE)
-            if int(value_hidden) > 0:
-                self.value_head = nn.Sequential(
-                    nn.Linear(res_hidden, int(value_hidden)),
-                    nn.LayerNorm(int(value_hidden)),
-                    nn.SiLU(),
-                    nn.Linear(int(value_hidden), 2),
-                )
-            else:
-                self.value_head = nn.Linear(res_hidden, 2)
+
+            def _make_value_head() -> nn.Module:
+                if int(value_hidden) > 0:
+                    return nn.Sequential(
+                        nn.Linear(res_hidden, int(value_hidden)),
+                        nn.LayerNorm(int(value_hidden)),
+                        nn.SiLU(),
+                        nn.Linear(int(value_hidden), 2),
+                    )
+                return nn.Linear(res_hidden, 2)
+
+            self.value_head = _make_value_head()
+            self.afterstate_value_head: nn.Module | None = _make_value_head() if has_after else None
             self.aux_head = nn.Linear(res_hidden, 6)
 
             nn.init.normal_(self.token_pos_emb, mean=0.0, std=0.02)
@@ -240,7 +256,7 @@ if HAS_TORCH:
         def config_dict(self) -> Dict[str, Any]:
             return dict(self._arch_config)
 
-        def forward(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def forward(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, ...]:
             if tokens.dim() == 2:
                 if not torch.jit.is_tracing() and tokens.shape[1] != self.input_floats:
                     raise ValueError(
@@ -265,6 +281,11 @@ if HAS_TORCH:
                 z = blk(z)
             val = self.value_head(z)
             val = torch.cat([val[:, :1], val[:, 1:2].clamp(-4.0, 2.5)], dim=-1)
+            if self.has_afterstate:
+                assert self.afterstate_value_head is not None
+                aval = self.afterstate_value_head(z)
+                aval = torch.cat([aval[:, :1], aval[:, 1:2].clamp(-4.0, 2.5)], dim=-1)
+                return self.policy_head(z), val, aval, self.aux_head(z)
             return self.policy_head(z), val, self.aux_head(z)
 
     class UafLiteMlpNet(nn.Module):

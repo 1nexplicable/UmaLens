@@ -98,6 +98,7 @@ struct SelfplayConfig {
     int midgame_inject_min_turn = 1;    // Early-mid injection window start (inclusive)
     int midgame_inject_max_turn = 20;   // Early-mid injection window end (inclusive)
     int early_explore_turns = 14;       // Standard AlphaZero opening visit-proportional exploration [0, early_explore_turns)
+    uint8_t use_afterstate = 0;         // M2 research switch (default off): afterstate leaf evaluation when model supports_afterstate()
 };
 
 struct SelfplayStats {

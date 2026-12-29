@@ -12,6 +12,7 @@ from typing import Dict, List, Set, Tuple
 import numpy as np
 
 try:
+    from training.dataset import apply_afterstate_mask
     from training.model import (
         TOKEN_DIM,
         UafLiteMlpNet,
@@ -23,6 +24,7 @@ try:
         infer_ckpt_metadata,
     )
 except ImportError:
+    from dataset import apply_afterstate_mask
     from model import (
         TOKEN_DIM,
         UafLiteMlpNet,
@@ -43,11 +45,24 @@ except ImportError as exc:  # pragma: no cover
 INT8_EXCLUDE_KEYS: Tuple[str, ...] = (
     "policy_head",
     "value_head",
+    "afterstate_value_head",
     "aux_head",
     "token_proj",
     "pool_proj",
     "encoder",
 )
+
+OUTPUT_NAMES_3: Tuple[str, ...] = ("policy_logits", "value_mu_logstd", "aux_final_panel")
+OUTPUT_NAMES_4: Tuple[str, ...] = (
+    "policy_logits",
+    "value_mu_logstd",
+    "afterstate_value_mu_logstd",
+    "aux_final_panel",
+)
+
+
+def _output_names_for_afterstate(has_afterstate: bool) -> Tuple[str, ...]:
+    return OUTPUT_NAMES_4 if has_afterstate else OUTPUT_NAMES_3
 
 QUANT_OP_TYPES: Set[str] = {
     "DynamicQuantizeLinear",
@@ -127,6 +142,7 @@ FP16_POLICY_KL_LIMIT = 5e-3
 FP16_POLICY_TOP1_KL_TOL = 1e-3
 FP16_HEAD_MAX_LIMITS: Dict[str, float] = {
     "value_mu_logstd": 5e-3,
+    "afterstate_value_mu_logstd": 5e-3,
     "aux_final_panel": 8e-3,
 }
 
@@ -267,6 +283,47 @@ def _build_ort_session(
     return sess, provider
 
 
+def _make_verify_cases(
+    b: int,
+    num_tokens: int,
+    seed: int,
+    *,
+    has_afterstate: bool,
+) -> List[Tuple[str, torch.Tensor]]:
+    """Build deterministic verification cases covering dec/after and -1.0 sentinels."""
+    gen = torch.Generator(device="cpu").manual_seed(seed + b)
+    normal_x = torch.rand(b, num_tokens, TOKEN_DIM, generator=gen, dtype=torch.float32)
+    sentinel_x = _make_sentinel_batch(b, num_tokens, seed)
+    if not has_afterstate:
+        return [("normal", normal_x), ("sentinel-1", sentinel_x)]
+
+    normal_x[:, 12, 0] = 0.0
+    if b == 1:
+        sentinel_x[:, 12, 0] = 0.0
+        after_normal = apply_afterstate_mask(normal_x)
+        after_sentinel = apply_afterstate_mask(sentinel_x)
+        return [
+            ("dec", normal_x),
+            ("after", after_normal),
+            ("dec_sentinel-1", sentinel_x),
+            ("after_sentinel-1", after_sentinel),
+        ]
+
+    mixed_normal = normal_x.clone()
+    mixed_normal[1::2] = apply_afterstate_mask(mixed_normal[1::2])
+
+    mixed_sentinel = sentinel_x.clone()
+    # Keep even rows as dec (including full -1.0 row when b >= 4); mask odd rows as afterstate.
+    if b >= 4:
+        mixed_sentinel[:-2:2, 12, 0] = 0.0
+        mixed_sentinel[-2, :, :] = -1.0  # dec full -1.0 stress row
+        mixed_sentinel[-1, :, :] = -1.0  # masked below -> afterstate with -1.0 preserved slots
+    else:
+        mixed_sentinel[::2, 12, 0] = 0.0
+    mixed_sentinel[1::2] = apply_afterstate_mask(mixed_sentinel[1::2])
+    return [("mixed", mixed_normal), ("mixed_sentinel-1", mixed_sentinel)]
+
+
 def verify_onnx_in_ort(
     onnx_path: str,
     model: torch.nn.Module,
@@ -284,6 +341,7 @@ def verify_onnx_in_ort(
     provider: str = "CPUExecutionProvider",
     seed: int = 20260401,
     expected_metadata: Dict[str, str] | None = None,
+    has_afterstate: bool | None = None,
 ) -> None:
     sess, provider_label = _build_ort_session(
         onnx_path,
@@ -299,19 +357,23 @@ def verify_onnx_in_ort(
                 f"{tag} [{provider_label}] metadata mismatch for {k}: expected {v!r}, got {actual_meta.get(k)!r}"
             )
 
+    use_afterstate = bool(getattr(model, "has_afterstate", False)) if has_afterstate is None else bool(has_afterstate)
     size_kb = os.path.getsize(onnx_path) / 1024.0
-    out_names = ["policy_logits", "value_mu_logstd", "aux_final_panel"]
+    out_names = list(_output_names_for_afterstate(use_afterstate))
 
     for b in batch_sizes:
-        gen = torch.Generator(device="cpu").manual_seed(seed + b)
-        normal_x = torch.rand(b, num_tokens, TOKEN_DIM, generator=gen, dtype=torch.float32)
-        sentinel_x = _make_sentinel_batch(b, num_tokens, seed)
-        for case_name, x in (("normal", normal_x), ("sentinel-1", sentinel_x)):
+        for case_name, x in _make_verify_cases(b, num_tokens, seed, has_afterstate=use_afterstate):
             with torch.no_grad():
                 pt_out = [t.numpy() for t in model(x)]
             ort_out = sess.run(out_names, {"tokens": x.numpy()})
+            assert len(pt_out) == len(out_names) and len(ort_out) == len(out_names), (
+                f"{tag} [{provider_label}] output count mismatch: expected {len(out_names)}, "
+                f"pt={len(pt_out)}, ort={len(ort_out)}"
+            )
+            dec_mask = (x[:, 12, 0].numpy() < 0.5) if use_afterstate else np.ones((b,), dtype=bool)
             diffs = []
             for name, a, o in zip(out_names, pt_out, ort_out):
+                check_kl_inline = (name == "policy_logits" and policy_kl_limit is not None and bool(dec_mask.all()))
                 metrics = check_output_parity(
                     name,
                     a,
@@ -321,9 +383,25 @@ def verify_onnx_in_ort(
                     head_max_diff_limits=head_max_diff_limits,
                     policy_rel_max_limit=policy_rel_max_limit,
                     policy_mean_diff_limit=policy_mean_diff_limit,
-                    policy_kl_limit=policy_kl_limit,
+                    policy_kl_limit=policy_kl_limit if check_kl_inline else None,
                     context=f"{tag} [{provider_label}] B={b} {case_name}",
                 )
+                if name == "policy_logits" and policy_kl_limit is not None and not check_kl_inline and bool(dec_mask.any()):
+                    # Enforce policy KL/top-1 strictly on dec (is_afterstate=0) rows inside mixed batches.
+                    dec_metrics = check_output_parity(
+                        name,
+                        a[dec_mask],
+                        o[dec_mask],
+                        max_diff_limit=max_diff_limit,
+                        mean_diff_limit=mean_diff_limit,
+                        head_max_diff_limits=head_max_diff_limits,
+                        policy_rel_max_limit=policy_rel_max_limit,
+                        policy_mean_diff_limit=policy_mean_diff_limit,
+                        policy_kl_limit=policy_kl_limit,
+                        context=f"{tag} [{provider_label}] B={b} {case_name}[dec]",
+                    )
+                    metrics["max_kl"] = dec_metrics["max_kl"]
+                    metrics["top1_agree"] = dec_metrics["top1_agree"]
                 extra = ""
                 if "max_kl" in metrics:
                     extra = (
@@ -418,7 +496,7 @@ def _collect_trunk_boundaries(fp32_proto, arch: str) -> Tuple[Set[str], Set[str]
     if arch == "standard":
         trunk_nodes = [n for n in fp32_proto.graph.node if "res_blocks" in n.name]
     else:
-        head_keys = ("policy_head", "value_head", "aux_head")
+        head_keys = ("policy_head", "value_head", "afterstate_value_head", "aux_head")
         trunk_nodes = [n for n in fp32_proto.graph.node if not any(k in n.name for k in head_keys)]
     if not trunk_nodes:
         raise AssertionError(f"Could not locate quantizable trunk nodes for arch={arch!r}")
@@ -833,15 +911,14 @@ def export_checkpoint(
 
     os.makedirs(os.path.dirname(os.path.abspath(out_fp32_path)), exist_ok=True)
     dummy = torch.randn(4, num_tokens, TOKEN_DIM, dtype=torch.float32)
+    out_names = _output_names_for_afterstate(has_afterstate)
 
     export_kwargs = {
         "input_names": ["tokens"],
-        "output_names": ["policy_logits", "value_mu_logstd", "aux_final_panel"],
+        "output_names": list(out_names),
         "dynamic_axes": {
             "tokens": {0: "batch"},
-            "policy_logits": {0: "batch"},
-            "value_mu_logstd": {0: "batch"},
-            "aux_final_panel": {0: "batch"},
+            **{name: {0: "batch"} for name in out_names},
         },
         "opset_version": 17,
     }
@@ -862,7 +939,6 @@ def export_checkpoint(
     if do_fp16:
         from onnxconverter_common import float16
 
-        out_names = ("policy_logits", "value_mu_logstd", "aux_final_panel")
         m_fp32 = onnx.load(out_fp32_path)
         _materialize_initializer_identities(m_fp32)
         cast_float_nodes = [
@@ -919,13 +995,15 @@ def export_checkpoint(
             # Re-write metadata AFTER quantize_dynamic (ORT quantizer can strip metadata_props).
             write_onnx_metadata(int8_path, expected_metadata)
             assert_ort_metadata(int8_path, expected_metadata)
-            gstats = assert_int8_unquantized_graph(expanded_path, int8_path, arch=arch)
+            gstats = assert_int8_unquantized_graph(
+                expanded_path, int8_path, arch=arch, output_names=out_names
+            )
         outputs["int8"] = int8_path
         print(
             f"Exported INT8 ONNX (excluded {len(int8_exclude)} nodes, graph_check={gstats}) -> {int8_path}"
         )
 
-    # Mandatory ORT numerical + metadata verification (normal + -1.0 sentinel inputs).
+    # Mandatory ORT numerical + metadata verification (is_afterstate=0/1 when enabled + -1.0 sentinel inputs).
     verify_onnx_in_ort(
         out_fp32_path,
         model,
@@ -935,6 +1013,7 @@ def export_checkpoint(
         max_diff_limit=1e-4,
         provider="CPUExecutionProvider",
         expected_metadata=expected_metadata,
+        has_afterstate=has_afterstate,
     )
     if do_fp16:
         verify_onnx_in_ort(
@@ -951,6 +1030,7 @@ def export_checkpoint(
             policy_kl_limit=FP16_POLICY_KL_LIMIT,
             provider="CPUExecutionProvider",
             expected_metadata=expected_metadata,
+            has_afterstate=has_afterstate,
         )
     if do_int8:
         verify_onnx_in_ort(
@@ -962,6 +1042,7 @@ def export_checkpoint(
             max_diff_limit=None,
             provider="CPUExecutionProvider",
             expected_metadata=expected_metadata,
+            has_afterstate=has_afterstate,
         )
 
     if "DmlExecutionProvider" in ort.get_available_providers():
@@ -974,6 +1055,7 @@ def export_checkpoint(
             max_diff_limit=1e-4,
             provider="DmlExecutionProvider",
             expected_metadata=expected_metadata,
+            has_afterstate=has_afterstate,
         )
         if do_fp16:
             verify_onnx_in_ort(
@@ -990,6 +1072,7 @@ def export_checkpoint(
                 policy_kl_limit=FP16_POLICY_KL_LIMIT,
                 provider="DmlExecutionProvider",
                 expected_metadata=expected_metadata,
+                has_afterstate=has_afterstate,
             )
 
     if "CUDAExecutionProvider" in ort.get_available_providers():
@@ -1003,6 +1086,7 @@ def export_checkpoint(
             provider="CUDAExecutionProvider",
             cuda_use_tf32=False,
             expected_metadata=expected_metadata,
+            has_afterstate=has_afterstate,
         )
         if do_fp16:
             verify_onnx_in_ort(
@@ -1018,7 +1102,9 @@ def export_checkpoint(
                 policy_mean_diff_limit=FP16_POLICY_MEAN_ABS_LIMIT,
                 policy_kl_limit=FP16_POLICY_KL_LIMIT,
                 provider="CUDAExecutionProvider",
+                cuda_use_tf32=False,
                 expected_metadata=expected_metadata,
+                has_afterstate=has_afterstate,
             )
 
     return outputs

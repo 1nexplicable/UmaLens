@@ -856,6 +856,7 @@ void run_interleaved_selfplay_worker(
                 sl.scfg.num_threads = 1;
                 sl.scfg.max_depth = cfg.max_depth;
                 sl.scfg.nn_leaf_batch_size = leaf_batch;
+                sl.scfg.use_afterstate = cfg.use_afterstate;
                 sl.scfg.seed = sl.rng.next_u64();
                 sl.wctx.reset(sl.scfg.seed);
 
@@ -1139,6 +1140,7 @@ bool generate_uaf_selfplay_shards(
                 scfg.num_threads = 1;
                 scfg.max_depth = cfg.max_depth;
                 scfg.nn_leaf_batch_size = (eval != nullptr && eval->is_ready()) ? std::max(1, cfg.leaf_batch_size) : 1;
+                scfg.use_afterstate = cfg.use_afterstate;
                 scfg.seed = rng.next_u64();
 
                 const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(

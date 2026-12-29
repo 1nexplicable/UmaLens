@@ -91,6 +91,18 @@ void decode_uaf_eval_outputs(
     const float* tokens_batch,
     int eval_stride);
 
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_after_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch,
+    UafAuxMode aux_mode,
+    const float* tokens_batch,
+    int eval_stride,
+    bool supports_afterstate);
+
 enum class OnnxBackendPref : uint8_t {
     Auto = 0,
     DirectML = 1,
