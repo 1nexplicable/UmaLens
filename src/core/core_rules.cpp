@@ -178,7 +178,8 @@ bool init_base_state(
             dist_mask |= static_cast<uint8_t>(1u << d);
         }
     }
-    s.distance_apt_mask = (dist_mask != 0u) ? dist_mask : 0x0Fu;
+    s.distance_apt_mask = dist_mask;
+    s.obs_mask = OBS_ALL;
     s.turn = 0;
     s.total_turns = static_cast<int8_t>(c.total_turns);
     s.energy = static_cast<int8_t>(c.initial_energy);
@@ -671,6 +672,41 @@ void apply_unique_skill_upgrade_check(BaseState& s, int turn, const CoreConstant
             s.skill_score = static_cast<int16_t>(s.skill_score + lv_score);
         }
     }
+}
+
+UniqueSkillEstimate estimate_unique_skill_and_score(const BaseState& s, const CoreConstants& c) noexcept {
+    const int stars = std::clamp<int>(s.uma_stars, 1, 5);
+    const int lv_score = (stars >= 3) ? c.unique_skill_level_score_3star_plus : c.unique_skill_level_score_1_2star;
+    const int base_score = (stars >= 3) ? (lv_score * (stars - 2)) : (lv_score * stars);
+
+    int est_lv = 1;
+    if (s.turn > c.unique_skill_upgrade_turns[0]) {
+        const int req = s.is_dirt_uma ? c.valentine_fans_dirt : c.valentine_fans_turf;
+        if (s.fans >= req) {
+            est_lv++;
+        }
+    }
+    if (s.turn > c.unique_skill_upgrade_turns[1]) {
+        const int req = s.is_dirt_uma ? c.fan_fest_fans_dirt : c.fan_fest_fans_turf;
+        const bool dir_ok = ((s.obs_mask & OBS_DIRECTOR_BOND) != 0)
+            ? (s.persons[6].bond >= c.fan_fest_director_bond)
+            : true;
+        if (s.fans >= req && dir_ok) {
+            est_lv++;
+        }
+    }
+    if (s.turn > c.unique_skill_upgrade_turns[2]) {
+        const int req = s.is_dirt_uma ? c.christmas_fans_dirt : c.christmas_fans_turf;
+        if (s.fans >= req) {
+            est_lv++;
+        }
+    }
+
+    const int est_skill_score = base_score + (est_lv - 1) * lv_score;
+    return UniqueSkillEstimate{
+        static_cast<int8_t>(est_lv),
+        static_cast<int16_t>(est_skill_score)
+    };
 }
 
 void apply_negative_status_ticks(BaseState& s, const CoreConstants& c, Rng& rng) noexcept {

@@ -1078,7 +1078,7 @@ UMA_TEST(HttpRouterEndpointsAndErrors) {
         EXPECT_EQ(resp.status_code, 200);
         const auto j = nlohmann::json::parse(resp.body);
         EXPECT_EQ(j.value("status", std::string{}), std::string("ok"));
-        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.2"));
         EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
         EXPECT_EQ(j.value("onnx_backend", std::string{}), std::string("none (pure_mcts)"));
         EXPECT_EQ(j["scenarios"].size(), static_cast<std::size_t>(2));
@@ -1099,7 +1099,7 @@ UMA_TEST(HttpRouterEndpointsAndErrors) {
         const HttpResponse resp = server.handle_http_request(req);
         EXPECT_EQ(resp.status_code, 200);
         const auto j = nlohmann::json::parse(resp.body);
-        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.2"));
         EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
         EXPECT_TRUE(j.contains("best_action") && !j["best_action"].get<std::string>().empty());
         EXPECT_TRUE(j.contains("candidates") && !j["candidates"].empty());
@@ -1109,7 +1109,7 @@ UMA_TEST(HttpRouterEndpointsAndErrors) {
         const HttpResponse resp = server.handle_http_request(req);
         EXPECT_EQ(resp.status_code, 200);
         const auto j = nlohmann::json::parse(resp.body);
-        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.2"));
         EXPECT_EQ(j.value("active_profile", std::string{}), std::string("balanced"));
         EXPECT_TRUE(j.contains("best_action"));
     }
@@ -1129,7 +1129,7 @@ UMA_TEST(HttpRouterEndpointsAndErrors) {
         EXPECT_EQ(resp.status_code, 200);
         const auto j = nlohmann::json::parse(resp.body);
         EXPECT_EQ(j.value("best_option_index", -1), 0);
-        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.1"));
+        EXPECT_EQ(j.value("protocol_version", std::string{}), std::string("2.2"));
     }
     {
         nlohmann::json evt_db = make_sample_ura_turn_req();
@@ -1529,9 +1529,11 @@ UMA_TEST(CalibratorPassAndFailDetection) {
 // 25. UafFeatureEncoderAndPolicyMapping
 UMA_TEST(UafFeatureEncoderAndPolicyMapping) {
     const auto& db = get_db();
-    EXPECT_EQ(kUafNumTokens, 12);
+    EXPECT_EQ(kUafV1NumTokens, 12);
     EXPECT_EQ(kUafTokenDim, 48);
-    EXPECT_EQ(kUafInputFloats, 576);
+    EXPECT_EQ(kUafV1InputFloats, 576);
+    EXPECT_EQ(kUafNumTokens, 13);
+    EXPECT_EQ(kUafInputFloats, 624);
     EXPECT_EQ(kUafPolicySize, 54);
 
     // Policy index mapping
@@ -1830,20 +1832,22 @@ UMA_TEST(UafSelfplayShardExport) {
     EXPECT_EQ(stats.shards_written, 1);
     EXPECT_EQ(stats.shard_paths.size(), static_cast<std::size_t>(1));
 
-    // Read binary shard back and verify exact v2 layout & contents
+    // Read binary shard back and verify exact v3 layout & contents
     std::ifstream ifs(stats.shard_paths[0], std::ios::binary);
     EXPECT_TRUE(ifs.is_open());
     SelfplayShardHeader hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     EXPECT_TRUE(ifs.good());
     EXPECT_EQ(std::string(hdr.magic, 7), std::string("UAFSP01"));
-    EXPECT_EQ(hdr.version, 2u);
-    EXPECT_EQ(hdr.num_tokens, 12u);
+    EXPECT_EQ(hdr.version, 3u);
+    EXPECT_EQ(hdr.num_tokens, 13u);
     EXPECT_EQ(hdr.token_dim, 48u);
     EXPECT_EQ(hdr.policy_size, 54u);
     EXPECT_EQ(hdr.num_records, static_cast<uint32_t>(stats.total_records));
     EXPECT_EQ(hdr.record_bytes, static_cast<uint32_t>(sizeof(SelfplayRecord)));
-    EXPECT_EQ(sizeof(SelfplayRecord), static_cast<std::size_t>(2612));
+    EXPECT_EQ(sizeof(SelfplayRecord), static_cast<std::size_t>(2804));
+    EXPECT_EQ(stats.shard_sha256s.size(), static_cast<std::size_t>(1));
+    EXPECT_EQ(stats.shard_sha256s[0].size(), static_cast<std::size_t>(64));
 
     std::vector<SelfplayRecord> recs(hdr.num_records);
     ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
@@ -1851,15 +1855,21 @@ UMA_TEST(UafSelfplayShardExport) {
 
     int root_q_count = 0;
     for (const auto& r : recs) {
+        for (int f = 0; f < kUafInputFloats; ++f) {
+            EXPECT_TRUE(std::isfinite(r.tokens[f]));
+        }
         int legal_n = 0;
         float pol_sum = 0.0f;
         for (int k = 0; k < kUafPolicySize; ++k) {
             if (r.legal_mask[k] != 0) legal_n++;
+            EXPECT_TRUE(std::isfinite(r.policy_target[k]));
             pol_sum += r.policy_target[k];
         }
         EXPECT_GT(legal_n, 0);
         EXPECT_NEAR(pol_sum, 1.0f, 1e-4);
         EXPECT_TRUE(std::isfinite(r.value_target));
+        EXPECT_TRUE(std::isfinite(r.final_raw_score));
+        EXPECT_TRUE(std::isfinite(r.final_pt));
         EXPECT_TRUE(std::isfinite(r.root_q_target));
         if ((r.flags & kSelfplayFlagHasRootQ) != 0) root_q_count++;
         EXPECT_GT(r.final_stats[0], 100.0f);
@@ -4309,6 +4319,770 @@ UMA_TEST(V020M0OptionalRaceBiasAffectsRootSearch) {
             }
         }
     }
+}
+
+// 51. V020M1ObsMaskAndEstimator
+UMA_TEST(V020M1ObsMaskAndEstimator) {
+    static_assert(std::is_trivially_copyable_v<BaseState>);
+    const auto& db = get_db();
+    const CoreConstants& c = db.constants;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // Every uma in data/umas.json must have at least one B+ distance aptitude without silent 0->0x0F fallback
+    for (const auto& [uid, uma_data] : db.umas) {
+        (void)uma_data;
+        BaseState s_tmp;
+        UafExtraState e_tmp;
+        Rng r(42);
+        EXPECT_TRUE(init_uaf_game(s_tmp, e_tmp, db, r, uid, 3, deck, lbs));
+        EXPECT_NE(s_tmp.distance_apt_mask, static_cast<uint8_t>(0));
+        EXPECT_EQ(s_tmp.obs_mask, static_cast<uint8_t>(OBS_ALL));
+    }
+
+    // §5.3 deterministic estimator checks (3★ turf, 2★ dirt, fanfest director known vs unknown)
+    {
+        BaseState s{};
+        s.uma_stars = 3;
+        s.is_dirt_uma = false;
+        s.obs_mask = OBS_DIRECTOR_BOND;
+        s.fans = 130000;
+        s.persons[6].bond = 59;
+
+        s.turn = 49;  // closed boundary: not yet upgraded
+        auto e49 = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e49.unique_skill_level, 1);
+        EXPECT_EQ(e49.skill_score, 170);
+
+        s.turn = 50;  // Valentine passed
+        auto e50 = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e50.unique_skill_level, 2);
+        EXPECT_EQ(e50.skill_score, 340);
+
+        s.turn = 54;  // FanFest passed, known director bond 59 < 60 -> NOT upgraded
+        auto e54_low = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e54_low.unique_skill_level, 2);
+        EXPECT_EQ(e54_low.skill_score, 340);
+
+        s.persons[6].bond = 60;
+        auto e54_ok = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e54_ok.unique_skill_level, 3);
+        EXPECT_EQ(e54_ok.skill_score, 510);
+
+        s.persons[6].bond = 0;
+        s.obs_mask = OBS_NONE;  // unknown director assumes dir_ok=true
+        auto e54_unk = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e54_unk.unique_skill_level, 3);
+        EXPECT_EQ(e54_unk.skill_score, 510);
+
+        s.turn = 71;  // Christmas passed too
+        auto e71 = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e71.unique_skill_level, 4);
+        EXPECT_EQ(e71.skill_score, 680);
+
+        // 2-star dirt uma (base = 120 * 2 = 240, step = 120)
+        s.uma_stars = 2;
+        s.is_dirt_uma = true;
+        s.fans = 85000;
+        auto e_dirt = estimate_unique_skill_and_score(s, c);
+        EXPECT_EQ(e_dirt.unique_skill_level, 4);
+        EXPECT_EQ(e_dirt.skill_score, 240 + 3 * 120);
+    }
+
+    // Live build_uaf_state_from_json: T55 unobserved refreshes Lv3/510, keeps obs_mask=0, sets NPC physical prior
+    {
+        nlohmann::json req = make_sample_uaf_turn_req();
+        req["protocol_version"] = "2.2";
+        req["state"]["turn"] = 55;
+        req["state"]["fans"] = 80000;
+        BaseState s;
+        UafExtraState e;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.obs_mask, static_cast<uint8_t>(OBS_NONE));
+        EXPECT_EQ(s.persons[6].bond, static_cast<int8_t>(66));  // clamp(int(55*1.2), 0, 80)
+        EXPECT_EQ(s.persons[7].bond, static_cast<int8_t>(66));
+        EXPECT_EQ(s.unique_skill_level, static_cast<int8_t>(3));
+        EXPECT_EQ(s.skill_score, static_cast<int16_t>(510));
+
+        GoalConfig goal;
+        std::array<float, kUafInputFloats> tok{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok));
+        const float* t12 = tok.data() + kUafV1NumTokens * kUafTokenDim;
+        EXPECT_NEAR(t12[2], 510.0f / 1200.0f, 1e-5);
+        EXPECT_NEAR(t12[3], 3.0f / 4.0f, 1e-5);
+        EXPECT_NEAR(t12[36], -1.0f, 1e-6);  // unknown director bond
+        EXPECT_NEAR(t12[37], 0.0f, 1e-6);   // fanfest passed (55 > 53) -> fixed 0.0f even when unknown
+        EXPECT_NEAR(t12[38], -1.0f, 1e-6);  // unknown reporter bond
+        EXPECT_NEAR(t12[39], -1.0f, 1e-6);  // unknown reporter finale tier
+        EXPECT_NEAR(t12[41], 0.0f, 1e-6);   // fanfest window inactive
+
+        // At T45 (fanfest active) with unknown director -> slot 37 must be -1.0f while MCTS prior is 54
+        req["state"]["turn"] = 45;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.persons[6].bond, static_cast<int8_t>(54));
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok));
+        EXPECT_NEAR(t12[36], -1.0f, 1e-6);
+        EXPECT_NEAR(t12[37], -1.0f, 1e-6);
+        EXPECT_NEAR(t12[41], 1.0f, 1e-6);
+
+        // Known director_bond=40 & reporter_bond=65 sets bits & encodes normalized values
+        req["state"]["director_bond"] = 40;
+        req["state"]["director_bond_known"] = true;
+        req["state"]["reporter_bond"] = 65;
+        req["state"]["reporter_bond_known"] = true;
+        req["state"]["unique_skill_level"] = 2;
+        req["state"]["unique_skill_observed"] = true;
+        req["state"]["skill_score"] = 340;
+        req["state"]["skill_score_observed"] = true;
+        EXPECT_TRUE(build_uaf_state_from_json(req, db, s, e));
+        EXPECT_EQ(s.obs_mask, static_cast<uint8_t>(OBS_ALL));
+        EXPECT_EQ(s.persons[6].bond, static_cast<int8_t>(40));
+        EXPECT_EQ(s.persons[7].bond, static_cast<int8_t>(65));
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok));
+        EXPECT_NEAR(t12[2], 340.0f / 1200.0f, 1e-5);
+        EXPECT_NEAR(t12[3], 2.0f / 4.0f, 1e-5);
+        EXPECT_NEAR(t12[36], 0.40f, 1e-5);
+        EXPECT_NEAR(t12[37], 20.0f / 60.0f, 1e-5);
+        EXPECT_NEAR(t12[38], 0.65f, 1e-5);
+        EXPECT_NEAR(t12[39], 2.0f / 3.0f, 1e-5);  // bond 65 -> tier 2
+    }
+}
+
+// 52. V020M1Token12ContractAndV1Parity
+UMA_TEST(V020M1Token12ContractAndV1Parity) {
+    const auto& db = get_db();
+    const CoreConstants& c = db.constants;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    BaseState s;
+    UafExtraState e;
+    Rng rng(20265201ULL);
+    const std::array<int, 5> blue = {0, 0, 18, 0, 0};
+    const std::array<int16_t, 6> extra_inh = {40, 20, 60, 10, 10, 120};
+    EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 4, deck, lbs, blue, extra_inh));
+    s.turn = 29;  // inh[0]==29 -> both triggers left; rem_inh_count=2
+    s.mandatory_race_mask = {0, 0};
+    s.set_mandatory_race_at(30);
+    s.set_mandatory_race_at(73);
+    s.set_mandatory_race_at(75);
+    s.set_mandatory_race_at(77);
+    s.is_mandatory_race_turn = false;
+    s.stat_caps[STAT_POW] = 2780;  // 2800 - 2780 = 20 effective cap gain (not 2*18*2=72!)
+    s.stat_caps[STAT_SPD] = 2200;
+    s.fans = 35000;
+    s.persons[6].bond = 20;
+    s.persons[7].bond = 80;
+    e.have_lose = true;
+    e.win_history_mask[0] = static_cast<uint16_t>((1u << 12) - 1u);  // exactly 12 wins
+    e.sport_levels[0].fill(20);  // sum 100
+    e.sport_levels[1].fill(40);  // sum 200
+    e.sport_levels[2].fill(60);  // sum 300 -> total 600 -> gap 600/1200 = 0.5
+    UafScenario::calculate_training(s, e, db);
+
+    GoalConfig goal;
+    std::array<float, kUafInputFloats> tok_dec{};
+    std::array<float, kUafInputFloats> tok_after{};
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec, false));
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_after, true));
+    // Tokens 0..11 must be bit-for-bit identical regardless of is_afterstate param (until M2 mask)
+    for (int i = 0; i < kUafV1InputFloats; ++i) {
+        EXPECT_EQ(tok_dec[i], tok_after[i]);
+    }
+    const float* t12 = tok_dec.data() + kUafV1NumTokens * kUafTokenDim;
+    EXPECT_NEAR(t12[0], 0.0f, 1e-6);
+    EXPECT_NEAR(tok_after[kUafV1NumTokens * kUafTokenDim + 0], 1.0f, 1e-6);
+    EXPECT_NEAR(t12[1], 4.0f / 5.0f, 1e-6);
+    EXPECT_NEAR(t12[4], 0.0f, 1e-6);  // Special Week is turf
+    EXPECT_NEAR(t12[5], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[6], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[7], 1.0f, 1e-6);  // med
+    EXPECT_NEAR(t12[8], 1.0f, 1e-6);  // long
+    EXPECT_NEAR(t12[9], 1.0f, 1e-6);  // next turn 30 is mandatory
+    EXPECT_NEAR(t12[10], 4.0f / 18.0f, 1e-5);
+    EXPECT_NEAR(t12[11], static_cast<float>(78 - 29 - 4) / 78.0f, 1e-5);
+    EXPECT_NEAR(t12[12], 1.0f / 12.0f, 1e-5);
+    EXPECT_NEAR(t12[13], 1.0f, 1e-6);  // turn 29 <= 29
+    EXPECT_NEAR(t12[14], 1.0f, 1e-6);  // turn 29 <= 53
+    EXPECT_NEAR(t12[17], 18.0f / 18.0f, 1e-6);
+    EXPECT_NEAR(t12[22], (2.0f * 18.0f * c.inheritance_turn_stat_per_blue) / 250.0f, 1e-5);
+    EXPECT_NEAR(t12[27], 20.0f / 80.0f, 1e-5);  // 2800-clamped effective cap gain!
+    EXPECT_NEAR(t12[30], (2.0f * 40.0f) / 200.0f, 1e-5);
+    EXPECT_NEAR(t12[35], (2.0f * 120.0f) / 400.0f, 1e-5);
+    EXPECT_NEAR(t12[36], 0.20f, 1e-5);
+    EXPECT_NEAR(t12[37], 40.0f / 60.0f, 1e-5);
+    EXPECT_NEAR(t12[38], 0.80f, 1e-5);
+    EXPECT_NEAR(t12[39], 1.0f, 1e-6);   // bond 80 -> tier 3/3
+    EXPECT_NEAR(t12[40], (60000.0f - 35000.0f) / 100000.0f, 1e-5);
+    EXPECT_NEAR(t12[41], 1.0f, 1e-6);
+    EXPECT_NEAR(t12[42], std::clamp(static_cast<float>(s.race_bonus_sum) / 100.0f, 0.0f, 2.0f), 1e-5);
+    EXPECT_NEAR(t12[43], std::clamp(static_cast<float>(s.fan_bonus_sum) / 100.0f, 0.0f, 2.0f), 1e-5);
+    EXPECT_NEAR(t12[44], 0.0f, 1e-6);   // have_lose == true
+    EXPECT_NEAR(t12[45], 1.0f, 1e-6);   // 12 wins >= 12 -> all_12_alive == 1
+    EXPECT_NEAR(t12[46], 600.0f / 1200.0f, 1e-5);
+
+    // 11 wins -> all_12_alive == 0; turn 78 (no mandatory races left) -> slot 12 == 1.0f
+    e.win_history_mask[0] = static_cast<uint16_t>((1u << 11) - 1u);
+    s.turn = 54;
+    s.mandatory_race_mask = {0, 0};
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    EXPECT_NEAR(t12[12], 1.0f, 1e-6);   // no future mandatory race -> 1.0f
+    EXPECT_NEAR(t12[13], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[14], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[22], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[27], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[30], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[35], 0.0f, 1e-6);
+    EXPECT_NEAR(t12[45], 0.0f, 1e-6);
+
+    // Slot 47 (best_opt_race_tier): 0 during summer camp / mandatory / <13 / >=72; matches grade on optional turns
+    s.is_mandatory_race_turn = false;
+    s.turn = 36;  // summer camp
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    EXPECT_NEAR(t12[47], 0.0f, 1e-6);
+    s.turn = 12;
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    EXPECT_NEAR(t12[47], 0.0f, 1e-6);
+    s.turn = 72;
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    EXPECT_NEAR(t12[47], 0.0f, 1e-6);
+    s.turn = 22;
+    s.fans = 50000;
+    s.is_mandatory_race_turn = true;
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    EXPECT_NEAR(t12[47], 0.0f, 1e-6);
+    s.is_mandatory_race_turn = false;
+    EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok_dec));
+    const int best_r = db.best_race_index_at_turn(22, 50000, s.is_dirt_uma, s.distance_apt_mask);
+    EXPECT_GE(best_r, 0);
+    if (best_r >= 0) {
+        const std::string& g = db.races[best_r].grade_name;
+        const float exp_tier = (g == "G1") ? 1.0f : (g == "G2") ? 0.75f : (g == "G3") ? 0.60f : (g == "OP") ? 0.40f : 0.25f;
+        EXPECT_NEAR(t12[47], exp_tier, 1e-6);
+    }
+}
+
+// 53. V020M1ProtocolV22ValidationAndCalibrator
+UMA_TEST(V020M1ProtocolV22ValidationAndCalibrator) {
+    const auto& db = get_db();
+    EngineRegistry reg;
+    register_ura_engine(reg);
+    register_uaf_engine(reg);
+    HttpServer server(db, reg, {"127.0.0.1", 0, "balanced"});
+
+    auto post_turn = [&](const nlohmann::json& j) {
+        return server.handle_http_request(
+            HttpRequest{"POST", "/api/v1/infer/turn", "/api/v1/infer/turn", {}, j.dump()});
+    };
+    auto post_event = [&](const nlohmann::json& j) {
+        return server.handle_http_request(
+            HttpRequest{"POST", "/api/v1/infer/event", "/api/v1/infer/event", {}, j.dump()});
+    };
+
+    // v2.1 backward compatibility & v2.2 acceptance
+    {
+        nlohmann::json r21 = make_sample_uaf_turn_req();
+        r21["protocol_version"] = "2.1";
+        EXPECT_EQ(post_turn(r21).status_code, 200);
+
+        nlohmann::json r22 = make_sample_uaf_turn_req();
+        r22["protocol_version"] = "2.2";
+        r22["uma"]["inheritance_blue"] = {0, 0, 18, 0, 0};
+        EXPECT_EQ(post_turn(r22).status_code, 200);
+
+        BaseState s_v21, s_v22;
+        UafExtraState e_v21, e_v22;
+        EXPECT_TRUE(build_uaf_state_from_json(r21, db, s_v21, e_v21));
+        EXPECT_TRUE(build_uaf_state_from_json(r22, db, s_v22, e_v22));
+        EXPECT_EQ(s_v21.inheritance_blue[STAT_SPD], 9);
+        EXPECT_EQ(s_v21.inheritance_blue[STAT_POW], 9);
+        EXPECT_EQ(s_v22.inheritance_blue[STAT_SPD], 0);
+        EXPECT_EQ(s_v22.inheritance_blue[STAT_POW], 18);
+
+        // Unsupported protocol version rejected with 400
+        nlohmann::json r_bad = r22;
+        r_bad["protocol_version"] = "1.0";
+        EXPECT_EQ(post_turn(r_bad).status_code, 400);
+    }
+
+    // inheritance_blue HTTP 400 checks
+    {
+        nlohmann::json r = make_sample_uaf_turn_req();
+        r["protocol_version"] = "2.2";
+        r["uma"]["inheritance_blue"] = {9, 9, 1, 0, 0};  // sum=19 > 18
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["uma"]["inheritance_blue"] = {19, 0, 0, 0, 0};  // > 18
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["uma"]["inheritance_blue"] = {-1, 0, 0, 0, 0};  // < 0
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["uma"]["inheritance_blue"] = {9, 0, 9, 0};      // len != 5
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["uma"]["inheritance_blue"] = {4294967296ULL, 0, 0, 0, 0};  // >32-bit wrap guard
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["uma"]["inheritance_blue"] = {std::numeric_limits<uint64_t>::max(), 0, 0, 0, 0};
+        EXPECT_EQ(post_turn(r).status_code, 400);
+    }
+
+    // director_bond / reporter_bond / unique_skill_level / skill_score HTTP 400 checks
+    {
+        nlohmann::json r = make_sample_uaf_turn_req();
+        r["protocol_version"] = "2.2";
+        r["state"]["director_bond_known"] = true;
+        EXPECT_EQ(post_turn(r).status_code, 400);  // missing bond when known=true
+        r["state"]["director_bond"] = 101;
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["state"]["director_bond"] = 4294967346ULL;  // wraps to 50 if truncated to int32
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["state"]["director_bond"] = 50;
+        r["state"]["reporter_bond_known"] = false;
+        r["state"]["reporter_bond"] = nullptr;
+        EXPECT_EQ(post_turn(r).status_code, 200);
+
+        r["state"]["unique_skill_observed"] = true;
+        r["state"]["unique_skill_level"] = 5;  // > 4
+        EXPECT_EQ(post_turn(r).status_code, 400);
+        r["state"]["unique_skill_level"] = 2;
+        r["state"]["skill_score_observed"] = true;
+        r["state"]["skill_score"] = -1;
+        EXPECT_EQ(post_turn(r).status_code, 400);
+    }
+
+    // event_context.event_phase validation, null-safety & default
+    {
+        nlohmann::json ev = make_sample_uaf_turn_req();
+        ev["protocol_version"] = "2.2";
+        ev["event_context"] = {
+            {"event_id", "phase_evt"},
+            {"event_phase", "pre_deal"},
+            {"options", {
+                {{"index", 0}, {"label", "A"}, {"outcomes", {{{"prob", 1.0}, {"stats", {10, 0, 0, 0, 0}}}}}}
+            }}
+        };
+        EXPECT_EQ(post_event(ev).status_code, 200);
+        ev["event_context"]["event_phase"] = "post_deal";
+        EXPECT_EQ(post_event(ev).status_code, 200);
+        ev["event_context"]["event_phase"] = nullptr;  // must NOT throw type_error.302
+        EXPECT_EQ(post_event(ev).status_code, 200);
+        ev["event_context"]["event_phase"] = "mid_deal";
+        EXPECT_EQ(post_event(ev).status_code, 400);
+    }
+
+    // Calibrator parses uma.inheritance_blue and rejects invalid sum / >32-bit wrap
+    {
+        const nlohmann::json cal_doc = {
+            {"tolerance_stat", 1},
+            {"samples", {{
+                {"sample_id", "inh_check"},
+                {"scenario", "uaf"},
+                {"uma", {{"uma_id", 100101}, {"uma_stars", 3}, {"inheritance_blue", {0, 0, 18, 0, 0}}}},
+                {"state", {{"turn", 1}, {"stats", {300, 300, 300, 300, 300}}}},
+                {"expected_trainings", nlohmann::json::array()}
+            }}}
+        };
+        CalibrationReport rep;
+        std::string err;
+        EXPECT_TRUE(Calibrator::run_from_json(cal_doc, db, rep, &err));
+
+        nlohmann::json bad_cal = cal_doc;
+        bad_cal["samples"][0]["uma"]["inheritance_blue"] = {10, 10, 0, 0, 0};
+        EXPECT_TRUE(!Calibrator::run_from_json(bad_cal, db, rep, &err));
+        bad_cal["samples"][0]["uma"]["inheritance_blue"] = {4294967297ULL, 0, 0, 0, 0};
+        EXPECT_TRUE(!Calibrator::run_from_json(bad_cal, db, rep, &err));
+    }
+}
+
+// 54. V020M1DualStrideAndResidualAux
+UMA_TEST(V020M1DualStrideAndResidualAux) {
+    const auto& db = get_db();
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    // 1) Residual aux decoder uses tok[7+k][28]*2000 & tok[0][6]*4000 and preserves P0.2 non-finite values
+    {
+        ScopedCerrCapture cap;
+        std::array<float, kUafInputFloats> tok{};
+        tok[6] = 800.0f / 4000.0f;
+        for (int k = 0; k < 5; ++k) {
+            tok[(7 + k) * kUafTokenDim + 28] = (500.0f + 100.0f * k) / 2000.0f;
+        }
+        std::array<float, kUafPolicySize> logits{};
+        const std::array<float, 2> val = {0.1f, -1.0f};
+        const std::array<float, 6> aux_res = {0.5f, -0.2f, 0.25f, std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.5f};
+        UafEvalOutput out{};
+        decode_uaf_eval_outputs(
+            logits.data(), val.data(), aux_res.data(), 1, &out,
+            UafAuxMode::Residual, tok.data(), kUafInputFloats);
+        EXPECT_NEAR(out.aux_final_stats[0], 1000.0f, 1e-4);  // 500 + 0.5*1000
+        EXPECT_NEAR(out.aux_final_stats[1], 600.0f, 1e-4);   // 600 + max(0,-200)
+        EXPECT_NEAR(out.aux_final_stats[2], 950.0f, 1e-4);   // 700 + 250
+        EXPECT_TRUE(std::isnan(out.aux_final_stats[3]));     // NaN preserved
+        EXPECT_NEAR(out.aux_final_stats[4], 1000.0f, 1e-4);  // 900 + 100
+        EXPECT_NEAR(out.aux_final_pt, 1800.0f, 1e-4);        // 800 + 0.5*2000
+
+        // Null tokens_batch under Residual fails safe to NaN instead of mis-decoding
+        decode_uaf_eval_outputs(
+            logits.data(), val.data(), aux_res.data(), 1, &out,
+            UafAuxMode::Residual, nullptr, 0);
+        EXPECT_TRUE(std::isnan(out.aux_final_stats[0]));
+        EXPECT_TRUE(std::isnan(out.aux_final_pt));
+        EXPECT_TRUE(cap.str().find("[uma_onnx]") != std::string::npos);
+    }
+
+    // 2) batch > 1 end-to-end 12-token mock evaluator wrapped in AsyncBatchedUafEvaluator + batched MCTS
+    {
+        class V1StrideMockEval final : public IUafEvaluator {
+        public:
+            mutable std::atomic<int> max_batch{0};
+            mutable std::atomic<int> calls{0};
+            int num_tokens() const noexcept override { return kUafV1NumTokens; }
+            bool supports_afterstate() const noexcept override { return false; }
+            UafAuxMode aux_mode() const noexcept override { return UafAuxMode::Absolute; }
+            std::string_view backend_name() const noexcept override { return "v1_12tok_mock"; }
+            bool is_ready() const noexcept override { return true; }
+            bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+                calls.fetch_add(1, std::memory_order_relaxed);
+                int prev = max_batch.load(std::memory_order_relaxed);
+                while (batch_size > prev && !max_batch.compare_exchange_weak(prev, batch_size)) {}
+                for (int b = 0; b < batch_size; ++b) {
+                    const float* row = tokens_batch + static_cast<std::size_t>(b) * kUafV1InputFloats;
+                    out_batch[b].policy_logits.fill(0.0f);
+                    out_batch[b].policy_logits[0] = 3.0f;
+                    out_batch[b].value_mu = row[0] + row[1];  // turn/78 + spd/cap
+                    out_batch[b].value_sigma = 0.1f;
+                    out_batch[b].aux_final_stats = {1600.0f, 1100.0f, 1200.0f, 1100.0f, 1150.0f};
+                    out_batch[b].aux_final_pt = 2500.0f;
+                }
+                return true;
+            }
+        };
+
+        auto v1_mock = std::make_shared<V1StrideMockEval>();
+        AsyncBatchedUafEvaluator batched(v1_mock, BatchedEvalConfig{16, 2000});
+        EXPECT_EQ(batched.num_tokens(), 12);
+        EXPECT_EQ(batched.eval_stride(), 576);
+        EXPECT_TRUE(!batched.supports_afterstate());
+        EXPECT_EQ(batched.aux_mode(), UafAuxMode::Absolute);
+
+        // Concurrent batch > 1 stride verification
+        constexpr int kThreads = 6;
+        std::vector<std::thread> ths;
+        std::vector<float> got(kThreads, 0.0f);
+        for (int t = 0; t < kThreads; ++t) {
+            ths.emplace_back([&, t]() {
+                std::array<float, kUafV1InputFloats> row{};
+                row[0] = 0.1f * static_cast<float>(t);
+                row[1] = 0.25f;
+                UafEvalOutput o{};
+                EXPECT_TRUE(batched.evaluate_batch(row.data(), 1, &o));
+                got[t] = o.value_mu;
+            });
+        }
+        for (auto& th : ths) th.join();
+        for (int t = 0; t < kThreads; ++t) {
+            EXPECT_NEAR(got[t], 0.1f * static_cast<float>(t) + 0.25f, 1e-5);
+        }
+        EXPECT_GT(v1_mock->max_batch.load(), 1);
+
+        // Batched MCTS (encoding 624 -> packing 576 -> AsyncBatchedUafEvaluator)
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20265401ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        GoalConfig goal;
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 48;
+        cfg.num_threads = 2;
+        cfg.nn_leaf_batch_size = 8;
+        cfg.seed = 123;
+        const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(s, e, goal, cfg, db, &batched);
+        EXPECT_EQ(sr.simulations_run, 48);
+        EXPECT_TRUE(!sr.candidates.empty());
+        EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+    }
+
+#ifdef UMA_ENABLE_ONNXRUNTIME
+    // 3) Real 12-token ONNX teacher model batch > 1 end-to-end test via AsyncBatchedUafEvaluator
+    const std::string fp16_path = "models/uaf_standard_fp16.onnx";
+    if (std::filesystem::exists(fp16_path)) {
+        auto onnx_v1 = std::make_shared<OnnxUafEvaluator>(fp16_path, OnnxBackendPref::Cpu, 1);
+        EXPECT_TRUE(onnx_v1->is_ready());
+        EXPECT_EQ(onnx_v1->num_tokens(), 12);
+        EXPECT_EQ(onnx_v1->eval_stride(), 576);
+        EXPECT_TRUE(!onnx_v1->supports_afterstate());
+        EXPECT_EQ(onnx_v1->aux_mode(), UafAuxMode::Absolute);
+
+        AsyncBatchedUafEvaluator batched_real(onnx_v1, BatchedEvalConfig{16, 500});
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20265402ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        GoalConfig goal;
+        std::array<float, kUafInputFloats> tok624{};
+        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok624));
+        std::vector<float> batch624(static_cast<std::size_t>(4) * kUafInputFloats, 0.0f);
+        for (int i = 0; i < 4; ++i) {
+            std::copy_n(tok624.data(), kUafInputFloats, batch624.data() + i * kUafInputFloats);
+        }
+        std::vector<float> packed576(static_cast<std::size_t>(4) * kUafV1InputFloats, 0.0f);
+        pack_uaf_tokens_for_eval(batch624.data(), 4, batched_real.num_tokens(), packed576.data());
+        std::array<UafEvalOutput, 4> out4{};
+        EXPECT_TRUE(batched_real.evaluate_batch(packed576.data(), 4, out4.data()));
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(std::isfinite(out4[i].value_mu));
+            EXPECT_TRUE(std::isfinite(out4[i].value_sigma));
+        }
+
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 32;
+        cfg.num_threads = 2;
+        cfg.nn_leaf_batch_size = 8;
+        cfg.seed = 456;
+        const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(s, e, goal, cfg, db, &batched_real);
+        EXPECT_EQ(sr.simulations_run, 32);
+        EXPECT_TRUE(!sr.candidates.empty());
+        EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+    }
+#endif
+}
+
+// 55. V020M1ShardV3AndUnifiedSelfplay
+UMA_TEST(V020M1ShardV3AndUnifiedSelfplay) {
+    const auto& db = get_db();
+    const std::string base_dir = ".gemini/test_selfplay_m1_v3";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir, ec);
+
+    // 1) Layout, trivial copyability, and binary round-trip
+    EXPECT_TRUE(std::is_trivially_copyable_v<SelfplayShardHeader>);
+    EXPECT_TRUE(std::is_trivially_copyable_v<SelfplayRecord>);
+    EXPECT_EQ(sizeof(SelfplayShardHeader), static_cast<std::size_t>(32));
+    EXPECT_EQ(sizeof(SelfplayRecord), static_cast<std::size_t>(2804));
+    {
+        SelfplayRecord rec{};
+        for (int i = 0; i < kUafInputFloats; ++i) rec.tokens[i] = static_cast<float>(i) * 0.001f - 0.1f;
+        rec.tokens[12 * kUafTokenDim + 36] = -1.0f;  // director unknown sentinel round-trip
+        rec.legal_mask[0] = 1;
+        rec.legal_mask[50] = 1;
+        rec.goal_mode = 1;
+        rec.flags = kSelfplayFlagHasRootQ;
+        rec.policy_target[0] = 0.75f;
+        rec.policy_target[50] = 0.25f;
+        rec.value_target = 0.42f;
+        rec.final_raw_score = 35123.5f;
+        rec.final_stats[0] = 1650.0f;
+        rec.final_stats[4] = 1180.0f;
+        rec.final_pt = 2345.0f;
+        rec.root_q_target = 0.39f;
+
+        const std::string rt_path = base_dir + "/roundtrip.bin";
+        std::string err;
+        EXPECT_TRUE(write_selfplay_shard(rt_path, {rec}, &err));
+        std::ifstream ifs(rt_path, std::ios::binary);
+        SelfplayShardHeader hdr{};
+        SelfplayRecord out{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        ifs.read(reinterpret_cast<char*>(&out), sizeof(out));
+        EXPECT_TRUE(ifs.good());
+        EXPECT_EQ(hdr.version, 3u);
+        EXPECT_EQ(hdr.num_tokens, 13u);
+        EXPECT_EQ(hdr.token_dim, 48u);
+        EXPECT_EQ(hdr.policy_size, 54u);
+        EXPECT_EQ(hdr.num_records, 1u);
+        EXPECT_EQ(hdr.record_bytes, 2804u);
+        EXPECT_EQ(std::memcmp(&rec, &out, sizeof(SelfplayRecord)), 0);
+    }
+
+    // 2) FIPS 180-4 SHA-256 known vectors
+    {
+        const std::string empty_path = base_dir + "/empty.bin";
+        { std::ofstream ofs(empty_path, std::ios::binary); }
+        EXPECT_EQ(
+            compute_file_sha256_hex(empty_path),
+            std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+        const std::string abc_path = base_dir + "/abc.bin";
+        { std::ofstream ofs(abc_path, std::ios::binary); ofs.write("abc", 3); }
+        EXPECT_EQ(
+            compute_file_sha256_hex(abc_path),
+            std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    }
+
+    // 3) Blue-factor legality (0..18, sum <= 18) and 55/45 split empirical check
+    {
+        Rng rng(20265501ULL);
+        int meta_n = 0;
+        int p18_n = 0;
+        int rand_n = 0;
+        int weak_n = 0;
+        constexpr int kDraws = 2000;
+        for (int i = 0; i < kDraws; ++i) {
+            const SelfplayBlueSample bs = sample_uaf_blue_factors(rng);
+            EXPECT_TRUE(is_valid_inheritance_blue(bs.blue));
+            int sum = 0;
+            for (int k = 0; k < 5; ++k) {
+                EXPECT_GE(bs.blue[k], 0);
+                EXPECT_LE(bs.blue[k], 18);
+                sum += bs.blue[k];
+            }
+            EXPECT_LE(sum, 18);
+            if (bs.bucket <= 1) meta_n++;
+            else rand_n++;
+            if (bs.blue == std::array<int, 5>{0, 0, 18, 0, 0}) p18_n++;
+            if (sum <= 12) weak_n++;
+        }
+        EXPECT_EQ(meta_n + rand_n, kDraws);
+        EXPECT_GE(meta_n, 1000);
+        EXPECT_LE(meta_n, 1200);
+        EXPECT_GE(p18_n, 400);
+        EXPECT_LE(p18_n, 600);
+        EXPECT_GT(weak_n, 100);
+    }
+
+    // 4) Double-injection discard invariant (zero cross-injection z contamination)
+    {
+        std::vector<SelfplayRecord> recs;
+        std::size_t dropped = 0;
+        int inj_n = 0;
+        for (int t = 0; t <= 15; ++t) {
+            SelfplayRecord r{};
+            r.tokens[0] = static_cast<float>(t) / 78.0f;
+            const bool inj = (t == 5 || t == 10);
+            commit_or_discard_selfplay_record(recs, r, inj, dropped, inj_n);
+        }
+        EXPECT_EQ(inj_n, 2);
+        EXPECT_EQ(dropped, static_cast<std::size_t>(11));  // T0..T5 (6) + T6..T10 (5)
+        EXPECT_EQ(recs.size(), static_cast<std::size_t>(5));
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            EXPECT_EQ(static_cast<int>(std::lround(recs[i].tokens[0] * 78.0f)), 11 + static_cast<int>(i));
+        }
+    }
+
+    // 5) Deterministic fixed-seed reproducibility (single-thread identical SHA-256)
+    {
+        SelfplayConfig cfg;
+        cfg.games = 3;
+        cfg.sims_per_turn = 8;
+        cfg.threads = 1;
+        cfg.max_depth = 3;
+        cfg.seed = 20265502ULL;
+        cfg.out_dir = base_dir + "/det_a";
+        SelfplayStats st_a, st_b;
+        std::string err;
+        EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, nullptr, &st_a, &err));
+        cfg.out_dir = base_dir + "/det_b";
+        EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, nullptr, &st_b, &err));
+        EXPECT_EQ(st_a.total_records, st_b.total_records);
+        EXPECT_EQ(st_a.dropped_records, st_b.dropped_records);
+        EXPECT_EQ(st_a.shard_sha256s.size(), static_cast<std::size_t>(1));
+        EXPECT_EQ(st_a.shard_sha256s, st_b.shard_sha256s);
+        EXPECT_EQ(st_a.uma_star_counts, st_b.uma_star_counts);
+        EXPECT_EQ(st_a.blue_power_18_games, st_b.blue_power_18_games);
+        EXPECT_EQ(st_a.turn_buckets, st_b.turn_buckets);
+    }
+
+    // 6) End-to-end forced injection + forced adverse init + forced 1-2★ umas
+    {
+        SelfplayConfig cfg;
+        cfg.games = 4;
+        cfg.sims_per_turn = 8;
+        cfg.threads = 1;
+        cfg.max_depth = 3;
+        cfg.seed = 20265503ULL;
+        cfg.adverse_game_prob = 1.0;
+        cfg.low_star_uma_prob = 1.0;
+        cfg.midgame_inject_prob = 1.0;
+        cfg.midgame_inject_min_turn = 10;
+        cfg.midgame_inject_max_turn = 15;
+        cfg.out_dir = base_dir + "/forced_adv";
+        SelfplayStats st;
+        std::string err;
+        EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, nullptr, &st, &err));
+        EXPECT_EQ(st.games_completed, 4);
+        EXPECT_EQ(st.adverse_games, static_cast<std::size_t>(4));
+        EXPECT_EQ(st.adverse_init_games, static_cast<std::size_t>(4));
+        EXPECT_EQ(st.adverse_low_lb_games, static_cast<std::size_t>(4));
+        EXPECT_EQ(st.adverse_non_ryoka_games, static_cast<std::size_t>(4));
+        EXPECT_EQ(st.adverse_injected_games, static_cast<std::size_t>(4));
+        EXPECT_EQ(st.adverse_records, st.total_records);
+        EXPECT_EQ(st.uma_star_counts[0] + st.uma_star_counts[1], static_cast<std::size_t>(4));
+        EXPECT_EQ(st.uma_star_counts[2] + st.uma_star_counts[3] + st.uma_star_counts[4], static_cast<std::size_t>(0));
+        EXPECT_GE(st.dropped_records, static_cast<std::size_t>(4 * 11));
+        EXPECT_EQ(st.turn_buckets[0], static_cast<std::size_t>(0));
+
+        // Verify zero surviving records at or prior to turn 10
+        std::ifstream ifs(st.shard_paths[0], std::ios::binary);
+        SelfplayShardHeader hdr{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        std::vector<SelfplayRecord> recs(hdr.num_records);
+        ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
+        EXPECT_TRUE(ifs.good());
+        for (const auto& r : recs) {
+            const int turn = static_cast<int>(std::lround(r.tokens[0] * 78.0f));
+            EXPECT_GT(turn, 10);
+            for (int f = 0; f < kUafInputFloats; ++f) {
+                EXPECT_TRUE(std::isfinite(r.tokens[f]));
+            }
+        }
+    }
+
+#ifdef UMA_ENABLE_ONNXRUNTIME
+    // 7) Real batch > 1 interleaved selfplay smoke with 12-token v0.1.4 teacher ONNX
+    const std::string fp16_path = "models/uaf_standard_fp16.onnx";
+    if (std::filesystem::exists(fp16_path)) {
+        auto onnx_v1 = std::make_shared<OnnxUafEvaluator>(fp16_path, OnnxBackendPref::Cpu, 1);
+        EXPECT_TRUE(onnx_v1->is_ready());
+        EXPECT_EQ(onnx_v1->num_tokens(), 12);
+        EXPECT_EQ(onnx_v1->eval_stride(), 576);
+        AsyncBatchedUafEvaluator batched(onnx_v1, BatchedEvalConfig{32, 1000});
+
+        SelfplayConfig cfg;
+        cfg.games = 4;
+        cfg.sims_per_turn = 8;
+        cfg.threads = 1;
+        cfg.max_depth = 3;
+        cfg.concurrent_games_per_thread = 4;
+        cfg.leaf_batch_size = 4;
+        cfg.midgame_inject_prob = 0.0;
+        cfg.seed = 20265504ULL;
+        cfg.out_dir = base_dir + "/interleaved_12tok";
+
+        SelfplayStats st;
+        std::string err;
+        EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, &batched, &st, &err));
+        const BatchedEvalStats bs = batched.stats();
+        EXPECT_EQ(st.games_completed, 4);
+        EXPECT_EQ(st.nn_batch_failures, static_cast<std::size_t>(0));
+        EXPECT_EQ(st.nn_root_fallbacks, static_cast<std::size_t>(0));
+        EXPECT_GT(bs.total_batches, static_cast<uint64_t>(0));
+        EXPECT_GT(bs.avg_batch_size, 1.0);
+        EXPECT_EQ(st.shards_written, 1);
+        EXPECT_EQ(st.shard_sha256s.size(), static_cast<std::size_t>(1));
+
+        std::ifstream ifs(st.shard_paths[0], std::ios::binary);
+        SelfplayShardHeader hdr{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        EXPECT_EQ(hdr.version, 3u);
+        EXPECT_EQ(hdr.num_tokens, 13u);
+        EXPECT_EQ(hdr.record_bytes, 2804u);
+        std::vector<SelfplayRecord> recs(hdr.num_records);
+        ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
+        EXPECT_TRUE(ifs.good());
+        for (const auto& r : recs) {
+            for (int f = 0; f < kUafInputFloats; ++f) EXPECT_TRUE(std::isfinite(r.tokens[f]));
+            for (int k = 0; k < kUafPolicySize; ++k) EXPECT_TRUE(std::isfinite(r.policy_target[k]));
+            EXPECT_TRUE(std::isfinite(r.value_target));
+            EXPECT_TRUE(std::isfinite(r.final_raw_score));
+            EXPECT_TRUE(std::isfinite(r.final_pt));
+            EXPECT_TRUE(std::isfinite(r.root_q_target));
+            for (int k = 0; k < 5; ++k) EXPECT_TRUE(std::isfinite(r.final_stats[k]));
+        }
+    }
+#endif
+
+    std::filesystem::remove_all(base_dir, ec);
 }
 
 int main() {

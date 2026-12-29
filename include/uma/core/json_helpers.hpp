@@ -72,11 +72,20 @@ inline void parse_uma_and_deck_init(
     int& uma_stars,
     std::array<int, 6>& card_ids,
     std::array<int, 6>& card_lbs,
-    std::array<int16_t, 6>& inh_extra) {
+    std::array<int16_t, 6>& inh_extra,
+    std::array<int, 5>* inh_blue = nullptr) {
     if (req.contains("uma") && req["uma"].is_object()) {
         const auto& u = req["uma"];
         uma_id = u.value("uma_id", uma_id);
         uma_stars = u.value("uma_stars", uma_stars);
+        if (inh_blue != nullptr && u.contains("inheritance_blue") &&
+            u["inheritance_blue"].is_array() && u["inheritance_blue"].size() == 5) {
+            for (int i = 0; i < 5; ++i) {
+                if (u["inheritance_blue"][i].is_number_integer()) {
+                    (*inh_blue)[i] = std::clamp(u["inheritance_blue"][i].get<int>(), 0, 18);
+                }
+            }
+        }
         if (u.contains("inheritance_expectation") && u["inheritance_expectation"].is_object()) {
             const auto& ie = u["inheritance_expectation"];
             if (ie.contains("stats") && ie["stats"].size() == 5) {

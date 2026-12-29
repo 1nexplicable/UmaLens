@@ -431,3 +431,70 @@ def test_main_window_isolates_logs_dir_from_custom_config_store(tmp_path: Path, 
     finally:
         win.close()
         app.processEvents()
+
+
+def test_v020_compact_portraits_reads_actual_portrait_slot_fields() -> None:
+    from client.core.diagnostic_logger import _compact_portraits
+
+    raw = [
+        {
+            "slot_index": 0,
+            "occupied": True,
+            "is_npc": True,
+            "npc_role": "director",
+            "card_type": None,
+            "has_rainbow": False,
+            "has_hint": False,
+            "bond_bars": 4,
+            "bond_color": "orange",
+            "bond_est": 85,
+            "portrait_id": None,
+            "match_score": 0.98765,
+            "raw_bond_bars": 5,
+            "raw_bond_est": 100,
+            "adopted_bond_bars": 4,
+            "adopted_bond_est": 85,
+            "max_guard_checked": True,
+            "max_guard_is_pill": False,
+            "max_guard_downgraded": True,
+            "max_guard_fill_frac": 0.56123,
+            "max_guard_tail_frac": 0.12345,
+            "occupied_conf": 0.99991,
+            "entity_conf": 0.98765,
+            "bond_conf": 0.61234,
+        },
+        {
+            "slot_index": 1,
+            "occupied": True,
+            "is_npc": True,
+            "npc_role": "reporter",
+            "bond_bars": 5,
+            "bond_color": "max",
+            "bond_est": 100,
+            "match_score": 0.95,
+        },
+    ]
+    out = _compact_portraits(raw)
+    assert len(out) == 2
+
+    d = out[0]
+    assert d["npc_role"] == "director"
+    assert d["is_npc"] is True
+    assert d["bond_bars"] == 4
+    assert d["bond_color"] == "orange"
+    assert d["bond_est"] == 85
+    assert d["is_max_bond"] is False
+    assert d["raw_bond_bars"] == 5 and d["raw_bond_est"] == 100
+    assert d["adopted_bond_bars"] == 4 and d["adopted_bond_est"] == 85
+    assert d["max_guard_checked"] is True and d["max_guard_downgraded"] is True
+    assert d["max_guard_is_pill"] is False
+    assert d["max_guard_fill_frac"] == 0.5612
+    assert d["max_guard_tail_frac"] == 0.1235
+    assert d["entity_conf"] == 0.9877 and d["bond_conf"] == 0.6123
+
+    r = out[1]
+    assert r["npc_role"] == "reporter"
+    assert r["bond_bars"] == 5 and r["bond_color"] == "max" and r["bond_est"] == 100
+    assert r["is_max_bond"] is True
+    assert r["raw_bond_bars"] == 5 and r["adopted_bond_bars"] == 5
+    assert r["max_guard_checked"] is False

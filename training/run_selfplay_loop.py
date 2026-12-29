@@ -94,7 +94,108 @@ def _parse_compare_line(text: str, prefix: str) -> Dict[str, float]:
     return out
 
 
-def main() -> None:
+def build_selfplay_cmd(
+    args: argparse.Namespace,
+    *,
+    r_sims: int,
+    r_seed: int,
+    cur_model: str,
+    shard_dir: Path,
+) -> List[str]:
+    cmd = [
+        str(args.engine),
+        "--selfplay",
+        "--scenario", args.scenario,
+        "--games", str(args.games),
+        "--sims", str(r_sims),
+        "--threads", str(args.threads),
+        "--concurrent-games", str(args.concurrent_games),
+        "--eval-batch-size", str(args.eval_batch_size),
+        "--seed", str(r_seed),
+        "--model", cur_model,
+        "--out", str(shard_dir),
+    ]
+    return cmd
+
+
+def build_train_cmd(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path,
+    window_dirs: List[str],
+    ckpt_path: Path,
+    cur_ckpt: str,
+) -> List[str]:
+    cmd = [
+        str(args.python),
+        str(repo_root / "training" / "train.py"),
+        "--data", *window_dirs,
+        "--out", str(ckpt_path),
+        "--epochs", str(args.epochs),
+        "--batch-size", str(args.batch_size),
+        "--lr", str(args.lr),
+        "--warmup-epochs", str(args.warmup_epochs),
+        "--value-hidden", str(args.value_hidden),
+        "--value-loss-weight", str(args.value_loss_weight),
+        "--root-q-alpha", str(args.root_q_alpha),
+        "--token-slice", str(args.token_slice),
+        "--aux-mode", str(args.aux_mode),
+        "--npc-missing-prob", str(args.npc_missing_prob),
+        "--amp", args.amp,
+        "--preload", args.preload,
+    ]
+    if args.afterstate:
+        cmd.extend(["--afterstate", "--afterstate-value-weight", str(args.afterstate_value_weight)])
+    if cur_ckpt and os.path.isfile(cur_ckpt):
+        cmd.extend(["--init-ckpt", cur_ckpt])
+    return cmd
+
+
+def build_export_cmd(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path,
+    ckpt_path: Path,
+    onnx_fp32: Path,
+) -> List[str]:
+    return [
+        str(args.python),
+        str(repo_root / "training" / "export_onnx.py"),
+        "--arch", "standard",
+        "--ckpt", str(ckpt_path),
+        "--out", str(onnx_fp32),
+        "--fp16",
+        "--int8",
+    ]
+
+
+def build_compare_cmd(
+    args: argparse.Namespace,
+    *,
+    onnx_fp16: Path,
+    onnx_int8: Path,
+    eval_out_path: Path | None = None,
+) -> List[str]:
+    cmd = [
+        str(args.engine),
+        "--compare",
+        "--scenario", args.scenario,
+        "--games", str(args.compare_games),
+        "--sims", str(args.compare_sims),
+        "--threads", str(args.compare_threads),
+        "--model-high", str(onnx_fp16),
+        "--model-balanced", str(onnx_int8),
+    ]
+    if args.eval_manifest:
+        cmd.extend(["--eval-manifest", str(args.eval_manifest)])
+        if eval_out_path is not None:
+            cmd.extend(["--eval-out", str(eval_out_path)])
+    if args.baseline_model:
+        cmd.extend(["--baseline-model", str(args.baseline_model)])
+    return cmd
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Multi-round AlphaZero selfplay -> train -> export -> compare loop")
     ap.add_argument("--engine", required=True, help="Path to uma_engine executable")
     ap.add_argument("--python", default=sys.executable, help="Python executable for training/export")
@@ -120,13 +221,26 @@ def main() -> None:
     ap.add_argument("--value-hidden", type=int, default=128)
     ap.add_argument("--value-loss-weight", type=float, default=8.0)
     ap.add_argument("--root-q-alpha", type=float, default=0.5)
+    # v2 M1/M2 hooks
+    ap.add_argument("--token-slice", type=int, choices=(0, 12, 13), default=0, help="0=auto from shard, or 12/13")
+    ap.add_argument("--aux-mode", choices=("auto", "residual", "absolute"), default="auto")
+    ap.add_argument("--npc-missing-prob", type=float, default=-1.0)
+    ap.add_argument("--afterstate", action="store_true", help="M2 hook: forward --afterstate to training")
+    ap.add_argument("--afterstate-value-weight", type=float, default=0.5, help="M2 hook: afterstate value loss weight")
     ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "off"), default="bf16")
     ap.add_argument("--preload", choices=("auto", "gpu", "cpu"), default="gpu")
     ap.add_argument("--compare-games", type=int, default=30)
     ap.add_argument("--compare-sims", type=int, default=512)
     ap.add_argument("--compare-threads", type=int, default=4)
+    # Dual-track manifest comparison hooks
+    ap.add_argument("--eval-manifest", default="", help="Optional Track B frozen eval manifest JSON path")
+    ap.add_argument("--baseline-model", default="", help="Optional baseline ONNX model path for paired dVersion")
     ap.add_argument("--skip-existing-shards", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -155,6 +269,7 @@ def main() -> None:
         onnx_fp32 = work_dir / f"{args.scenario}_r{r}.onnx"
         onnx_fp16 = work_dir / f"{args.scenario}_r{r}_fp16.onnx"
         onnx_int8 = work_dir / f"{args.scenario}_r{r}_int8.onnx"
+        eval_out_path = work_dir / f"eval_r{r}.json" if args.eval_manifest else None
 
         t_round = time.monotonic()
         print(f"\n==================== ROUND {r} (scenario={args.scenario}, games={args.games}, sims={r_sims}) ====================", flush=True)
@@ -166,19 +281,7 @@ def main() -> None:
             print(f"Skipping selfplay for round {r}: found {len(existing_bins)} existing shard(s) in {shard_dir}", flush=True)
             sp_stats = {"skipped": True, "shards": len(existing_bins)}
         else:
-            sp_cmd = [
-                str(args.engine),
-                "--selfplay",
-                "--scenario", args.scenario,
-                "--games", str(args.games),
-                "--sims", str(r_sims),
-                "--threads", str(args.threads),
-                "--concurrent-games", str(args.concurrent_games),
-                "--eval-batch-size", str(args.eval_batch_size),
-                "--seed", str(r_seed),
-                "--model", cur_model,
-                "--out", str(shard_dir),
-            ]
+            sp_cmd = build_selfplay_cmd(args, r_sims=r_sims, r_seed=r_seed, cur_model=cur_model, shard_dir=shard_dir)
             sp_out = _run_streamed(sp_cmd, env=env)
             sp_stats = _parse_selfplay(sp_out)
 
@@ -187,60 +290,34 @@ def main() -> None:
         window_dirs = list(args.base_shards) + keep_recent
 
         # 2) Train
-        train_cmd = [
-            str(args.python),
-            str(repo_root / "training" / "train.py"),
-            "--data", *window_dirs,
-            "--out", str(ckpt_path),
-            "--epochs", str(args.epochs),
-            "--batch-size", str(args.batch_size),
-            "--lr", str(args.lr),
-            "--warmup-epochs", str(args.warmup_epochs),
-            "--value-hidden", str(args.value_hidden),
-            "--value-loss-weight", str(args.value_loss_weight),
-            "--root-q-alpha", str(args.root_q_alpha),
-            "--amp", args.amp,
-            "--preload", args.preload,
-        ]
-        if cur_ckpt and os.path.isfile(cur_ckpt):
-            train_cmd.extend(["--init-ckpt", cur_ckpt])
+        train_cmd = build_train_cmd(args, repo_root=repo_root, window_dirs=window_dirs, ckpt_path=ckpt_path, cur_ckpt=cur_ckpt)
         tr_out = _run_streamed(train_cmd, env=env)
         tr_stats = _parse_train(tr_out)
 
         # 3) Export ONNX (FP32 + FP16 + INT8)
-        exp_cmd = [
-            str(args.python),
-            str(repo_root / "training" / "export_onnx.py"),
-            "--arch", "standard",
-            "--ckpt", str(ckpt_path),
-            "--out", str(onnx_fp32),
-            "--fp16",
-            "--int8",
-        ]
+        exp_cmd = build_export_cmd(args, repo_root=repo_root, ckpt_path=ckpt_path, onnx_fp32=onnx_fp32)
         _run_streamed(exp_cmd, env=env)
 
-        # 4) Compare (Mode A + Mode B across 3 tiers)
-        cmp_cmd = [
-            str(args.engine),
-            "--compare",
-            "--scenario", args.scenario,
-            "--games", str(args.compare_games),
-            "--sims", str(args.compare_sims),
-            "--threads", str(args.compare_threads),
-            "--model-high", str(onnx_fp16),
-            "--model-balanced", str(onnx_int8),
-        ]
+        # 4) Compare (Track A default or Track B manifest + optional baseline model)
+        cmp_cmd = build_compare_cmd(args, onnx_fp16=onnx_fp16, onnx_int8=onnx_int8, eval_out_path=eval_out_path)
         cmp_out = _run_streamed(cmp_cmd, env=env)
         mode_a = _parse_compare_line(cmp_out, "[Mode A: Rating]")
         mode_b = _parse_compare_line(cmp_out, "[Mode B: CustomWeights]")
 
-        entry = {
+        entry: Dict[str, Any] = {
             "round": r,
             "scenario": args.scenario,
             "games": args.games,
             "sims": r_sims,
             "seed": r_seed,
             "replay_window": window_dirs,
+            "token_slice": args.token_slice,
+            "aux_mode": args.aux_mode,
+            "npc_missing_prob": args.npc_missing_prob,
+            "afterstate": bool(args.afterstate),
+            "afterstate_value_weight": float(args.afterstate_value_weight),
+            "eval_manifest": args.eval_manifest,
+            "baseline_model": args.baseline_model,
             "selfplay": sp_stats,
             "train": tr_stats,
             "mode_a": mode_a,
@@ -250,6 +327,8 @@ def main() -> None:
             "onnx_int8": str(onnx_int8),
             "round_elapsed_s": round(time.monotonic() - t_round, 1),
         }
+        if eval_out_path is not None:
+            entry["eval_out"] = str(eval_out_path)
         history.append(entry)
         history_path.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 

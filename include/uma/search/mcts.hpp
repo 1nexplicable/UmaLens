@@ -26,6 +26,33 @@ namespace uma {
 
 namespace detail {
 
+inline bool evaluate_uaf_single_encoded(
+    const IUafEvaluator* eval,
+    const std::array<float, kUafInputFloats>& tokens_624,
+    UafEvalOutput& out) {
+    if (eval == nullptr) return false;
+    if (eval->num_tokens() == kUafNumTokens) {
+        return eval->evaluate_batch(tokens_624.data(), 1, &out);
+    }
+    std::array<float, kUafInputFloats> packed{};
+    pack_uaf_tokens_for_eval(tokens_624.data(), 1, eval->num_tokens(), packed.data());
+    return eval->evaluate_batch(packed.data(), 1, &out);
+}
+
+inline bool evaluate_uaf_batch_encoded(
+    const IUafEvaluator* eval,
+    const std::vector<float>& tokens_624_batch,
+    int batch_size,
+    UafEvalOutput* out_batch) {
+    if (eval == nullptr || batch_size <= 0 || out_batch == nullptr) return false;
+    if (eval->num_tokens() == kUafNumTokens) {
+        return eval->evaluate_batch(tokens_624_batch.data(), batch_size, out_batch);
+    }
+    std::vector<float> packed(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(eval->eval_stride()));
+    pack_uaf_tokens_for_eval(tokens_624_batch.data(), batch_size, eval->num_tokens(), packed.data());
+    return eval->evaluate_batch(packed.data(), batch_size, out_batch);
+}
+
 inline void log_mcts_diag(std::atomic<uint64_t>& counter, const char* tag, const char* msg) {
     const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
     if (n < 8 || (n & 1023u) == 0) {
@@ -363,7 +390,7 @@ public:
                     std::array<float, kUafInputFloats> tokens{};
                     UafEvalOutput nn_out{};
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
-                        eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
+                        detail::evaluate_uaf_single_encoded(eval, tokens, nn_out)) {
                         const bool raw_finite =
                             std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
                         const double denorm_mu = raw_finite
@@ -584,7 +611,7 @@ public:
                     std::array<float, kUafInputFloats> tokens{};
                     UafEvalOutput nn_out{};
                     if (ScenarioNnTraits<Scenario>::encode_tokens(s, extra, goal, db, tokens) &&
-                        eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
+                        detail::evaluate_uaf_single_encoded(eval, tokens, nn_out)) {
                         const bool raw_finite =
                             std::isfinite(nn_out.value_mu) && std::isfinite(nn_out.value_sigma);
                         const double denorm_mu = raw_finite
@@ -1043,7 +1070,7 @@ public:
                 bool nn_ok = false;
                 if (pending_n > 0) {
                     batch_out.resize(static_cast<std::size_t>(pending_n));
-                    nn_ok = eval->evaluate_batch(batch_tokens.data(), pending_n, batch_out.data());
+                    nn_ok = detail::evaluate_uaf_batch_encoded(eval, batch_tokens, pending_n, batch_out.data());
                 }
 
                 finish_root_batch_nn(sims, batch_out.data(), pending_n, nn_ok, goal, db);
@@ -1151,7 +1178,7 @@ public:
             }
 
             std::vector<UafEvalOutput> batch_out(static_cast<std::size_t>(std::max(1, total_nn)));
-            if (total_nn > 0 && !eval->evaluate_batch(batch_tokens.data(), total_nn, batch_out.data())) {
+            if (total_nn > 0 && !detail::evaluate_uaf_batch_encoded(eval, batch_tokens, total_nn, batch_out.data())) {
                 return evaluate_event(base_state, base_extra, ctx, goal, cfg, db);
             }
 
@@ -1247,7 +1274,7 @@ private:
             std::array<float, kUafInputFloats> tokens{};
             UafEvalOutput nn_out{};
             if (!ScenarioNnTraits<Scenario>::encode_tokens(root_state, root_extra, goal, db, tokens) ||
-                !eval->evaluate_batch(tokens.data(), 1, &nn_out)) {
+                !detail::evaluate_uaf_single_encoded(eval, tokens, nn_out)) {
                 SearchConfig fallback_cfg = cfg;
                 fallback_cfg.max_simulations = 64;
                 return search(root_state, root_extra, goal, fallback_cfg, db);

@@ -35,11 +35,21 @@ struct PersonState {
     CardRuntimeParams card{};
 };
 
+enum ObsMaskBit : uint8_t {
+    OBS_NONE          = 0,
+    OBS_DIRECTOR_BOND = 1u << 0,
+    OBS_REPORTER_BOND = 1u << 1,
+    OBS_UNIQUE_SKILL  = 1u << 2,
+    OBS_SKILL_SCORE   = 1u << 3,
+    OBS_ALL           = 0x0Fu
+};
+
 struct BaseState {
     int uma_id = 0;
     int8_t uma_stars = 3;
     bool is_dirt_uma = false;
     uint8_t distance_apt_mask = 0x0Fu;  // bit 0..3: short, mile, medium, long (B+ aptitude)
+    uint8_t obs_mask = OBS_ALL;         // ObsMaskBit flags (selfplay defaults to all observed)
 
     int8_t turn = 0;
     int8_t total_turns = 78;

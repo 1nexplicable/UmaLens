@@ -267,10 +267,19 @@ class CoreVisionPipeline:
     ) -> list[dict[str, Any]]:
         emb = self.embedder if self.embedder.available else None
         if self.slot_net.available:
-            slots, vecs = self.slot_net.analyze_slots_with_embeddings(arr, layout, embedder=emb)
+            slot_diags: list[dict[str, Any]] = []
+            try:
+                slots, vecs = self.slot_net.analyze_slots_with_embeddings(
+                    arr, layout, embedder=emb, diag_out=slot_diags
+                )
+            except TypeError:
+                slots, vecs = self.slot_net.analyze_slots_with_embeddings(arr, layout, embedder=emb)
             out: list[dict[str, Any]] = []
-            for slot, vec in zip(slots, vecs):
+            for idx_s, (slot, vec) in enumerate(zip(slots, vecs)):
                 d = slot.to_dict()
+                if idx_s < len(slot_diags) and isinstance(slot_diags[idx_s], dict):
+                    for dk, dv in slot_diags[idx_s].items():
+                        d.setdefault(dk, dv)
                 if vec is not None:
                     d["embedding"] = vec
                 out.append(d)

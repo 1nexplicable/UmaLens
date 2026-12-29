@@ -1,4 +1,4 @@
-"""AlphaZero multi-head PyTorch training loop for UafStandardNet."""
+"""AlphaZero multi-head PyTorch training loop for UafStandardNet (v1 compat + v2 M1)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,30 @@ import argparse
 import math
 import os
 import time
-from typing import Dict, Iterable
+from typing import Any, Dict, Iterable
 
 try:
-    from training.dataset import UafSelfplayShardReader, UafTensorBatcher, split_indices_by_game
-    from training.model import UafStandardNet, count_parameters
+    from training.dataset import (
+        TOKEN_DIM,
+        UafSelfplayShardReader,
+        UafTensorBatcher,
+        V2_NUM_TOKENS,
+        compute_aux_target,
+        resolve_aux_mode,
+        split_indices_by_game,
+    )
+    from training.model import UafStandardNet, count_parameters, infer_ckpt_metadata
 except ImportError:
-    from dataset import UafSelfplayShardReader, UafTensorBatcher, split_indices_by_game
-    from model import UafStandardNet, count_parameters
+    from dataset import (
+        TOKEN_DIM,
+        UafSelfplayShardReader,
+        UafTensorBatcher,
+        V2_NUM_TOKENS,
+        compute_aux_target,
+        resolve_aux_mode,
+        split_indices_by_game,
+    )
+    from model import UafStandardNet, count_parameters, infer_ckpt_metadata
 
 try:
     import torch
@@ -74,6 +90,94 @@ def gaussian_value_loss(
     return 0.35 * nll.mean() + huber
 
 
+def apply_npc_missingness_aug(
+    tokens: torch.Tensor,
+    missing_prob: float,
+    *,
+    generator: torch.Generator | None = None,
+    force_mask: bool = False,
+) -> torch.Tensor:
+    """Non-mutating online NPC missingness augmentation on Token12[36..39].
+
+    Always clones ``tokens`` before modifying so persistent ``UafTensorBatcher`` buffers
+    are never mutated in-place.
+    - Director group: slot 36 = -1.0; slot 37 = -1.0 where Token12[41] > 0.5, else 0.0.
+    - Reporter group: slots 38..39 = -1.0 (independent mask).
+    - Preserves at least one full-known sample per batch when B >= 2 and missing_prob < 1.0.
+    """
+    is_2d = tokens.dim() == 2
+    if is_2d:
+        if tokens.shape[1] % TOKEN_DIM != 0:
+            raise ValueError(f"Expected flattened token width divisible by {TOKEN_DIM}, got {tokens.shape[1]}")
+        num_tokens = tokens.shape[1] // TOKEN_DIM
+    elif tokens.dim() == 3:
+        num_tokens = tokens.shape[1]
+    else:
+        raise ValueError(f"Expected 2D or 3D tokens tensor, got shape {tuple(tokens.shape)}")
+
+    if num_tokens < V2_NUM_TOKENS or (not force_mask and missing_prob <= 0.0):
+        return tokens
+
+    out = tokens.clone()
+    out_3d = out.view(out.shape[0], num_tokens, TOKEN_DIM) if is_2d else out
+    bsz = out_3d.shape[0]
+    device = out_3d.device
+
+    if force_mask:
+        dir_mask = torch.ones((bsz,), dtype=torch.bool, device=device)
+        rep_mask = torch.ones((bsz,), dtype=torch.bool, device=device)
+    else:
+        p = float(missing_prob)
+        if not (0.0 <= p <= 1.0):
+            raise ValueError(f"npc_missing_prob must be in [0, 1], got {missing_prob}")
+        dir_mask = torch.rand((bsz,), generator=generator, device=device) < p
+        rep_mask = torch.rand((bsz,), generator=generator, device=device) < p
+        if bsz >= 2 and p < 1.0:
+            # Keep row 0 full-known if random draws happened to mask every sample (no host sync).
+            all_masked = (dir_mask | rep_mask).all()
+            keep_row0 = torch.zeros((bsz,), dtype=torch.bool, device=device)
+            keep_row0[0] = all_masked
+            dir_mask = dir_mask & (~keep_row0)
+            rep_mask = rep_mask & (~keep_row0)
+
+    fanfest_active = out_3d[:, 12, 41] > 0.5
+    sentinel = torch.full((bsz,), -1.0, dtype=out_3d.dtype, device=device)
+    zero = torch.zeros((bsz,), dtype=out_3d.dtype, device=device)
+
+    out_3d[:, 12, 36] = torch.where(dir_mask, sentinel, out_3d[:, 12, 36])
+    masked_slot37 = torch.where(fanfest_active, sentinel, zero)
+    out_3d[:, 12, 37] = torch.where(dir_mask, masked_slot37, out_3d[:, 12, 37])
+    out_3d[:, 12, 38] = torch.where(rep_mask, sentinel, out_3d[:, 12, 38])
+    out_3d[:, 12, 39] = torch.where(rep_mask, sentinel, out_3d[:, 12, 39])
+    return out
+
+
+def validate_init_ckpt_compat(
+    init_ck: Any,
+    target_num_tokens: int,
+    target_aux_mode: str,
+    target_has_afterstate: bool = False,
+) -> Dict[str, Any]:
+    """Fail fast on incompatible warm-start checkpoints (e.g. 12-token -> 13-token or aux mismatch)."""
+    meta = infer_ckpt_metadata(init_ck)
+    if int(meta["num_tokens"]) != int(target_num_tokens):
+        raise ValueError(
+            f"Incompatible --init-ckpt: checkpoint has num_tokens={meta['num_tokens']}, "
+            f"but target model requires num_tokens={target_num_tokens}. Warm-starting across token schemas is forbidden."
+        )
+    if str(meta["aux_mode"]).lower() != str(target_aux_mode).lower():
+        raise ValueError(
+            f"Incompatible --init-ckpt: checkpoint has aux_mode={meta['aux_mode']!r}, "
+            f"but target model requires aux_mode={target_aux_mode!r}."
+        )
+    if bool(meta["has_afterstate"]) != bool(target_has_afterstate):
+        raise ValueError(
+            f"Incompatible --init-ckpt: checkpoint has has_afterstate={meta['has_afterstate']}, "
+            f"but target model requires has_afterstate={target_has_afterstate}."
+        )
+    return meta
+
+
 def run_epoch(
     model: torch.nn.Module,
     loader: Iterable[Dict[str, torch.Tensor]],
@@ -88,14 +192,22 @@ def run_epoch(
     value_loss_weight: float = 8.0,
     root_q_alpha: float = 0.5,
     value_huber_beta: float = 0.10,
+    aux_mode: str = "residual",
+    npc_missing_prob: float = 0.0,
+    force_npc_mask: bool = False,
+    aug_generator: torch.Generator | None = None,
 ) -> Dict[str, float]:
     is_train = optimizer is not None
     model.train(is_train)
+    resolved_aux = str(aux_mode).lower()
+    if resolved_aux not in ("residual", "absolute"):
+        raise ValueError(f"Unsupported aux_mode {aux_mode!r}; expected 'residual' or 'absolute'.")
 
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     total_pol = torch.zeros((), device=device, dtype=torch.float32)
     total_kl = torch.zeros((), device=device, dtype=torch.float32)
     total_val = torch.zeros((), device=device, dtype=torch.float32)
+    total_val_mae = torch.zeros((), device=device, dtype=torch.float32)
     total_aux = torch.zeros((), device=device, dtype=torch.float32)
     n_batches = 0
 
@@ -108,27 +220,54 @@ def run_epoch(
             legal_mask = batch["legal_mask"]
             policy_target = batch["policy_target"]
             value_target = batch["value_target"]
-            aux_target = batch["aux_target"]
+            final_stats = batch.get("final_stats")
+            final_pt = batch.get("final_pt")
             root_q_target = batch.get("root_q_target")
             has_root_q = batch.get("has_root_q")
+
             if tokens.device != device:
                 tokens = tokens.to(device, non_blocking=True)
                 legal_mask = legal_mask.to(device, non_blocking=True)
                 policy_target = policy_target.to(device, non_blocking=True)
                 value_target = value_target.to(device, non_blocking=True)
-                aux_target = aux_target.to(device, non_blocking=True)
+                if final_stats is not None:
+                    final_stats = final_stats.to(device, non_blocking=True)
+                if final_pt is not None:
+                    final_pt = final_pt.to(device, non_blocking=True)
                 if root_q_target is not None:
                     root_q_target = root_q_target.to(device, non_blocking=True)
                 if has_root_q is not None:
                     has_root_q = has_root_q.to(device, non_blocking=True)
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                p_logits, v_out, a_out = model(tokens)
-                if ref_model is not None:
-                    with torch.no_grad():
-                        ref_p_logits, ref_v_out, _ = ref_model(tokens)
+            # Online NPC missingness augmentation ONLY on a cloned copy (never mutates batcher buffers).
+            if (is_train and npc_missing_prob > 0.0) or force_npc_mask:
+                tokens_in = apply_npc_missingness_aug(
+                    tokens,
+                    npc_missing_prob if is_train else 0.0,
+                    generator=aug_generator,
+                    force_mask=force_npc_mask,
+                )
+            else:
+                tokens_in = tokens
 
-            # Compute all losses strictly in FP32 outside autocast to prevent FP16 overflow/NaN
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                p_logits, v_out, a_out = model(tokens_in)
+                if ref_model is not None:
+                    # §6.2: ref_model receives the exact same augmented tokens_in.
+                    with torch.no_grad():
+                        ref_p_logits, ref_v_out, _ = ref_model(tokens_in)
+
+            # Compute ALL targets and losses strictly in FP32 outside autocast.
+            if final_stats is not None and final_pt is not None:
+                # Always bypass any precomputed batch["aux_target"] when raw final_stats/final_pt are present.
+                aux_target = compute_aux_target(tokens_in, final_stats, final_pt, resolved_aux)
+            elif resolved_aux == "absolute" and "aux_target" in batch:
+                aux_target = batch["aux_target"].to(device, non_blocking=True).float()
+            else:
+                raise ValueError(
+                    "Batch missing raw final_stats/final_pt required to compute aux_target in residual mode."
+                )
+
             if ref_model is not None:
                 adv = (value_target.float() - ref_v_out[:, 0].float()).clamp(-2.0, 2.0)
                 w = torch.exp(float(awr_beta) * adv).clamp(0.25, 4.0)
@@ -155,6 +294,7 @@ def run_epoch(
                 root_q_alpha=root_q_alpha,
                 huber_beta=value_huber_beta,
             )
+            val_mae = (v_out[:, 0].float() - value_target.float()).abs().mean()
             l_aux = F.smooth_l1_loss(a_out.float(), aux_target.float(), beta=0.1)
             loss = (
                 l_pol
@@ -180,6 +320,7 @@ def run_epoch(
             total_pol += l_pol.detach()
             total_kl += l_kl.detach()
             total_val += l_val.detach()
+            total_val_mae += val_mae.detach()
             total_aux += l_aux.detach()
             n_batches += 1
 
@@ -189,6 +330,7 @@ def run_epoch(
         "policy": float(total_pol.item()) / denom,
         "kl": float(total_kl.item()) / denom,
         "value": float(total_val.item()) / denom,
+        "val_mae": float(total_val_mae.item()) / denom,
         "aux": float(total_aux.item()) / denom,
     }
 
@@ -204,7 +346,7 @@ def _make_adamw(model: torch.nn.Module, lr: float, weight_decay: float, device: 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train UafStandardNet on binary selfplay shards")
-    ap.add_argument("--data", required=True, nargs="+", help="One or more directories of .bin selfplay shards")
+    ap.add_argument("--data", required=True, nargs="+", help="One or more directories/files of .bin selfplay shards")
     ap.add_argument("--out", default="checkpoints/uaf_standard.pt", help="Output checkpoint path")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup epochs (0.1x -> 1.0x)")
@@ -215,6 +357,19 @@ def main() -> None:
     ap.add_argument("--value-loss-weight", type=float, default=8.0, help="Weight on value head loss")
     ap.add_argument("--root-q-alpha", type=float, default=0.5, help="Blend weight on MCTS root Q target for value mu")
     ap.add_argument("--value-huber-beta", type=float, default=0.10, help="Smooth-L1 beta for value mu")
+    ap.add_argument("--token-slice", type=int, choices=(0, 12, 13), default=0, help="0=auto from shard, or 12/13")
+    ap.add_argument(
+        "--aux-mode",
+        choices=("auto", "residual", "absolute"),
+        default="auto",
+        help="Auxiliary target mode (auto: residual for 13-token, absolute for 12-token)",
+    )
+    ap.add_argument(
+        "--npc-missing-prob",
+        type=float,
+        default=-1.0,
+        help="Independent director/reporter mask prob during train (<0: auto 0.35 for 13-token, 0.0 for 12-token)",
+    )
     ap.add_argument("--init-ckpt", default="", help="Optional warm-start checkpoint path (.pt)")
     ap.add_argument("--rl-finetune", action="store_true", help="Enable Tier-1 offline AWR + KL anchor RL fine-tuning")
     ap.add_argument("--awr-beta", type=float, default=1.0, help="AWR advantage temperature beta")
@@ -238,10 +393,28 @@ def main() -> None:
         torch.backends.cudnn.benchmark = True
 
     data_dirs = args.data if isinstance(args.data, list) else [args.data]
-    reader = UafSelfplayShardReader(data_dirs[0] if len(data_dirs) == 1 else data_dirs)
+    token_slice_opt = args.token_slice if args.token_slice > 0 else None
+    reader = UafSelfplayShardReader(
+        data_dirs[0] if len(data_dirs) == 1 else data_dirs,
+        token_slice=token_slice_opt,
+        compute_hashes=True,
+    )
     n = len(reader)
     if n < 16:
         raise SystemExit(f"Need at least 16 records, found {n}")
+
+    num_tokens = reader.num_tokens
+    shard_version = reader.shard_version
+    shard_hashes = dict(reader.shard_hashes)
+    resolved_aux_mode = resolve_aux_mode(num_tokens, args.aux_mode)
+    if args.npc_missing_prob < 0.0:
+        resolved_npc_prob = 0.35 if num_tokens == V2_NUM_TOKENS else 0.0
+    else:
+        resolved_npc_prob = float(args.npc_missing_prob)
+    if not (0.0 <= resolved_npc_prob <= 1.0):
+        raise ValueError(f"--npc-missing-prob must be in [0, 1], got {resolved_npc_prob}")
+    if num_tokens < V2_NUM_TOKENS and resolved_npc_prob > 0.0:
+        raise ValueError("--npc-missing-prob > 0 requires 13-token input (Token12 NPC slots 36..39).")
 
     has_root_q_pct = 100.0 * float(reader.has_root_q.mean()) if n > 0 else 0.0
     train_idx, val_idx = split_indices_by_game(reader, val_frac=args.val_frac, seed=args.seed)
@@ -255,6 +428,8 @@ def main() -> None:
         device=device,
         preload=args.preload,
         seed=args.seed,
+        token_slice=num_tokens,
+        aux_mode=resolved_aux_mode,
     )
     val_loader = UafTensorBatcher(
         reader,
@@ -265,17 +440,32 @@ def main() -> None:
         device=device,
         preload=args.preload,
         seed=args.seed + 1,
+        token_slice=num_tokens,
+        aux_mode=resolved_aux_mode,
     )
     del reader
 
-    base_model = UafStandardNet(value_hidden=args.value_hidden).to(device)
+    base_model = UafStandardNet(
+        value_hidden=args.value_hidden,
+        num_tokens=num_tokens,
+        has_afterstate=False,
+        aux_mode=resolved_aux_mode,
+    ).to(device)
     ref_model: torch.nn.Module | None = None
     if args.rl_finetune:
         if not args.init_ckpt or not os.path.isfile(args.init_ckpt):
             raise SystemExit("--rl-finetune requires a valid --init-ckpt file for the frozen reference policy.")
 
-    if args.init_ckpt and os.path.isfile(args.init_ckpt):
+    if args.init_ckpt:
+        if not os.path.isfile(args.init_ckpt):
+            raise SystemExit(f"--init-ckpt file not found: {args.init_ckpt}")
         init_ck = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
+        init_meta = validate_init_ckpt_compat(
+            init_ck,
+            target_num_tokens=num_tokens,
+            target_aux_mode=resolved_aux_mode,
+            target_has_afterstate=False,
+        )
         sd = init_ck["model"] if isinstance(init_ck, dict) and "model" in init_ck else init_ck
         model_sd = base_model.state_dict()
         filtered_sd = {}
@@ -296,8 +486,7 @@ def main() -> None:
             base_model.load_state_dict(sd)
             print(f"Warm-started weights from {args.init_ckpt}")
         if args.rl_finetune:
-            ref_arch_cfg = dict(init_ck.get("arch_config", {})) if isinstance(init_ck, dict) else {}
-            ref_arch_cfg.setdefault("value_hidden", 0)
+            ref_arch_cfg = dict(init_meta["arch_config"])
             ref_model = UafStandardNet(**ref_arch_cfg).to(device)
             ref_model.load_state_dict(sd)
             ref_model.eval()
@@ -326,16 +515,21 @@ def main() -> None:
     else:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 
+    aug_gen = torch.Generator(device=device)
+    aug_gen.manual_seed(int(args.seed) + 10007)
+
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     residency = "gpu-vram" if train_loader.on_gpu else "cpu-pinned"
     load_s = time.perf_counter() - t_start
     mode_str = f"rl-awr(beta={args.awr_beta},kl={args.kl_coef})" if ref_model is not None else "supervised"
     print(
-        f"Model UafStandardNet(vh={args.value_hidden}) params={count_parameters(base_model):,}, mode={mode_str}, device={device}, "
-        f"amp={amp_label}, data={residency} ({(train_loader.total_bytes + val_loader.total_bytes) / (1024**2):.1f} MB, "
-        f"loaded in {load_s:.2f}s), has_root_q={has_root_q_pct:.1f}%, train={train_loader.num_samples}, val={val_loader.num_samples}, "
-        f"bs={args.batch_size}, lr={args.lr}, warmup={warmup_ep}, val_w={args.value_loss_weight}, "
-        f"root_q_alpha={args.root_q_alpha}, huber_beta={args.value_huber_beta}, "
+        f"Model UafStandardNet(tokens={num_tokens}, aux={resolved_aux_mode}, after=False, vh={args.value_hidden}) "
+        f"params={count_parameters(base_model):,}, mode={mode_str}, device={device}, amp={amp_label}, "
+        f"shard_v={shard_version}, npc_miss_p={resolved_npc_prob:.2f}, "
+        f"data={residency} ({(train_loader.total_bytes + val_loader.total_bytes) / (1024**2):.1f} MB, "
+        f"loaded in {load_s:.2f}s), has_root_q={has_root_q_pct:.1f}%, train={train_loader.num_samples}, "
+        f"val={val_loader.num_samples}, bs={args.batch_size}, lr={args.lr}, warmup={warmup_ep}, "
+        f"val_w={args.value_loss_weight}, root_q_alpha={args.root_q_alpha}, huber_beta={args.value_huber_beta}, "
         f"fused_adamw={bool(optimizer.defaults.get('fused', False))}"
     )
 
@@ -357,8 +551,12 @@ def main() -> None:
             value_loss_weight=args.value_loss_weight,
             root_q_alpha=args.root_q_alpha,
             value_huber_beta=args.value_huber_beta,
+            aux_mode=resolved_aux_mode,
+            npc_missing_prob=resolved_npc_prob,
+            force_npc_mask=False,
+            aug_generator=aug_gen,
         )
-        va = run_epoch(
+        va_full = run_epoch(
             model,
             val_loader,
             None,
@@ -371,35 +569,65 @@ def main() -> None:
             value_loss_weight=args.value_loss_weight,
             root_q_alpha=args.root_q_alpha,
             value_huber_beta=args.value_huber_beta,
+            aux_mode=resolved_aux_mode,
+            npc_missing_prob=0.0,
+            force_npc_mask=False,
         )
+        va_sim: Dict[str, float] | None = None
+        if num_tokens == V2_NUM_TOKENS:
+            va_sim = run_epoch(
+                model,
+                val_loader,
+                None,
+                device,
+                None,
+                amp_dtype=amp_dtype,
+                ref_model=ref_model,
+                awr_beta=args.awr_beta,
+                kl_coef=args.kl_coef,
+                value_loss_weight=args.value_loss_weight,
+                root_q_alpha=args.root_q_alpha,
+                value_huber_beta=args.value_huber_beta,
+                aux_mode=resolved_aux_mode,
+                npc_missing_prob=0.0,
+                force_npc_mask=True,
+            )
         scheduler.step()
         ep_dt = time.perf_counter() - ep_t0
         sps = train_loader.num_samples / max(1e-6, ep_dt)
-        if ref_model is not None:
-            print(
-                f"[Epoch {epoch:02d}/{args.epochs:02d}] "
-                f"train_loss={tr['loss']:.4f} (pol={tr['policy']:.4f}, kl={tr['kl']:.4f}, val={tr['value']:.4f}, aux={tr['aux']:.4f}) | "
-                f"val_loss={va['loss']:.4f} (pol={va['policy']:.4f}, kl={va['kl']:.4f}, val={va['value']:.4f}, aux={va['aux']:.4f}) | "
-                f"{ep_dt:.2f}s ({sps:,.0f} rec/s)"
+        tr_kl_s = f", kl={tr['kl']:.4f}" if ref_model is not None else ""
+        va_kl_s = f", kl={va_full['kl']:.4f}" if ref_model is not None else ""
+        msg = (
+            f"[Epoch {epoch:02d}/{args.epochs:02d}] "
+            f"train_loss={tr['loss']:.4f} (pol={tr['policy']:.4f}{tr_kl_s}, val={tr['value']:.4f}, mae={tr['val_mae']:.4f}, aux={tr['aux']:.4f}) | "
+            f"val_full_known={va_full['loss']:.4f} (pol={va_full['policy']:.4f}{va_kl_s}, val={va_full['value']:.4f}, mae={va_full['val_mae']:.4f}, aux={va_full['aux']:.4f})"
+        )
+        if va_sim is not None:
+            msg += (
+                f" | val_sim_missing={va_sim['loss']:.4f} (pol={va_sim['policy']:.4f}, "
+                f"val={va_sim['value']:.4f}, mae={va_sim['val_mae']:.4f}, aux={va_sim['aux']:.4f})"
             )
-        else:
-            print(
-                f"[Epoch {epoch:02d}/{args.epochs:02d}] "
-                f"train_loss={tr['loss']:.4f} (pol={tr['policy']:.4f}, val={tr['value']:.4f}, aux={tr['aux']:.4f}) | "
-                f"val_loss={va['loss']:.4f} (pol={va['policy']:.4f}, val={va['value']:.4f}, aux={va['aux']:.4f}) | "
-                f"{ep_dt:.2f}s ({sps:,.0f} rec/s)"
-            )
-        if va["loss"] < best_val:
-            best_val = va["loss"]
-            torch.save(
-                {
-                    "model": base_model.state_dict(),
-                    "val_loss": best_val,
-                    "epoch": epoch,
-                    "arch_config": base_model.config_dict(),
-                },
-                args.out,
-            )
+        msg += f" | {ep_dt:.2f}s ({sps:,.0f} rec/s)"
+        print(msg)
+        if va_full["loss"] < best_val:
+            best_val = va_full["loss"]
+            ckpt_payload: Dict[str, Any] = {
+                "model": base_model.state_dict(),
+                "val_loss": best_val,
+                "val_full_known": dict(va_full),
+                "epoch": epoch,
+                "arch_config": base_model.config_dict(),
+                "num_tokens": num_tokens,
+                "has_afterstate": False,
+                "aux_mode": resolved_aux_mode,
+                "shard_version": shard_version,
+                "shard_hashes": shard_hashes,
+                "token_slice": num_tokens,
+                "npc_missing_prob": resolved_npc_prob,
+            }
+            if va_sim is not None:
+                ckpt_payload["val_sim_missing"] = dict(va_sim)
+            torch.save(ckpt_payload, args.out)
             print(f"  -> saved best checkpoint to {args.out}")
 
     print(f"Training completed in {time.perf_counter() - t_start:.2f}s (best_val={best_val:.4f})")

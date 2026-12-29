@@ -137,7 +137,222 @@ def test_presets_catalogs_and_persistence(tmp_path: Path) -> None:
     assert cfg2.risk_lambda == pytest.approx(-0.25)
     assert cfg2.zero_search is True
     assert cfg2.capture_backend == "adb"
+    assert cfg2.inheritance_blue == [0, 0, 18, 0, 0]
     assert store.delete_preset("UAF速智") is True
+
+
+def test_v020_blue_factor_presets_validation_and_legacy_compat(tmp_path: Path) -> None:
+    from client.core.presets import (
+        DEFAULT_INHERITANCE_BLUE,
+        normalize_inheritance_blue,
+        validate_inheritance_blue,
+    )
+
+    assert list(DEFAULT_INHERITANCE_BLUE) == [0, 0, 18, 0, 0]
+    assert validate_inheritance_blue([9, 0, 9, 0, 0]) == [9, 0, 9, 0, 0]
+    assert validate_inheritance_blue([0, 0, 0, 0, 0]) == [0, 0, 0, 0, 0]
+    for bad in ([9, 9, 1, 0, 0], [-1, 0, 0, 0, 0], [19, 0, 0, 0, 0], [9, 0, 9], [True, 0, 0, 0, 0]):
+        with pytest.raises(ValueError):
+            validate_inheritance_blue(bad)
+
+    assert normalize_inheritance_blue(None) == [0, 0, 18, 0, 0]
+    assert normalize_inheritance_blue([12, 12, 6, 0, 0]) == [12, 6, 0, 0, 0]
+
+    # Legacy saved session/preset missing inheritance_blue loads default [0,0,18,0,0]
+    store = PresetStore(
+        presets_path=tmp_path / "presets.json",
+        session_path=tmp_path / "session_config.json",
+    )
+    store.session_path.write_text(json.dumps({"scenario": "uaf", "uma_id": 100601}), encoding="utf-8")
+    store.presets_path.write_text(
+        json.dumps({"presets": {"legacy": {"name": "legacy", "scenario": "uaf", "cards": [{"card_id": 30161, "lb": 4}]}}}),
+        encoding="utf-8",
+    )
+    assert store.load_session_config().inheritance_blue == [0, 0, 18, 0, 0]
+    assert store.load_presets()["legacy"].inheritance_blue == [0, 0, 18, 0, 0]
+
+    # Round-trip custom blue factor
+    p = DeckPreset(
+        name="9速9力",
+        scenario="uaf",
+        cards=[DeckSlotPreset(30161, 4)],
+        inheritance_blue=[9, 0, 9, 0, 0],
+    )
+    store.save_preset(p)
+    assert store.load_presets()["9速9力"].inheritance_blue == [9, 0, 9, 0, 0]
+    cfg = SessionConfig(inheritance_blue=[0, 9, 9, 0, 0])
+    store.save_session_config(cfg)
+    assert store.load_session_config().inheritance_blue == [0, 9, 9, 0, 0]
+
+    tracker = StateTracker(scenario="uaf", inheritance_blue=[9, 0, 9, 0, 0])
+    req = tracker.build_turn_request({"mode": "rating"})
+    assert req["protocol_version"] == "2.2"
+    assert req["uma"]["inheritance_blue"] == [9, 0, 9, 0, 0]
+    assert req["search_config"]["time_budget_ms"] == 250
+    assert req["search_config"]["max_simulations"] == 2048
+
+
+def test_v020_npc_bond_tracking_reset_and_anti_stale_decay() -> None:
+    tracker = StateTracker(scenario="uaf", uma_id=100601, uma_stars=3)
+    tracker.state.mandatory_race_turns = [11]
+    goal = BUILTIN_GOAL_TEMPLATES["rating"].to_goal_dict()
+
+    # Initially unknown
+    st0 = tracker.build_turn_request(goal)["state"]
+    assert st0["director_bond_known"] is False
+    assert "director_bond" not in st0
+    assert st0["reporter_bond_known"] is False
+    assert "reporter_bond" not in st0
+
+    # Valid 0-bar observation is known=True (bond=0), distinct from unknown; rival_npc ignored
+    tracker.ingest_frame(
+        _make_training_parse(
+            "speed",
+            turn=5,
+            portraits=[
+                {"slot_index": 0, "is_npc": True, "npc_role": "director", "bond_bars": 0, "bond_est": 0},
+                {"slot_index": 1, "is_npc": True, "npc_role": "reporter", "bond_bars": 1, "bond_est": 25},
+                {"slot_index": 2, "is_npc": True, "npc_role": "rival_npc", "bond_bars": 5, "bond_est": 100},
+            ],
+        )
+    )
+    assert tracker.state.director_bond == 0
+    assert tracker.state.director_bond_turn == 5
+    assert tracker.state.reporter_bond == 25
+    assert tracker.state.reporter_bond_turn == 5
+    st5 = tracker.build_turn_request(goal)["state"]
+    assert st5["director_bond_known"] is True and st5["director_bond"] == 0
+    assert st5["reporter_bond_known"] is True and st5["reporter_bond"] == 25
+
+    # Monotonic max within career + refreshes timestamp even when raw observation is lower
+    tracker.ingest_frame(
+        _make_training_parse(
+            "power",
+            turn=10,
+            portraits=[
+                {"slot_index": 0, "is_npc": True, "npc_role": "director", "bond_bars": 3, "bond_est": 65},
+                {"slot_index": 1, "is_npc": True, "npc_role": "reporter", "bond_bars": 0, "bond_est": 0},
+            ],
+        )
+    )
+    assert tracker.state.director_bond == 65
+    assert tracker.state.director_bond_turn == 10
+    assert tracker.state.reporter_bond == 25
+    assert tracker.state.reporter_bond_turn == 10
+
+    # Crossing mandatory race turn 11 decays low (<80) bonds to known=False
+    tracker.state.turn = 11
+    st11 = tracker.build_turn_request(goal)["state"]
+    assert st11["director_bond_known"] is True and st11["director_bond"] == 65
+    tracker.state.turn = 12
+    st12 = tracker.build_turn_request(goal)["state"]
+    assert st12["director_bond_known"] is False and "director_bond" not in st12
+    assert st12["reporter_bond_known"] is False and "reporter_bond" not in st12
+
+    # Stale >12 turns without re-scan decays low bond; ==12 stays known
+    tracker.state.mandatory_race_turns = []
+    tracker.override_npc_bond(director_bond=45, reporter_bond=85, turn=24)
+    tracker.state.turn = 34  # within 12 turns, no comp crossed (35 not yet crossed)
+    st34 = tracker.build_turn_request(goal)["state"]
+    assert st34["director_bond_known"] is True and st34["director_bond"] == 45
+    assert st34["reporter_bond_known"] is True and st34["reporter_bond"] == 85
+
+    # Crossing UAF competition turn 35 decays director (45 < 80), keeps reporter (85 >= 80)
+    tracker.state.turn = 36
+    st36 = tracker.build_turn_request(goal)["state"]
+    assert st36["director_bond_known"] is False
+    assert st36["reporter_bond_known"] is True and st36["reporter_bond"] == 85
+
+    # Pure >12 turns decay (obs at T36, turn 48 stays known, turn 49 decays; skip comp by testing T1..T14)
+    tracker.override_npc_bond(director_bond=45, reporter_bond=80, turn=1)
+    tracker.state.turn = 13
+    assert tracker.build_turn_request(goal)["state"]["director_bond_known"] is True
+    tracker.state.turn = 14
+    st14 = tracker.build_turn_request(goal)["state"]
+    assert st14["director_bond_known"] is False
+    assert st14["reporter_bond_known"] is True and st14["reporter_bond"] == 80
+
+    # Timestamp in the future relative to current turn (cur_turn < obs_turn) fails closed for low bond
+    tracker.override_npc_bond(director_bond=45, reporter_bond=80, turn=20)
+    tracker.state.turn = 15
+    st_rev = tracker.build_turn_request(goal)["state"]
+    assert st_rev["director_bond_known"] is False and "director_bond" not in st_rev
+    assert st_rev["reporter_bond_known"] is True and st_rev["reporter_bond"] == 80
+
+    # Cross-career reset clears NPC bonds, observed flags, and timestamps (never leaks 100 bond to T0!)
+    tracker.override_npc_bond(director_bond=100, reporter_bond=100, turn=70)
+    tracker.state.unique_skill_level = 4
+    tracker.state.unique_skill_observed = True
+    tracker.state.skill_score = 510
+    tracker.state.skill_score_observed = True
+    tracker.state.turn = 72
+    st72 = tracker.build_turn_request(goal)["state"]
+    assert st72["unique_skill_observed"] is True and st72["unique_skill_level"] == 4
+    assert st72["skill_score_observed"] is True and st72["skill_score"] == 510
+
+    tracker.ingest_frame(_make_training_parse("speed", turn=0))
+    assert tracker.state.director_bond is None
+    assert tracker.state.reporter_bond is None
+    assert tracker.state.director_bond_turn is None
+    assert tracker.state.reporter_bond_turn is None
+    assert tracker.state.unique_skill_observed is False and tracker.state.unique_skill_level is None
+    assert tracker.state.skill_score_observed is False and tracker.state.skill_score is None
+    st_new = tracker.build_turn_request(goal)["state"]
+    assert st_new["director_bond_known"] is False and "director_bond" not in st_new
+    assert st_new["reporter_bond_known"] is False and "reporter_bond" not in st_new
+
+
+def test_v020_event_phase_pre_deal_vs_post_deal() -> None:
+    goal = BUILTIN_GOAL_TEMPLATES["cm_medium"].to_goal_dict()
+    ev_payload = {
+        "event_title": "测试事件",
+        "options": ["A", "B"],
+        "matched_event": {"event_id": "evt_test", "cn_title": "测试事件", "category": "support", "owner_id": 1},
+    }
+
+    # 1) Empty scanned_tabs -> pre_deal
+    tr = StateTracker(scenario="uaf")
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_payload))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+
+    # 2) Same turn after scanning tabs WITHOUT explicit before_action confirmation -> pre_deal
+    # (guards against post-training/post-action events where header turn is None or still T)
+    tr.ingest_frame(_make_training_parse("speed", turn=5))
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_payload))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={}, event=ev_payload))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+
+    # 3) Explicitly confirmed pre-action event after scanning tabs on same turn -> post_deal
+    ev_pre_action = {**ev_payload, "before_action": True}
+    tr.ingest_frame(_make_training_parse("speed", turn=5))
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_pre_action))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "post_deal"
+
+    # 4) Event triggered after home or detail transition stays pre_deal even if before_action=True
+    tr.ingest_frame(CommonFrameParse(page_type="home", header={"turn": 5}, home={"stats": [100] * 5, "skill_pt": 100}))
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_pre_action))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+    # Second frame of same event stays pre_deal
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_pre_action))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+
+    tr.ingest_frame(_make_training_parse("wit", turn=5))
+    tr.ingest_frame(CommonFrameParse(page_type="detail", detail={"stats": [100] * 5}))
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 5}, event=ev_pre_action))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+
+    # 5) Post-action turn advance clears scanned_tabs -> pre_deal
+    tr.ingest_frame(_make_training_parse("power", turn=5))
+    tr.ingest_frame(CommonFrameParse(page_type="event", header={"turn": 6}, event=ev_pre_action))
+    assert tr.build_event_request(goal)["event_context"]["event_phase"] == "pre_deal"
+
+    # 6) Explicit event_context keeps caller's event_phase, or defaults when omitted
+    custom = {"event_id": "evt_x", "event_phase": "post_deal"}
+    assert tr.build_event_request(goal, event_context=custom)["event_context"]["event_phase"] == "post_deal"
+    omitted = {"event_id": "evt_y"}
+    assert tr.build_event_request(goal, event_context=omitted)["event_context"]["event_phase"] == "pre_deal"
+    assert "event_phase" not in omitted
 
 
 # ── StateTracker Anchor, Portrait Mapping & Payload Builder ────────────────────────────────────────
@@ -215,14 +430,21 @@ def test_state_tracker_anchor_disambiguation_and_overrides() -> None:
     tracker.override_mood(4)
     tracker.override_energy(60, 104)
     req = tracker.build_turn_request(BUILTIN_GOAL_TEMPLATES["cm_medium"].to_goal_dict())
-    assert req["protocol_version"] == "2.1"
+    assert req["protocol_version"] == "2.2"
     assert req["scenario"] == "uaf"
+    assert req["uma"]["inheritance_blue"] == [0, 0, 18, 0, 0]
     assert req["state"]["turn"] == 12
     assert req["state"]["fans"] == 42000
     assert req["state"]["mood"] == 4
     assert req["state"]["energy"] == 60
     assert req["state"]["stat_caps"] == [1432, 1409, 1425, 1400, 1409]
     assert req["state"]["statuses"] == ["charming"]  # lucky_constitution filtered cleanly from C++ status_from_name
+    assert req["state"]["director_bond_known"] is True
+    assert req["state"]["director_bond"] == 25
+    assert req["state"]["reporter_bond_known"] is False
+    assert "reporter_bond" not in req["state"]
+    assert req["state"]["unique_skill_observed"] is False
+    assert req["state"]["skill_score_observed"] is False
     assert "scenario_extra" in req["state"]
 
     # Turn advance resets per-turn scanned tabs and distribution

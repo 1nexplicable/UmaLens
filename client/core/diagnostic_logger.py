@@ -119,22 +119,66 @@ def _encode_frame_jpeg(frame: Any, quality: int = JPEG_QUALITY) -> bytes | None:
         return None
 
 
+def _round_opt(val: Any, ndigits: int = 4) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return round(float(val), ndigits)
+    except (TypeError, ValueError):
+        return None
+
+
 def _compact_portraits(raw_portraits: Any) -> list[dict[str, Any]]:
+    """Compact ``PortraitSlot`` dicts while keeping NPC role, bond bars/est, MAX guard, and confidences."""
     out: list[dict[str, Any]] = []
     if not isinstance(raw_portraits, list):
         return out
     for p in raw_portraits:
         if not isinstance(p, dict):
             continue
+        bond_bars = p.get("bond_bars")
+        bond_color = p.get("bond_color")
+        bond_est = p.get("bond_est")
+        has_slot_bond = ("bond_bars" in p) or ("bond_color" in p) or ("bond_est" in p)
+        if has_slot_bond:
+            is_max_bond = bool(
+                (bond_bars is not None and int(bond_bars) >= 5)
+                or str(bond_color or "") == "max"
+                or (bond_est is not None and int(bond_est) >= 100)
+            )
+        else:
+            is_max_bond = bool(p.get("is_max_bond", p.get("max_bond", False)))
+        npc_role = p.get("npc_role") if "npc_role" in p else p.get("npc_type")
+        raw_bond_bars = p.get("raw_bond_bars", bond_bars)
+        raw_bond_est = p.get("raw_bond_est", bond_est)
+        adopted_bond_bars = p.get("adopted_bond_bars", bond_bars)
+        adopted_bond_est = p.get("adopted_bond_est", bond_est)
         out.append(
             {
                 "slot_index": p.get("slot_index", p.get("slot")),
                 "occupied": bool(p.get("occupied", False)),
-                "bond": p.get("bond"),
-                "is_max_bond": bool(p.get("is_max_bond", p.get("max_bond", False))),
-                "has_hint": bool(p.get("has_hint", False)),
                 "is_npc": bool(p.get("is_npc", False)),
-                "npc_type": p.get("npc_type"),
+                "npc_role": npc_role,
+                "card_type": p.get("card_type"),
+                "has_rainbow": bool(p.get("has_rainbow", False)),
+                "has_hint": bool(p.get("has_hint", False)),
+                "bond_bars": int(bond_bars) if bond_bars is not None and not isinstance(bond_bars, bool) else None,
+                "bond_color": bond_color,
+                "bond_est": int(bond_est) if bond_est is not None and not isinstance(bond_est, bool) else None,
+                "is_max_bond": is_max_bond,
+                "raw_bond_bars": int(raw_bond_bars) if raw_bond_bars is not None and not isinstance(raw_bond_bars, bool) else None,
+                "raw_bond_est": int(raw_bond_est) if raw_bond_est is not None and not isinstance(raw_bond_est, bool) else None,
+                "adopted_bond_bars": int(adopted_bond_bars) if adopted_bond_bars is not None and not isinstance(adopted_bond_bars, bool) else None,
+                "adopted_bond_est": int(adopted_bond_est) if adopted_bond_est is not None and not isinstance(adopted_bond_est, bool) else None,
+                "max_guard_checked": bool(p.get("max_guard_checked", False)),
+                "max_guard_is_pill": p.get("max_guard_is_pill"),
+                "max_guard_downgraded": bool(p.get("max_guard_downgraded", False)),
+                "max_guard_fill_frac": _round_opt(p.get("max_guard_fill_frac")),
+                "max_guard_tail_frac": _round_opt(p.get("max_guard_tail_frac")),
+                "match_score": _round_opt(p.get("match_score")),
+                "occupied_conf": _round_opt(p.get("occupied_conf")),
+                "entity_conf": _round_opt(p.get("entity_conf")),
+                "bond_conf": _round_opt(p.get("bond_conf")),
                 "portrait_id": p.get("portrait_id"),
             }
         )

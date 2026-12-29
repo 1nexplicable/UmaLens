@@ -70,6 +70,14 @@ void apply_training_success_common(BaseState& s, int train_idx, const CoreConsta
 void apply_inheritance_turn(BaseState& s, const CoreConstants& c, Rng& rng) noexcept;
 void apply_new_year_lottery(BaseState& s, Rng& rng) noexcept;
 void apply_unique_skill_upgrade_check(BaseState& s, int turn, const CoreConstants& c) noexcept;
+
+struct UniqueSkillEstimate {
+    int8_t unique_skill_level = 1;
+    int16_t skill_score = 0;
+};
+
+// Shared §5.3 deterministic estimator for unique skill level and skill score when unobserved.
+UniqueSkillEstimate estimate_unique_skill_and_score(const BaseState& s, const CoreConstants& c) noexcept;
 void apply_negative_status_ticks(BaseState& s, const CoreConstants& c, Rng& rng) noexcept;
 void apply_generic_random_events(BaseState& s, const CoreConstants& c, Rng& rng) noexcept;
 

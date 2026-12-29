@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import tempfile
 
@@ -11,7 +10,6 @@ import numpy as np
 from training.dataset import (
     FLAG_HAS_ROOT_Q,
     HEADER_STRUCT,
-    NUM_TOKENS,
     POLICY_SIZE,
     RECORD_DTYPE_V1,
     RECORD_DTYPE_V2,
@@ -20,6 +18,7 @@ from training.dataset import (
     UafSelfplayShardReader,
     UafTensorBatcher,
     UafTorchDataset,
+    V1_NUM_TOKENS,
 )
 from training.model import UafStandardNet, count_parameters, estimate_parameter_counts
 
@@ -28,7 +27,7 @@ def _write_shard(path: Path, version: int, arr: np.ndarray) -> None:
     hdr = HEADER_STRUCT.pack(
         SHARD_MAGIC,
         version,
-        NUM_TOKENS,
+        V1_NUM_TOKENS,
         TOKEN_DIM,
         POLICY_SIZE,
         int(len(arr)),
@@ -61,6 +60,9 @@ def test_shard_v1_v2_compatibility_and_real_r4(tmp_path: Path) -> None:
 
     rdr = UafSelfplayShardReader([str(v1_path), str(v2_path)])
     assert len(rdr) == 4
+    assert rdr.shard_version == 2
+    assert rdr.shard_num_tokens == V1_NUM_TOKENS
+    assert rdr.tokens.shape == (4, V1_NUM_TOKENS, TOKEN_DIM)
     np.testing.assert_allclose(rdr.root_q_target, [0.25, -0.5, 0.8, 0.0], atol=1e-6)
     np.testing.assert_array_equal(rdr.has_root_q, [False, False, True, False])
     assert abs(float(rdr.summary()["has_root_q_frac"]) - 0.25) < 1e-6
@@ -85,6 +87,9 @@ def test_shard_v1_v2_compatibility_and_real_r4(tmp_path: Path) -> None:
     assert batch["root_q_target"].shape == (4,)
     assert batch["has_root_q"].shape == (4,)
     assert batch["has_root_q"].dtype == torch.bool
+    assert batch["tokens"].shape == (4, V1_NUM_TOKENS, TOKEN_DIM)
+    assert batch["final_stats"].shape == (4, 5)
+    assert batch["final_pt"].shape == (4,)
 
 
 def test_value_mlp_params_and_root_q_loss_separation() -> None:
@@ -94,14 +99,14 @@ def test_value_mlp_params_and_root_q_loss_separation() -> None:
         return
     from training.train import gaussian_value_loss
 
-    net128 = UafStandardNet(value_hidden=128)
-    net0 = UafStandardNet(value_hidden=0)
-    assert count_parameters(net128) == estimate_parameter_counts(128)["UafStandardNet"]
-    assert count_parameters(net0) == estimate_parameter_counts(0)["UafStandardNet"]
+    net128 = UafStandardNet(value_hidden=128, num_tokens=V1_NUM_TOKENS, aux_mode="absolute")
+    net0 = UafStandardNet(value_hidden=0, num_tokens=V1_NUM_TOKENS, aux_mode="absolute")
+    assert count_parameters(net128) == estimate_parameter_counts(128, num_tokens=V1_NUM_TOKENS)["UafStandardNet"]
+    assert count_parameters(net0) == estimate_parameter_counts(0, num_tokens=V1_NUM_TOKENS)["UafStandardNet"]
     assert net128.config_dict()["value_hidden"] == 128
     assert net0.config_dict()["value_hidden"] == 0
 
-    x = torch.randn(3, NUM_TOKENS, TOKEN_DIM)
+    x = torch.randn(3, V1_NUM_TOKENS, TOKEN_DIM)
     p, v, a = net128(x)
     assert p.shape == (3, POLICY_SIZE) and v.shape == (3, 2) and a.shape == (3, 6)
 

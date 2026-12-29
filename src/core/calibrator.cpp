@@ -230,6 +230,41 @@ bool prepare_sample_state(
         const auto& u = sample["uma"];
         uma_id = u.value("uma_id", uma_id);
         uma_stars = u.value("uma_stars", uma_stars);
+        if (u.contains("inheritance_blue") && !u["inheritance_blue"].is_null()) {
+            const auto& ib = u["inheritance_blue"];
+            if (!ib.is_array() || ib.size() != 5) {
+                if (err) *err = "'uma.inheritance_blue' must be a 5-element integer array";
+                return false;
+            }
+            int64_t blue_sum = 0;
+            for (int i = 0; i < 5; ++i) {
+                if (!ib[i].is_number_integer()) {
+                    if (err) *err = "'uma.inheritance_blue' entries must be integers";
+                    return false;
+                }
+                int64_t v = 0;
+                if (ib[i].is_number_unsigned()) {
+                    const uint64_t uv = ib[i].get<uint64_t>();
+                    if (uv > 18u) {
+                        if (err) *err = "'uma.inheritance_blue' entries must be in [0, 18]";
+                        return false;
+                    }
+                    v = static_cast<int64_t>(uv);
+                } else {
+                    v = ib[i].get<int64_t>();
+                    if (v < 0 || v > 18) {
+                        if (err) *err = "'uma.inheritance_blue' entries must be in [0, 18]";
+                        return false;
+                    }
+                }
+                inh_blue[i] = static_cast<int>(v);
+                blue_sum += v;
+            }
+            if (blue_sum > 18) {
+                if (err) *err = "'uma.inheritance_blue' sum must be <= 18";
+                return false;
+            }
+        }
         if (u.contains("inheritance_expectation") && u["inheritance_expectation"].is_object()) {
             const auto& ie = u["inheritance_expectation"];
             if (ie.contains("stats") && ie["stats"].size() == 5) {

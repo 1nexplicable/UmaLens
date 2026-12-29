@@ -2,6 +2,7 @@
 
 #include "uma/nn/uaf_features.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -9,6 +10,11 @@
 #include <string_view>
 
 namespace uma {
+
+enum class UafAuxMode : uint8_t {
+    Absolute = 0,
+    Residual = 1
+};
 
 struct HardwareProbeInfo {
     unsigned int logical_cores = 1;
@@ -19,21 +25,71 @@ struct HardwareProbeInfo {
 
 HardwareProbeInfo probe_hardware_info();
 
+// Single staging/pack helper: packs encoded 624-float (13x48) rows down to an evaluator's native stride
+// (12x48=576 for v1 teacher/control models, 13x48=624 for v2 models).
+inline void pack_uaf_tokens_for_eval(
+    const float* src_624_batch,
+    int batch_size,
+    int eval_num_tokens,
+    float* dst_batch) noexcept {
+    if (!src_624_batch || !dst_batch || batch_size <= 0 || eval_num_tokens <= 0) {
+        return;
+    }
+    const int n_tok = std::clamp(eval_num_tokens, 1, kUafNumTokens);
+    const std::size_t dst_stride = static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(kUafTokenDim);
+    if (n_tok == kUafNumTokens) {
+        std::copy_n(
+            src_624_batch,
+            static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(kUafInputFloats),
+            dst_batch);
+        return;
+    }
+    for (int b = 0; b < batch_size; ++b) {
+        std::copy_n(
+            src_624_batch + static_cast<std::size_t>(b) * static_cast<std::size_t>(kUafInputFloats),
+            dst_stride,
+            dst_batch + static_cast<std::size_t>(b) * dst_stride);
+    }
+}
+
 struct UafEvalOutput {
     std::array<float, kUafPolicySize> policy_logits{};
     float value_mu = 0.0f;     // Normalized score mean (denormalize via uaf_denormalize_score)
     float value_sigma = 0.0f;  // Normalized score std (denormalize via * uaf_score_scale)
-    std::array<float, 5> aux_final_stats{};  // Raw predicted final stats
-    float aux_final_pt = 0.0f;               // Raw predicted final skill Pt
+    // Decoded raw predicted final stats/Pt (Absolute or Residual resolved inside evaluator decoder).
+    std::array<float, 5> aux_final_stats{};
+    float aux_final_pt = 0.0f;
 };
 
 class IUafEvaluator {
 public:
     virtual ~IUafEvaluator() = default;
+    // Expects tokens_batch packed with stride == eval_stride() floats per item.
     virtual bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const = 0;
     virtual std::string_view backend_name() const noexcept = 0;
     virtual bool is_ready() const noexcept = 0;
+    virtual int num_tokens() const noexcept { return kUafNumTokens; }
+    virtual bool supports_afterstate() const noexcept { return false; }
+    virtual UafAuxMode aux_mode() const noexcept { return UafAuxMode::Absolute; }
+    int eval_stride() const noexcept { return num_tokens() * kUafTokenDim; }
 };
+
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch);
+
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch,
+    UafAuxMode aux_mode,
+    const float* tokens_batch,
+    int eval_stride);
 
 enum class OnnxBackendPref : uint8_t {
     Auto = 0,
@@ -58,6 +114,9 @@ public:
     bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override;
     std::string_view backend_name() const noexcept override { return backend_name_; }
     bool is_ready() const noexcept override { return ready_; }
+    int num_tokens() const noexcept override { return num_tokens_; }
+    bool supports_afterstate() const noexcept override { return supports_afterstate_; }
+    UafAuxMode aux_mode() const noexcept override { return aux_mode_; }
     const std::string& status_message() const noexcept { return status_message_; }
     const std::string& model_path() const noexcept { return model_path_; }
 
@@ -67,6 +126,10 @@ private:
     std::string model_path_;
     std::string backend_name_ = "none (pure_mcts)";
     std::string status_message_;
+    int num_tokens_ = kUafV1NumTokens;
+    int eval_stride_ = kUafV1InputFloats;
+    bool supports_afterstate_ = false;
+    UafAuxMode aux_mode_ = UafAuxMode::Absolute;
     bool ready_ = false;
 };
 
@@ -95,6 +158,9 @@ public:
     bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override;
     std::string_view backend_name() const noexcept override { return backend_name_; }
     bool is_ready() const noexcept override { return ready_; }
+    int num_tokens() const noexcept override;
+    bool supports_afterstate() const noexcept override;
+    UafAuxMode aux_mode() const noexcept override;
     BatchedEvalStats stats() const;
 
 private:

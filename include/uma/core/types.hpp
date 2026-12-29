@@ -15,6 +15,8 @@
 
 namespace uma {
 
+inline constexpr const char* kProtocolVersion = "2.2";
+
 template <typename T, std::size_t Capacity>
 struct StaticVec {
     std::array<T, Capacity> data{};
@@ -295,6 +297,7 @@ struct EventContext {
     std::string event_id;
     std::string cn_title;
     std::string category;
+    std::string event_phase = "post_deal";  // "pre_deal" | "post_deal"
     int owner_id = 0;
     int chain_step = 0;
     std::vector<EventOption> options;

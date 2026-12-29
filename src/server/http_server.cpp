@@ -74,7 +74,6 @@ inline void shutdown_native_socket(NativeSocket s) noexcept {
 const std::uintptr_t kInvalidHandle = to_handle(kInvalidSock);
 constexpr std::string_view kWsMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
-constexpr const char* kProtocolVersion = "2.1";
 
 inline uint32_t rotl32(uint32_t x, unsigned int n) noexcept {
     return (x << n) | (x >> (32u - n));
@@ -717,6 +716,123 @@ HttpServer::PreparedInfer HttpServer::prepare_infer_request(const nlohmann::json
         return prep;
     }
 
+    if (raw_req.contains("protocol_version") && !raw_req["protocol_version"].is_null()) {
+        if (!raw_req["protocol_version"].is_string()) {
+            prep.status_code = 400;
+            prep.error_msg = "'protocol_version' must be a string";
+            return prep;
+        }
+        const std::string pver = raw_req["protocol_version"].get<std::string>();
+        if (pver != "2.1" && pver != kProtocolVersion) {
+            prep.status_code = 400;
+            prep.error_msg = "Unsupported protocol_version: " + pver + " (expected 2.1 or 2.2)";
+            return prep;
+        }
+    }
+
+    if (raw_req.contains("uma") && !raw_req["uma"].is_null()) {
+        if (!raw_req["uma"].is_object()) {
+            prep.status_code = 400;
+            prep.error_msg = "'uma' must be an object";
+            return prep;
+        }
+        const auto& u = raw_req["uma"];
+        if (u.contains("inheritance_blue") && !u["inheritance_blue"].is_null()) {
+            const auto& ib = u["inheritance_blue"];
+            if (!ib.is_array() || ib.size() != 5) {
+                prep.status_code = 400;
+                prep.error_msg = "'uma.inheritance_blue' must be an array of 5 integers";
+                return prep;
+            }
+            int64_t sum = 0;
+            for (int i = 0; i < 5; ++i) {
+                if (!ib[i].is_number_integer()) {
+                    prep.status_code = 400;
+                    prep.error_msg = "'uma.inheritance_blue' entries must be integers";
+                    return prep;
+                }
+                int64_t v = 0;
+                if (ib[i].is_number_unsigned()) {
+                    const uint64_t uv = ib[i].get<uint64_t>();
+                    if (uv > 18u) {
+                        prep.status_code = 400;
+                        prep.error_msg = "'uma.inheritance_blue' entries must be in [0, 18]";
+                        return prep;
+                    }
+                    v = static_cast<int64_t>(uv);
+                } else {
+                    v = ib[i].get<int64_t>();
+                    if (v < 0 || v > 18) {
+                        prep.status_code = 400;
+                        prep.error_msg = "'uma.inheritance_blue' entries must be in [0, 18]";
+                        return prep;
+                    }
+                }
+                sum += v;
+            }
+            if (sum > 18) {
+                prep.status_code = 400;
+                prep.error_msg = "'uma.inheritance_blue' sum must be <= 18";
+                return prep;
+            }
+        }
+    }
+
+    if (raw_req.contains("state") && !raw_req["state"].is_null()) {
+        if (!raw_req["state"].is_object()) {
+            prep.status_code = 400;
+            prep.error_msg = "'state' must be an object";
+            return prep;
+        }
+        const auto& st = raw_req["state"];
+        auto validate_obs_int = [&](const char* val_key, const char* flag_key, int lo, int hi) -> bool {
+            bool flag_val = false;
+            if (st.contains(flag_key) && !st[flag_key].is_null()) {
+                if (!st[flag_key].is_boolean()) {
+                    prep.status_code = 400;
+                    prep.error_msg = std::string("'state.") + flag_key + "' must be a boolean";
+                    return false;
+                }
+                flag_val = st[flag_key].get<bool>();
+            }
+            const bool has_val = st.contains(val_key) && !st[val_key].is_null();
+            if (flag_val && !has_val) {
+                prep.status_code = 400;
+                prep.error_msg = std::string("'state.") + val_key + "' is required when '" + flag_key + "' is true";
+                return false;
+            }
+            if (has_val) {
+                if (!st[val_key].is_number_integer()) {
+                    prep.status_code = 400;
+                    prep.error_msg = std::string("'state.") + val_key + "' must be an integer";
+                    return false;
+                }
+                bool in_range = false;
+                if (st[val_key].is_number_unsigned()) {
+                    const uint64_t uv = st[val_key].get<uint64_t>();
+                    in_range = (lo <= 0 || uv >= static_cast<uint64_t>(lo)) &&
+                               (hi >= 0 && uv <= static_cast<uint64_t>(hi));
+                } else {
+                    const int64_t v = st[val_key].get<int64_t>();
+                    in_range = (v >= static_cast<int64_t>(lo) && v <= static_cast<int64_t>(hi));
+                }
+                if (!in_range) {
+                    prep.status_code = 400;
+                    prep.error_msg = std::string("'state.") + val_key + "' must be in [" +
+                                     std::to_string(lo) + ", " + std::to_string(hi) + "]";
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!validate_obs_int("director_bond", "director_bond_known", 0, 100) ||
+            !validate_obs_int("reporter_bond", "reporter_bond_known", 0, 100) ||
+            !validate_obs_int("unique_skill_level", "unique_skill_observed", 1, 4) ||
+            !validate_obs_int("skill_score", "skill_score_observed", 0, 10000)) {
+            return prep;
+        }
+    }
+
     if (!raw_req.contains("scenario") || !raw_req["scenario"].is_string()) {
         prep.status_code = 400;
         prep.error_msg = "Missing or non-string 'scenario' field";
@@ -794,6 +910,19 @@ HttpServer::PreparedInfer HttpServer::prepare_infer_request(const nlohmann::json
             return prep;
         }
         const auto& ec = raw_req["event_context"];
+        if (ec.contains("event_phase") && !ec["event_phase"].is_null()) {
+            if (!ec["event_phase"].is_string()) {
+                prep.status_code = 400;
+                prep.error_msg = "'event_context.event_phase' must be a string ('pre_deal' or 'post_deal')";
+                return prep;
+            }
+            const std::string ep = ec["event_phase"].get<std::string>();
+            if (ep != "pre_deal" && ep != "post_deal") {
+                prep.status_code = 400;
+                prep.error_msg = "Invalid 'event_context.event_phase': " + ep + " (expected 'pre_deal' or 'post_deal')";
+                return prep;
+            }
+        }
         const bool has_inline_options = ec.contains("options") && ec["options"].is_array() && !ec["options"].empty();
         const std::string eid = (ec.contains("event_id") && ec["event_id"].is_string())
             ? ec["event_id"].get<std::string>()

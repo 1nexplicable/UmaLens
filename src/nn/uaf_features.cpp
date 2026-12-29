@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 
 namespace uma {
 
@@ -29,7 +30,8 @@ bool uaf_encode_tokens(
     const UafExtraState& extra,
     const GoalConfig& goal,
     const GameDatabase& db,
-    std::span<float> out_tokens) noexcept {
+    std::span<float> out_tokens,
+    bool is_afterstate) noexcept {
     if (out_tokens.size() < static_cast<std::size_t>(kUafInputFloats)) {
         return false;
     }
@@ -339,6 +341,148 @@ bool uaf_encode_tokens(
             tok[44 + c] = std::clamp(static_cast<float>(best_lv_sum[t][c]) / 40.0f, 0.0f, 2.0f);
         }
         tok[47] = std::clamp(static_cast<float>(best_heat_trig[t]) * 0.5f, 0.0f, 1.0f);
+    }
+
+    // Token 12: v2 Meta & Planning Features (48 floats, frozen contract §5.2)
+    {
+        float* tok = out_tokens.data() + kUafV1NumTokens * kUafTokenDim;
+        const CoreConstants& c = db.constants;
+        const int cur_turn = static_cast<int>(s.turn);
+        const int total_turns = static_cast<int>(s.total_turns);
+
+        tok[0] = is_afterstate ? 1.0f : 0.0f;
+        tok[1] = std::clamp(static_cast<float>(s.uma_stars) / 5.0f, 0.0f, 1.0f);
+
+        const bool need_est = (s.obs_mask & (OBS_UNIQUE_SKILL | OBS_SKILL_SCORE)) != (OBS_UNIQUE_SKILL | OBS_SKILL_SCORE);
+        const UniqueSkillEstimate uniq_est = need_est
+            ? estimate_unique_skill_and_score(s, c)
+            : UniqueSkillEstimate{s.unique_skill_level, s.skill_score};
+        const int eff_skill_score = ((s.obs_mask & OBS_SKILL_SCORE) != 0)
+            ? static_cast<int>(s.skill_score)
+            : static_cast<int>(uniq_est.skill_score);
+        const int eff_unique_lv = ((s.obs_mask & OBS_UNIQUE_SKILL) != 0)
+            ? static_cast<int>(s.unique_skill_level)
+            : static_cast<int>(uniq_est.unique_skill_level);
+        tok[2] = std::clamp(static_cast<float>(eff_skill_score) / 1200.0f, 0.0f, 1.5f);
+        tok[3] = std::clamp(static_cast<float>(eff_unique_lv) / 4.0f, 0.0f, 1.0f);
+
+        tok[4] = s.is_dirt_uma ? 1.0f : 0.0f;
+        for (int d = 0; d < 4; ++d) {
+            tok[5 + d] = (((s.distance_apt_mask >> d) & 1u) != 0u) ? 1.0f : 0.0f;
+        }
+
+        tok[9] = s.is_mandatory_race_at(cur_turn + 1) ? 1.0f : 0.0f;
+        int rem_mandatory = 0;
+        int rem_actionable = 0;
+        int next_mandatory_delta = -1;
+        for (int tr = cur_turn; tr < total_turns; ++tr) {
+            if (s.is_mandatory_race_at(tr)) {
+                rem_mandatory++;
+                if (tr > cur_turn && next_mandatory_delta < 0) {
+                    next_mandatory_delta = tr - cur_turn;
+                }
+            } else {
+                rem_actionable++;
+            }
+        }
+        tok[10] = std::clamp(static_cast<float>(rem_mandatory) / 18.0f, 0.0f, 1.0f);
+        tok[11] = std::clamp(static_cast<float>(rem_actionable) / 78.0f, 0.0f, 1.0f);
+        tok[12] = (next_mandatory_delta > 0)
+            ? std::clamp(static_cast<float>(next_mandatory_delta) / 12.0f, 0.0f, 1.0f)
+            : 1.0f;
+
+        const bool inh0 = (cur_turn <= c.inheritance_turns[0]);
+        const bool inh1 = (cur_turn <= c.inheritance_turns[1]);
+        tok[13] = inh0 ? 1.0f : 0.0f;
+        tok[14] = inh1 ? 1.0f : 0.0f;
+        const int rem_inh_count = (inh0 ? 1 : 0) + (inh1 ? 1 : 0);
+
+        for (int k = 0; k < 5; ++k) {
+            const int blue = static_cast<int>(s.inheritance_blue[k]);
+            tok[15 + k] = static_cast<float>(blue) / 18.0f;
+            tok[20 + k] = static_cast<float>(rem_inh_count * blue * c.inheritance_turn_stat_per_blue) / 250.0f;
+            const int cur_cap = static_cast<int>(s.stat_caps[k]);
+            const int det_cap = std::min(
+                2800,
+                cur_cap + rem_inh_count * blue * c.inheritance_turn_cap_per_blue_internal);
+            tok[25 + k] = static_cast<float>(std::max(0, det_cap - cur_cap)) / 80.0f;
+            tok[30 + k] = static_cast<float>(rem_inh_count * static_cast<int>(s.inheritance_extra[k])) / 200.0f;
+        }
+        tok[35] = static_cast<float>(rem_inh_count * static_cast<int>(s.inheritance_extra[STAT_PT])) / 400.0f;
+
+        const bool dir_known = (s.obs_mask & OBS_DIRECTOR_BOND) != 0;
+        const int dir_bond = static_cast<int>(s.persons[6].bond);
+        const bool fanfest_active = (cur_turn <= c.unique_skill_upgrade_turns[1]);
+        tok[36] = dir_known ? std::clamp(static_cast<float>(dir_bond) / 100.0f, 0.0f, 1.0f) : -1.0f;
+        if (!fanfest_active) {
+            tok[37] = 0.0f;
+        } else if (!dir_known) {
+            tok[37] = -1.0f;
+        } else {
+            tok[37] = std::clamp(static_cast<float>(c.fan_fest_director_bond - dir_bond) / 60.0f, 0.0f, 1.0f);
+        }
+
+        const bool rep_known = (s.obs_mask & OBS_REPORTER_BOND) != 0;
+        const int rep_bond = static_cast<int>(s.persons[7].bond);
+        tok[38] = rep_known ? std::clamp(static_cast<float>(rep_bond) / 100.0f, 0.0f, 1.0f) : -1.0f;
+        if (!rep_known) {
+            tok[39] = -1.0f;
+        } else {
+            int tier = 0;
+            for (int i = 1; i < 4; ++i) {
+                if (rep_bond >= c.reporter_thresholds[i]) tier = i;
+            }
+            tok[39] = static_cast<float>(tier) / 3.0f;
+        }
+
+        int next_fan_req = -1;
+        if (cur_turn <= c.unique_skill_upgrade_turns[0]) {
+            next_fan_req = s.is_dirt_uma ? c.valentine_fans_dirt : c.valentine_fans_turf;
+        } else if (cur_turn <= c.unique_skill_upgrade_turns[1]) {
+            next_fan_req = s.is_dirt_uma ? c.fan_fest_fans_dirt : c.fan_fest_fans_turf;
+        } else if (cur_turn <= c.unique_skill_upgrade_turns[2]) {
+            next_fan_req = s.is_dirt_uma ? c.christmas_fans_dirt : c.christmas_fans_turf;
+        }
+        tok[40] = (next_fan_req >= 0)
+            ? std::clamp(static_cast<float>(next_fan_req - s.fans) / 100000.0f, 0.0f, 1.0f)
+            : 0.0f;
+        tok[41] = fanfest_active ? 1.0f : 0.0f;
+        tok[42] = std::clamp(static_cast<float>(s.race_bonus_sum) / 100.0f, 0.0f, 2.0f);
+        tok[43] = std::clamp(static_cast<float>(s.fan_bonus_sum) / 100.0f, 0.0f, 2.0f);
+        tok[44] = extra.have_lose ? 0.0f : 1.0f;
+
+        bool all_12_alive = true;
+        for (int comp = 0; comp < 5; ++comp) {
+            if (cur_turn > db.uaf.competitions[comp].turn) {
+                const int wins = std::popcount(static_cast<unsigned>(extra.win_history_mask[comp] & 0x7FFFu));
+                if (wins < 12) {
+                    all_12_alive = false;
+                    break;
+                }
+            }
+        }
+        tok[45] = all_12_alive ? 1.0f : 0.0f;
+
+        const int total_color_lv =
+            static_cast<int>(extra.color_level_total[0]) +
+            static_cast<int>(extra.color_level_total[1]) +
+            static_cast<int>(extra.color_level_total[2]);
+        tok[46] = std::clamp(static_cast<float>(1200 - total_color_lv) / 1200.0f, 0.0f, 1.0f);
+
+        float best_opt_race_tier = 0.0f;
+        if (!s.is_mandatory_race_turn && !summer && cur_turn >= 13 && cur_turn < c.career_turns) {
+            const int best_race = db.best_race_index_at_turn(
+                cur_turn, s.fans, s.is_dirt_uma, s.distance_apt_mask);
+            if (best_race >= 0 && best_race < static_cast<int>(db.races.size())) {
+                const std::string& g = db.races[best_race].grade_name;
+                if (g == "G1") best_opt_race_tier = 1.0f;
+                else if (g == "G2") best_opt_race_tier = 0.75f;
+                else if (g == "G3") best_opt_race_tier = 0.60f;
+                else if (g == "OP") best_opt_race_tier = 0.40f;
+                else if (g == "Pre-OP") best_opt_race_tier = 0.25f;
+            }
+        }
+        tok[47] = best_opt_race_tier;
     }
 
     return true;

@@ -796,7 +796,7 @@ bool build_uaf_state_from_json(
     std::array<int, 5> inh_blue = {9, 0, 9, 0, 0};
     std::array<int16_t, 6> inh_extra = {30, 20, 30, 10, 10, 100};
 
-    json_helpers::parse_uma_and_deck_init(req, uma_id, uma_stars, card_ids, card_lbs, inh_extra);
+    json_helpers::parse_uma_and_deck_init(req, uma_id, uma_stars, card_ids, card_lbs, inh_extra, &inh_blue);
 
     Rng rng(12345);
     if (!init_uaf_game(state, extra, db, rng, uma_id, uma_stars, card_ids, card_lbs, inh_blue, inh_extra)) {
@@ -839,6 +839,57 @@ bool build_uaf_state_from_json(
             if (state.fans < fan_floor) {
                 state.fans = fan_floor;
             }
+        }
+
+        // Protocol v2.2 obs_mask, NPC MCTS physical prior separation, and §5.3 unique skill/score estimator.
+        state.obs_mask = OBS_NONE;
+        const bool dir_known =
+            st.contains("director_bond_known") && st["director_bond_known"].is_boolean() &&
+            st["director_bond_known"].get<bool>() &&
+            st.contains("director_bond") && st["director_bond"].is_number_integer();
+        if (dir_known) {
+            state.obs_mask |= OBS_DIRECTOR_BOND;
+            state.persons[6].bond = static_cast<int8_t>(std::clamp(st["director_bond"].get<int>(), 0, 100));
+        } else {
+            // Keep OBS_DIRECTOR_BOND=0 for Token12[-1.0] sentinel while avoiding a false 0 bond in MCTS physics.
+            state.persons[6].bond = static_cast<int8_t>(
+                std::clamp(static_cast<int>(static_cast<double>(state.turn) * 1.2), 0, 80));
+        }
+
+        const bool rep_known =
+            st.contains("reporter_bond_known") && st["reporter_bond_known"].is_boolean() &&
+            st["reporter_bond_known"].get<bool>() &&
+            st.contains("reporter_bond") && st["reporter_bond"].is_number_integer();
+        if (rep_known) {
+            state.obs_mask |= OBS_REPORTER_BOND;
+            state.persons[7].bond = static_cast<int8_t>(std::clamp(st["reporter_bond"].get<int>(), 0, 100));
+        } else {
+            state.persons[7].bond = static_cast<int8_t>(
+                std::clamp(static_cast<int>(static_cast<double>(state.turn) * 1.2), 0, 80));
+        }
+
+        const bool uniq_obs =
+            st.contains("unique_skill_observed") && st["unique_skill_observed"].is_boolean() &&
+            st["unique_skill_observed"].get<bool>() &&
+            st.contains("unique_skill_level") && st["unique_skill_level"].is_number_integer();
+        const bool score_obs =
+            st.contains("skill_score_observed") && st["skill_score_observed"].is_boolean() &&
+            st["skill_score_observed"].get<bool>() &&
+            st.contains("skill_score") && st["skill_score"].is_number_integer();
+        if (uniq_obs) {
+            state.obs_mask |= OBS_UNIQUE_SKILL;
+            state.unique_skill_level = static_cast<int8_t>(
+                std::clamp(st["unique_skill_level"].get<int>(), 1, 4));
+        }
+        if (score_obs) {
+            state.obs_mask |= OBS_SKILL_SCORE;
+            state.skill_score = static_cast<int16_t>(
+                std::clamp(st["skill_score"].get<int>(), 0, 10000));
+        }
+        if (!uniq_obs || !score_obs) {
+            const UniqueSkillEstimate est = estimate_unique_skill_and_score(state, db.constants);
+            if (!uniq_obs) state.unique_skill_level = est.unique_skill_level;
+            if (!score_obs) state.skill_score = est.skill_score;
         }
 
         bool has_win_history_mask = false;
@@ -1068,6 +1119,9 @@ public:
                     ctx = *found;
                 }
             }
+            ctx.event_phase = (ec.contains("event_phase") && ec["event_phase"].is_string())
+                ? ec["event_phase"].get<std::string>()
+                : std::string("post_deal");
         }
 
         auto parse_skill_values = [](const nlohmann::json& sv, EventContext& dst) {

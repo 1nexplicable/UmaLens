@@ -374,6 +374,7 @@ class CoreSlotNet:
         image: Image.Image | np.ndarray,
         layout: dict[str, Any],
         embedder: Any | None = None,
+        diag_out: list[dict[str, Any]] | None = None,
     ) -> tuple[list[Any], list[np.ndarray | None]]:
         """Analyze occupied slots and optionally attach inner-circle support card embeddings.
 
@@ -399,12 +400,19 @@ class CoreSlotNet:
         pcfg_bond = ((layout.get("training") or {}).get("portraits") or {})
         slots: list[PortraitSlot] = []
         for p in occupied_preds:
-            bond_bars = p.bond_bars
-            bond_est = p.bond_est
-            # Guard SlotNet's 5-bar/MAX prediction against ~55% partially filled 5th bond segments.
+            raw_bond_bars = int(p.bond_bars)
+            raw_bond_est = int(p.bond_est)
+            bond_bars = raw_bond_bars
+            bond_est = raw_bond_est
+            max_guard_checked = False
+            max_guard_is_pill: bool | None = None
+            max_guard_downgraded = False
+            max_guard_fill_frac: float | None = None
+            max_guard_tail_frac: float | None = None
+            # Guard SlotNet's 5-bar/MAX prediction against ~55% partially filled 5th bond segments
+            # for both support cards and NPCs (director/reporter; rival_npc is already forced to 0).
             if (
                 bond_bars == 5
-                and not p.is_npc
                 and "bond_segments_x" in pcfg_bond
                 and "bond_bar_mid_dy" in pcfg_bond
                 and "bond_border_x" in pcfg_bond
@@ -412,8 +420,10 @@ class CoreSlotNet:
             ):
                 from client.vision.portrait_matcher import PortraitMatcher
 
+                max_guard_checked = True
                 cy_p = int(pcfg_bond["cy_start"]) + int(p.slot_index) * int(pcfg_bond["cy_step"])
-                if not PortraitMatcher._is_max_bond_pill(arr, cy_p, pcfg_bond) and PortraitMatcher._is_slot_occupied(arr, cy_p, pcfg_bond):
+                max_guard_is_pill = bool(PortraitMatcher._is_max_bond_pill(arr, cy_p, pcfg_bond))
+                if not max_guard_is_pill and PortraitMatcher._is_slot_occupied(arr, cy_p, pcfg_bond):
                     mid_y0, mid_y1 = [cy_p + int(d) for d in pcfg_bond["bond_bar_mid_dy"]]
                     sx0, sx1 = [int(v) for v in pcfg_bond["bond_segments_x"][4]]
                     seg = arr[max(0, mid_y0) : min(arr.shape[0], mid_y1), max(0, sx0) : min(arr.shape[1], sx1)]
@@ -421,9 +431,12 @@ class CoreSlotNet:
                         shsv = cv2.cvtColor(seg, cv2.COLOR_RGB2HSV)
                         fmask = (shsv[:, :, 1] >= 65.0) & (shsv[:, :, 2] >= 130.0)
                         tail = fmask[:, -2:] if fmask.shape[1] >= 2 else fmask
-                        if float(fmask.mean()) < 0.85 or float(tail.mean()) < 0.60:
+                        max_guard_fill_frac = float(fmask.mean())
+                        max_guard_tail_frac = float(tail.mean())
+                        if max_guard_fill_frac < 0.85 or max_guard_tail_frac < 0.60:
                             bond_bars = 4
                             bond_est = int(BOND_BAR_EST[4])
+                            max_guard_downgraded = True
             bond_color = BOND_BAR_COLORS[max(0, min(len(BOND_BAR_COLORS) - 1, bond_bars))]
             slots.append(
                 PortraitSlot(
@@ -442,6 +455,25 @@ class CoreSlotNet:
                     match_score=float(p.entity_conf),
                 )
             )
+            if diag_out is not None:
+                diag_out.append(
+                    {
+                        "raw_bond_bars": raw_bond_bars,
+                        "raw_bond_est": raw_bond_est,
+                        "adopted_bond_bars": int(bond_bars),
+                        "adopted_bond_est": int(bond_est),
+                        "max_guard_checked": max_guard_checked,
+                        "max_guard_is_pill": max_guard_is_pill,
+                        "max_guard_downgraded": max_guard_downgraded,
+                        "max_guard_fill_frac": max_guard_fill_frac,
+                        "max_guard_tail_frac": max_guard_tail_frac,
+                        "occupied_conf": float(p.occupied_conf),
+                        "entity_conf": float(p.entity_conf),
+                        "bond_conf": float(p.bond_conf),
+                        "rainbow_conf": float(p.rainbow_conf),
+                        "hint_conf": float(p.hint_conf),
+                    }
+                )
 
         embeddings: list[np.ndarray | None] = [None] * len(slots)
         if embedder is not None and getattr(embedder, "available", False) and slots:

@@ -15,6 +15,54 @@ from client.paths import get_data_dir, get_session_config_file, get_user_presets
 
 _LOG = logging.getLogger(__name__)
 SUPPORTED_UI_SCENARIOS: tuple[str, ...] = ("uaf", "ura")
+DEFAULT_INHERITANCE_BLUE: tuple[int, int, int, int, int] = (0, 0, 18, 0, 0)
+MAX_INHERITANCE_BLUE_TOTAL: int = 18
+BLUE_FACTOR_PRESETS: tuple[tuple[str, tuple[int, int, int, int, int]], ...] = (
+    ("18力", (0, 0, 18, 0, 0)),
+    ("9速9力", (9, 0, 9, 0, 0)),
+    ("9耐9力", (0, 9, 9, 0, 0)),
+    ("清零", (0, 0, 0, 0, 0)),
+)
+
+
+def validate_inheritance_blue(raw: Any) -> list[int]:
+    """Validate 5 blue-factor star counts: each int in ``0..18`` and sum ``<= 18``."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 5:
+        raise ValueError(f"inheritance_blue must be a list of 5 ints, got {raw!r}")
+    out: list[int] = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"inheritance_blue entries must be ints, got {v!r} in {raw!r}")
+        if v < 0 or v > MAX_INHERITANCE_BLUE_TOTAL:
+            raise ValueError(f"inheritance_blue entry out of range 0..{MAX_INHERITANCE_BLUE_TOTAL}: {v}")
+        out.append(int(v))
+    if sum(out) > MAX_INHERITANCE_BLUE_TOTAL:
+        raise ValueError(f"inheritance_blue sum {sum(out)} exceeds {MAX_INHERITANCE_BLUE_TOTAL}: {out}")
+    return out
+
+
+def normalize_inheritance_blue(
+    raw: Any,
+    *,
+    default: tuple[int, ...] = DEFAULT_INHERITANCE_BLUE,
+) -> list[int]:
+    """Safely normalize saved/legacy blue-factor values to 5 ints in ``0..18`` with sum ``<= 18``."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 5:
+        return [int(x) for x in default]
+    clamped: list[int] = []
+    remaining = MAX_INHERITANCE_BLUE_TOTAL
+    for v in raw:
+        if isinstance(v, bool):
+            return [int(x) for x in default]
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            return [int(x) for x in default]
+        iv = max(0, min(MAX_INHERITANCE_BLUE_TOTAL, iv))
+        take = min(iv, remaining)
+        clamped.append(take)
+        remaining -= take
+    return clamped
 
 
 def _migrate_scenario(raw: Any) -> tuple[str, bool]:
@@ -284,6 +332,7 @@ class DeckPreset:
     course: str = "东京 草 2400m"
     uma_id: int = 100101
     uma_stars: int = 3
+    inheritance_blue: list[int] = field(default_factory=lambda: list(DEFAULT_INHERITANCE_BLUE))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -294,6 +343,7 @@ class DeckPreset:
             "course": self.course,
             "uma_id": int(self.uma_id),
             "uma_stars": int(self.uma_stars),
+            "inheritance_blue": normalize_inheritance_blue(self.inheritance_blue),
         }
 
     @classmethod
@@ -311,6 +361,7 @@ class DeckPreset:
             course=str(data.get("course", "东京 草 2400m")),
             uma_id=int(data.get("uma_id", 100101)),
             uma_stars=int(data.get("uma_stars", 3)),
+            inheritance_blue=normalize_inheritance_blue(data.get("inheritance_blue")),
         )
 
 
@@ -322,6 +373,7 @@ class SessionConfig:
     course: str = "东京 草 2400m"
     uma_id: int = 100601
     uma_stars: int = 3
+    inheritance_blue: list[int] = field(default_factory=lambda: list(DEFAULT_INHERITANCE_BLUE))
     deck: list[DeckSlotPreset] = field(
         default_factory=lambda: [
             DeckSlotPreset(30161, 4),
@@ -354,6 +406,7 @@ class SessionConfig:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["deck"] = [c.to_dict() for c in self.deck]
+        d["inheritance_blue"] = normalize_inheritance_blue(self.inheritance_blue)
         return d
 
     @classmethod
@@ -374,6 +427,7 @@ class SessionConfig:
             course=str(data.get("course", "东京 草 2400m")),
             uma_id=int(data.get("uma_id", 100601)),
             uma_stars=int(data.get("uma_stars", 3)),
+            inheritance_blue=normalize_inheritance_blue(data.get("inheritance_blue")),
             deck=deck,
             risk_lambda=float(data.get("risk_lambda", 0.0)),
             performance_profile=str(data.get("performance_profile", "auto")),

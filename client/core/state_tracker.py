@@ -30,7 +30,19 @@ from client.vision.ocr import OcrEngine
 from client.vision.portrait_matcher import PortraitMatcher
 from client.vision.uaf_parser import UafTrainingState
 
-from .presets import SupportCardCatalog, UmaCatalog
+from .presets import (
+    DEFAULT_INHERITANCE_BLUE,
+    SupportCardCatalog,
+    UmaCatalog,
+    normalize_inheritance_blue,
+    validate_inheritance_blue,
+)
+
+PROTOCOL_VERSION = "2.2"
+UAF_COMPETITION_TURNS: tuple[int, ...] = (23, 35, 47, 59, 71)
+NPC_BOND_STALE_TURNS: int = 12
+NPC_BOND_CAP_KEEP_KNOWN: int = 80
+_NPC_BOND_BAR_EST: tuple[int, ...] = (0, 25, 45, 65, 85, 100)
 
 CARD_TYPE_NAME_TO_INT: dict[str, int] = {
     "speed": 0,
@@ -126,6 +138,7 @@ class RunState:
     growth_rates: list[int] = field(default_factory=lambda: [0, 0, 0, 0, 0])
     aptitudes: dict[str, str] = field(default_factory=lambda: {k: "A" for k in APTITUDE_KEYS})
     mandatory_race_turns: list[int] = field(default_factory=list)
+    inheritance_blue: list[int] = field(default_factory=lambda: list(DEFAULT_INHERITANCE_BLUE))
     inheritance_expectation: dict[str, Any] = field(
         default_factory=lambda: {"stats": [40, 30, 40, 20, 20], "skill_pt": 100}
     )
@@ -148,6 +161,14 @@ class RunState:
     friend_outing_unlocked: bool = False
     friend_outing_step: int = 0
     consecutive_races: int = 0
+    director_bond: int | None = None
+    reporter_bond: int | None = None
+    director_bond_turn: int | None = None
+    reporter_bond_turn: int | None = None
+    unique_skill_level: int | None = None
+    unique_skill_observed: bool = False
+    skill_score: int | None = None
+    skill_score_observed: bool = False
     deck: list[DeckSlotState] = field(default_factory=list)
     training_distribution: dict[str, dict[str, Any]] = field(default_factory=_empty_distribution)
     observed_train_deltas: dict[str, list[int]] = field(default_factory=dict)
@@ -191,11 +212,15 @@ class StateTracker:
         deck_cards: list[tuple[int, int]] | None = None,
         uma_catalog: UmaCatalog | None = None,
         card_catalog: SupportCardCatalog | None = None,
+        inheritance_blue: list[int] | None = None,
     ):
         self.uma_catalog = uma_catalog if uma_catalog is not None else UmaCatalog.load()
         self.card_catalog = card_catalog if card_catalog is not None else SupportCardCatalog.load()
         self.state = RunState(scenario=scenario, uma_id=uma_id, uma_stars=uma_stars)
         self._slot_prototypes: dict[int, np.ndarray] = {}
+        self._event_triggered_from_home: bool = False
+        if inheritance_blue is not None:
+            self.set_inheritance_blue(inheritance_blue)
         self._apply_uma_metadata(uma_id, stars=uma_stars)
 
         default_deck = deck_cards or (
@@ -258,6 +283,26 @@ class StateTracker:
 
     def set_uma(self, uma_id: int, stars: int | None = None) -> None:
         self._apply_uma_metadata(uma_id, stars=stars)
+
+    def set_inheritance_blue(self, values: list[int] | tuple[int, ...]) -> None:
+        """Set validated 5-stat blue factor stars (each ``0..18``, sum ``<= 18``)."""
+        self.state.inheritance_blue = validate_inheritance_blue(values)
+
+    def override_npc_bond(
+        self,
+        *,
+        director_bond: int | None = None,
+        reporter_bond: int | None = None,
+        turn: int | None = None,
+    ) -> None:
+        """Explicitly set director/reporter bond observation and timestamp."""
+        obs_turn = int(self.state.turn if turn is None else turn)
+        if director_bond is not None:
+            self.state.director_bond = max(0, min(100, int(director_bond)))
+            self.state.director_bond_turn = obs_turn
+        if reporter_bond is not None:
+            self.state.reporter_bond = max(0, min(100, int(reporter_bond)))
+            self.state.reporter_bond_turn = obs_turn
 
     def _card_initial_bond(self, card_id: int, lb: int) -> int:
         meta = self.card_catalog.get(int(card_id))
@@ -454,6 +499,7 @@ class StateTracker:
         self.state.observed_train_rainbows = {}
         self.state.observed_tab_charges = {}
         self.state.scanned_tabs = []
+        self._event_triggered_from_home = False
         if clear_event:
             self.state.last_event = None
         if self.state.sync_status == "synced":
@@ -482,6 +528,15 @@ class StateTracker:
         self.state.friend_outing_unlocked = False
         self.state.friend_outing_step = 0
         self.state.consecutive_races = 0
+        self.state.director_bond = None
+        self.state.reporter_bond = None
+        self.state.director_bond_turn = None
+        self.state.reporter_bond_turn = None
+        self.state.unique_skill_level = None
+        self.state.unique_skill_observed = False
+        self.state.skill_score = None
+        self.state.skill_score_observed = False
+        self._event_triggered_from_home = False
         self.state.expected_final_stats = None
         self.state.expected_final_pt = None
 
@@ -575,6 +630,25 @@ class StateTracker:
                 role = str(p.get("npc_role") or "director")
                 if role in ("larc_rival", "rival_npc") or role not in npcs:
                     npcs.append(role)
+                if role in ("director", "reporter"):
+                    npc_bond_val: int | None = None
+                    if p.get("bond_est") is not None:
+                        npc_bond_val = max(0, min(100, int(p["bond_est"])))
+                    elif p.get("bond_bars") is not None:
+                        bars = max(0, min(5, int(p["bond_bars"])))
+                        npc_bond_val = int(_NPC_BOND_BAR_EST[bars])
+                    elif str(p.get("bond_color") or "") == "max":
+                        npc_bond_val = 100
+                    if npc_bond_val is not None:
+                        cur_turn = int(self.state.turn)
+                        if role == "director":
+                            prev_b = self.state.director_bond
+                            self.state.director_bond = npc_bond_val if prev_b is None else max(int(prev_b), npc_bond_val)
+                            self.state.director_bond_turn = cur_turn
+                        else:
+                            prev_b = self.state.reporter_bond
+                            self.state.reporter_bond = npc_bond_val if prev_b is None else max(int(prev_b), npc_bond_val)
+                            self.state.reporter_bond_turn = cur_turn
                 continue
 
             pid = p.get("portrait_id")
@@ -696,9 +770,13 @@ class StateTracker:
         if prev_page in ("home", "event", "detail") and parsed.page_type == "training":
             self.bump_turn_epoch(clear_event=(prev_page == "event"))
             already_bumped = True
+        elif parsed.page_type == "training":
+            self._event_triggered_from_home = False
 
         if parsed.page_type in ("home", "training", "event"):
             self._ingest_header(parsed.header, already_bumped_epoch=already_bumped)
+        if parsed.page_type == "event" and prev_page != "event":
+            self._event_triggered_from_home = prev_page in ("home", "detail")
 
         if parsed.page_type == "home":
             self._ingest_stats_block(parsed.home)
@@ -799,6 +877,43 @@ class StateTracker:
 
     # ── C++ Engine IPC Payload Builders ────────────────────────────────────────────────────────
 
+    def _resolve_npc_bond_for_protocol(self, bond: int | None, obs_turn: int | None) -> tuple[bool, int | None]:
+        """Apply anti-stale-low-bond decay (§9.2) before emitting NPC bond to the engine."""
+        if bond is None:
+            return (False, None)
+        b = max(0, min(100, int(bond)))
+        if b >= NPC_BOND_CAP_KEEP_KNOWN:
+            return (True, b)
+        if obs_turn is None:
+            return (False, None)
+        cur_turn = int(self.state.turn)
+        ot = int(obs_turn)
+        if cur_turn < ot or cur_turn - ot > NPC_BOND_STALE_TURNS:
+            return (False, None)
+        race_turns: set[int] = {int(t) for t in (self.state.mandatory_race_turns or ())}
+        if self.state.scenario == "uaf":
+            race_turns.update(UAF_COMPETITION_TURNS)
+        if any(ot <= rt < cur_turn for rt in race_turns):
+            return (False, None)
+        return (True, b)
+
+    def _infer_event_phase(self) -> str:
+        """Return explicit ``pre_deal`` / ``post_deal`` event phase per §9.2.
+
+        Default conservatively to ``pre_deal`` whenever tabs were not scanned,
+        the event followed ``home``/``detail``/unconfirmed post-action transitions,
+        or pre-action timing is not explicitly confirmed (``before_action is True``).
+        """
+        ev = self.state.last_event or {}
+        if (
+            self.state.scanned_tabs
+            and self.state.last_page not in ("home", "detail")
+            and not self._event_triggered_from_home
+            and ev.get("before_action") is True
+        ):
+            return "post_deal"
+        return "pre_deal"
+
     def _build_base_payload(
         self,
         goal: dict[str, Any],
@@ -817,6 +932,11 @@ class StateTracker:
         engine_statuses = [st for st in s.statuses if st in ENGINE_STATUS_KEYS]
 
         self._sync_friend_flags()
+        dir_known, dir_val = self._resolve_npc_bond_for_protocol(s.director_bond, s.director_bond_turn)
+        rep_known, rep_val = self._resolve_npc_bond_for_protocol(s.reporter_bond, s.reporter_bond_turn)
+        uniq_obs = bool(s.unique_skill_observed and s.unique_skill_level is not None)
+        skscore_obs = bool(s.skill_score_observed and s.skill_score is not None)
+
         state_j: dict[str, Any] = {
             "turn": int(s.turn),
             "stats": [int(x) for x in s.stats],
@@ -832,9 +952,21 @@ class StateTracker:
             "friend_outing_unlocked": bool(s.friend_outing_unlocked),
             "friend_outing_step": int(s.friend_outing_step),
             "consecutive_races": int(max(0, min(10, s.consecutive_races))),
+            "director_bond_known": bool(dir_known),
+            "reporter_bond_known": bool(rep_known),
+            "unique_skill_observed": uniq_obs,
+            "skill_score_observed": skscore_obs,
             "deck": [c.to_engine_dict() for c in s.deck[:6]],
             "training_distribution": s.training_distribution,
         }
+        if dir_known and dir_val is not None:
+            state_j["director_bond"] = int(dir_val)
+        if rep_known and rep_val is not None:
+            state_j["reporter_bond"] = int(rep_val)
+        if uniq_obs and s.unique_skill_level is not None:
+            state_j["unique_skill_level"] = int(max(1, min(4, s.unique_skill_level)))
+        if skscore_obs and s.skill_score is not None:
+            state_j["skill_score"] = int(max(0, s.skill_score))
         if s.observed_train_deltas:
             state_j["observed_train_deltas"] = {k: list(v) for k, v in s.observed_train_deltas.items()}
         if s.observed_train_rainbows:
@@ -857,13 +989,14 @@ class StateTracker:
             "uma_id": int(s.uma_id),
             "uma_stars": int(s.uma_stars),
             "growth_rates": [int(x) for x in s.growth_rates],
+            "inheritance_blue": normalize_inheritance_blue(s.inheritance_blue),
             "inheritance_expectation": s.inheritance_expectation,
         }
         if s.mandatory_race_turns:
             uma_j["mandatory_race_turns"] = [int(t) for t in s.mandatory_race_turns]
 
         return {
-            "protocol_version": "2.1",
+            "protocol_version": PROTOCOL_VERSION,
             "scenario": s.scenario,
             "search_config": scfg,
             "goal": goal,
@@ -886,7 +1019,9 @@ class StateTracker:
     ) -> dict[str, Any]:
         payload = self._build_base_payload(goal=goal, search_config=search_config)
         if event_context is not None:
-            payload["event_context"] = event_context
+            ec = dict(event_context)
+            ec.setdefault("event_phase", self._infer_event_phase())
+            payload["event_context"] = ec
             return payload
 
         ev = self.state.last_event or {}
@@ -894,11 +1029,12 @@ class StateTracker:
         if not matched:
             raise ValueError("No matched event in RunState; provide explicit event_context.")
 
-        ec: dict[str, Any] = {
+        ec = {
             "event_id": str(matched["event_id"]),
             "cn_title": str(matched.get("cn_title", ev.get("event_title", ""))),
             "category": str(matched.get("category", "")),
             "owner_id": int(matched.get("owner_id", 0)),
+            "event_phase": self._infer_event_phase(),
         }
         if matched.get("options"):
             raw_labels = ev.get("options") or []

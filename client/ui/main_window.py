@@ -368,6 +368,7 @@ class UmaOverlayWindow(QMainWindow):
             uma_id=self.session_cfg.uma_id,
             uma_stars=self.session_cfg.uma_stars,
             deck_cards=[(c.card_id, c.lb) for c in self.session_cfg.deck],
+            inheritance_blue=self.session_cfg.inheritance_blue,
         )
 
         self._devices: list[EmulatorDevice] = []
@@ -881,6 +882,7 @@ class UmaOverlayWindow(QMainWindow):
         self.session_cfg.course = deck_info["course"]
         self.session_cfg.uma_id = deck_info["uma_id"]
         self.session_cfg.uma_stars = deck_info["uma_stars"]
+        self.session_cfg.inheritance_blue = list(deck_info["inheritance_blue"])
         self.session_cfg.deck = [
             DeckSlotPreset(card_id=int(c["card_id"]), lb=int(c.get("lb", 4)))
             for c in deck_info["cards"]
@@ -1445,9 +1447,13 @@ class UmaOverlayWindow(QMainWindow):
             deck_data = self.drawer.deck_tab.collect_deck_and_uma()
             self.session_cfg.uma_id = deck_data["uma_id"]
             self.session_cfg.uma_stars = deck_data["uma_stars"]
+            if "inheritance_blue" in deck_data:
+                self.session_cfg.inheritance_blue = list(deck_data["inheritance_blue"])
             self.session_cfg.deck = deck_data["deck_slots"]
             with self._tracker_lock:
                 self.tracker.set_uma(int(deck_data["uma_id"]), stars=int(deck_data["uma_stars"]))
+                if "inheritance_blue" in deck_data:
+                    self.tracker.set_inheritance_blue(deck_data["inheritance_blue"])
                 self.tracker.set_deck_ids(
                     [(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_data["cards"]],
                     preserve_prototypes=True,
@@ -1837,6 +1843,8 @@ class UmaOverlayWindow(QMainWindow):
         self.session_cfg.course = deck_data["course"]
         self.session_cfg.uma_id = deck_data["uma_id"]
         self.session_cfg.uma_stars = deck_data["uma_stars"]
+        if "inheritance_blue" in deck_data:
+            self.session_cfg.inheritance_blue = list(deck_data["inheritance_blue"])
         self.session_cfg.deck = deck_data["deck_slots"]
         if deck_data.get("active_preset_name"):
             self.session_cfg.active_preset_name = deck_data["active_preset_name"]
@@ -1863,6 +1871,7 @@ class UmaOverlayWindow(QMainWindow):
                 "scenario": scen,
                 "uma_id": deck_data["uma_id"],
                 "uma_stars": deck_data["uma_stars"],
+                "inheritance_blue": deck_data.get("inheritance_blue", self.session_cfg.inheritance_blue),
                 "cards": deck_data["cards"],
                 "preserve_prototypes": True,
             },

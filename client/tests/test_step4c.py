@@ -1130,3 +1130,93 @@ def test_default_models_auto_loaded_on_fresh_launch_and_restart(
     finally:
         win.close()
         qt_app.processEvents()
+
+
+def test_v020_blue_factor_ui_clamping_presets_and_persistence(
+    qt_app: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _make_store(tmp_path)
+    win = UmaOverlayWindow(
+        config_store=store,
+        auto_start_engine=False,
+        auto_discover_devices=False,
+    )
+    try:
+        dt = win.drawer.deck_tab
+        assert [s.value() for s in dt.blue_spins] == [0, 0, 18, 0, 0]
+        assert "默认假设" in dt.blue_total_lbl.text()
+        assert "18/18" in dt.blue_total_lbl.text()
+
+        # Cannot push sum above 18: speed 12 while power is 18 clamps to 0
+        dt.blue_spins[0].setValue(12)
+        assert [s.value() for s in dt.blue_spins] == [0, 0, 18, 0, 0]
+
+        # Quick presets update spins and total indicator
+        dt.blue_preset_btns["9速9力"].click()
+        assert [s.value() for s in dt.blue_spins] == [9, 0, 9, 0, 0]
+        assert "默认假设" not in dt.blue_total_lbl.text()
+        assert "18/18" in dt.blue_total_lbl.text()
+
+        # Live clamping when room exists
+        dt.blue_preset_btns["清零"].click()
+        assert [s.value() for s in dt.blue_spins] == [0, 0, 0, 0, 0]
+        dt.blue_spins[0].setValue(10)
+        dt.blue_spins[2].setValue(12)
+        assert [s.value() for s in dt.blue_spins] == [10, 0, 8, 0, 0]
+        assert sum(s.value() for s in dt.blue_spins) == 18
+
+        dt.blue_preset_btns["9耐9力"].click()
+        assert [s.value() for s in dt.blue_spins] == [0, 9, 9, 0, 0]
+        saved = dt.save_named_preset("蓝因子测试", scenario="uaf")
+        assert saved.inheritance_blue == [0, 9, 9, 0, 0]
+
+        dt.blue_preset_btns["18力"].click()
+        assert [s.value() for s in dt.blue_spins] == [0, 0, 18, 0, 0]
+        loaded = dt.load_named_preset("蓝因子测试")
+        assert loaded is not None
+        assert [s.value() for s in dt.blue_spins] == [0, 9, 9, 0, 0]
+
+        # Deck apply updates tracker via deck_config and persists to session_config.json
+        captured: dict[str, Any] = {}
+        monkeypatch.setattr(win, "trigger_reinfer", lambda **kw: captured.update(kw))
+        win._on_deck_apply(dt.collect_deck_and_uma())
+        assert win.session_cfg.inheritance_blue == [0, 9, 9, 0, 0]
+        assert captured["deck_config"]["inheritance_blue"] == [0, 9, 9, 0, 0]
+        assert store.load_session_config().inheritance_blue == [0, 9, 9, 0, 0]
+
+        # Formation scan auto-apply (6/6 matched) also syncs inheritance_blue to session_cfg & tracker
+        from client.vision.formation_parser import FormationCardSlot, FormationParseResult
+
+        dt.blue_preset_btns["9速9力"].click()
+        fmt_ok = FormationParseResult(
+            is_formation_page=True,
+            uma_name_raw="小栗帽",
+            uma_id=100601,
+            uma_cn_name="小栗帽",
+            uma_stars=3,
+            cards=[
+                FormationCardSlot(
+                    slot_index=i,
+                    card_type_key="speed",
+                    card_type_id=0,
+                    lb=4,
+                    lb_diamonds=4,
+                    level=50,
+                    is_friend_borrow=False,
+                    matched_card_id=30161,
+                    matched_card_name="测试卡",
+                    match_score=0.99,
+                    match_source="thumb_cache",
+                )
+                for i in range(6)
+            ],
+        )
+        win.apply_formation_result(fmt_ok)
+        assert win.session_cfg.inheritance_blue == [9, 0, 9, 0, 0]
+        assert win.tracker.state.inheritance_blue == [9, 0, 9, 0, 0]
+        assert store.load_session_config().inheritance_blue == [9, 0, 9, 0, 0]
+    finally:
+        win.close()
+        qt_app.processEvents()

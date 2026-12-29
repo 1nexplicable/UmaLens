@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -46,10 +47,16 @@ void decode_uaf_eval_outputs(
     const float* p_val,
     const float* p_aux,
     int batch_size,
-    UafEvalOutput* out_batch) {
+    UafEvalOutput* out_batch,
+    UafAuxMode aux_mode,
+    const float* tokens_batch,
+    int eval_stride) {
     if (!p_logits || !p_val || !p_aux || !out_batch || batch_size <= 0) {
         return;
     }
+    const bool is_residual = (aux_mode == UafAuxMode::Residual);
+    const bool has_valid_tokens =
+        (tokens_batch != nullptr) && (eval_stride >= kUafV1InputFloats);
     for (int b = 0; b < batch_size; ++b) {
         UafEvalOutput& dst = out_batch[b];
         const float* lp = p_logits + static_cast<std::size_t>(b) * kUafPolicySize;
@@ -83,27 +90,76 @@ void decode_uaf_eval_outputs(
 
         const float* ap = p_aux + static_cast<std::size_t>(b) * 6;
         bool bad_aux = false;
-        for (int k = 0; k < 5; ++k) {
-            const float scaled = ap[k] * 2000.0f;
-            if (!std::isfinite(ap[k]) || !std::isfinite(scaled)) {
-                bad_aux = true;
-                dst.aux_final_stats[k] = std::isfinite(ap[k]) ? scaled : ap[k];
-            } else {
-                dst.aux_final_stats[k] = std::max(0.0f, scaled);
+        if (!is_residual) {
+            for (int k = 0; k < 5; ++k) {
+                const float scaled = ap[k] * 2000.0f;
+                if (!std::isfinite(ap[k]) || !std::isfinite(scaled)) {
+                    bad_aux = true;
+                    dst.aux_final_stats[k] = std::isfinite(ap[k]) ? scaled : ap[k];
+                } else {
+                    dst.aux_final_stats[k] = std::max(0.0f, scaled);
+                }
             }
-        }
-        const float scaled_pt = ap[5] * 4000.0f;
-        if (!std::isfinite(ap[5]) || !std::isfinite(scaled_pt)) {
+            const float scaled_pt = ap[5] * 4000.0f;
+            if (!std::isfinite(ap[5]) || !std::isfinite(scaled_pt)) {
+                bad_aux = true;
+                dst.aux_final_pt = std::isfinite(ap[5]) ? scaled_pt : ap[5];
+            } else {
+                dst.aux_final_pt = std::max(0.0f, scaled_pt);
+            }
+        } else if (!has_valid_tokens) {
             bad_aux = true;
-            dst.aux_final_pt = std::isfinite(ap[5]) ? scaled_pt : ap[5];
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            dst.aux_final_stats.fill(qnan);
+            dst.aux_final_pt = qnan;
         } else {
-            dst.aux_final_pt = std::max(0.0f, scaled_pt);
+            const float* tok = tokens_batch + static_cast<std::size_t>(b) * static_cast<std::size_t>(eval_stride);
+            for (int k = 0; k < 5; ++k) {
+                const float cur_raw = tok[(7 + k) * kUafTokenDim + 28] * 2000.0f;
+                const float delta = ap[k] * 1000.0f;
+                if (!std::isfinite(ap[k]) || !std::isfinite(delta) || !std::isfinite(cur_raw)) {
+                    bad_aux = true;
+                    dst.aux_final_stats[k] = !std::isfinite(ap[k])
+                        ? ap[k]
+                        : std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    const float pred = cur_raw + std::max(0.0f, delta);
+                    if (!std::isfinite(pred)) {
+                        bad_aux = true;
+                    }
+                    dst.aux_final_stats[k] = pred;
+                }
+            }
+            const float cur_pt = tok[6] * 4000.0f;
+            const float delta_pt = ap[5] * 2000.0f;
+            if (!std::isfinite(ap[5]) || !std::isfinite(delta_pt) || !std::isfinite(cur_pt)) {
+                bad_aux = true;
+                dst.aux_final_pt = !std::isfinite(ap[5])
+                    ? ap[5]
+                    : std::numeric_limits<float>::quiet_NaN();
+            } else {
+                const float pred_pt = cur_pt + std::max(0.0f, delta_pt);
+                if (!std::isfinite(pred_pt)) {
+                    bad_aux = true;
+                }
+                dst.aux_final_pt = pred_pt;
+            }
         }
         if (bad_aux) {
             static std::atomic<uint64_t> aux_nf_counter{0};
             log_onnx_diag(aux_nf_counter, "non-finite aux_final_panel detected");
         }
     }
+}
+
+void decode_uaf_eval_outputs(
+    const float* p_logits,
+    const float* p_val,
+    const float* p_aux,
+    int batch_size,
+    UafEvalOutput* out_batch) {
+    decode_uaf_eval_outputs(
+        p_logits, p_val, p_aux, batch_size, out_batch, UafAuxMode::Absolute, nullptr, 0);
 }
 
 HardwareProbeInfo probe_hardware_info() {
@@ -243,7 +299,7 @@ OnnxUafEvaluator::OnnxUafEvaluator(
             return;
         }
 
-        // Validate input 0 type and shape ([?, 12, 48] or [?, 576])
+        // Validate input 0 type and shape ([?, 12|13, 48] or [?, 576|624])
         auto in_name = impl_->session->GetInputNameAllocated(0, alloc);
         impl_->input_name = in_name.get();
         auto in_type_info = impl_->session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
@@ -254,23 +310,144 @@ OnnxUafEvaluator::OnnxUafEvaluator(
             return;
         }
         auto in_shape = in_type_info.GetShape();
+        int shape_num_tokens = -1;
         if (in_shape.size() == 3 &&
-            (in_shape[1] == -1 || in_shape[1] == kUafNumTokens) &&
+            (in_shape[1] == -1 || in_shape[1] == kUafV1NumTokens || in_shape[1] == kUafNumTokens) &&
             (in_shape[2] == -1 || in_shape[2] == kUafTokenDim)) {
             impl_->input_is_3d = true;
+            if (in_shape[1] == kUafV1NumTokens || in_shape[1] == kUafNumTokens) {
+                shape_num_tokens = static_cast<int>(in_shape[1]);
+            }
         } else if (in_shape.size() == 2 &&
-                   (in_shape[1] == -1 || in_shape[1] == kUafInputFloats)) {
+                   (in_shape[1] == -1 || in_shape[1] == kUafV1InputFloats || in_shape[1] == kUafInputFloats)) {
             impl_->input_is_3d = false;
+            if (in_shape[1] == kUafV1InputFloats) {
+                shape_num_tokens = kUafV1NumTokens;
+            } else if (in_shape[1] == kUafInputFloats) {
+                shape_num_tokens = kUafNumTokens;
+            }
         } else {
             backend_name_ = "none (ort_io_mismatch)";
-            status_message_ = "Unexpected ONNX input shape";
+            status_message_ = "Unexpected ONNX input shape (expected [B,12|13,48] or [B,576|624])";
             impl_->session.reset();
             return;
         }
 
+        // Parse and validate custom ONNX ModelMetadata per §6.4:
+        // - 12-token model with all 4 keys absent infers v1 (12, has_afterstate=false, absolute).
+        // - 13-token (or dynamic) model missing metadata, partial metadata, invalid values, or shape conflict is rejected.
+        auto to_lower_str = [](std::string s) {
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return s;
+        };
+        auto meta = impl_->session->GetModelMetadata();
+        auto read_meta = [&](const char* key, std::string& out) -> bool {
+            auto ptr = meta.LookupCustomMetadataMapAllocated(key, alloc);
+            if (!ptr || ptr.get()[0] == '\0') return false;
+            out = ptr.get();
+            return true;
+        };
+        std::string meta_schema, meta_tokens, meta_after, meta_aux;
+        const bool has_schema = read_meta("uma_schema_version", meta_schema);
+        const bool has_tokens = read_meta("uma_num_tokens", meta_tokens);
+        const bool has_after = read_meta("uma_has_afterstate", meta_after);
+        const bool has_aux = read_meta("uma_aux_mode", meta_aux);
+        const int present_count =
+            (has_schema ? 1 : 0) + (has_tokens ? 1 : 0) + (has_after ? 1 : 0) + (has_aux ? 1 : 0);
+
+        if (present_count == 0) {
+            if (shape_num_tokens == kUafV1NumTokens) {
+                num_tokens_ = kUafV1NumTokens;
+                supports_afterstate_ = false;
+                aux_mode_ = UafAuxMode::Absolute;
+            } else {
+                backend_name_ = "none (ort_metadata_missing)";
+                status_message_ =
+                    "ONNX 13-token/dynamic model missing required metadata "
+                    "(uma_schema_version, uma_num_tokens, uma_has_afterstate, uma_aux_mode)";
+                impl_->session.reset();
+                return;
+            }
+        } else if (present_count < 4) {
+            backend_name_ = "none (ort_metadata_invalid)";
+            status_message_ = "ONNX model has incomplete uma_* metadata (all 4 keys required)";
+            impl_->session.reset();
+            return;
+        } else {
+            int parsed_tokens = 0;
+            if (meta_tokens == "12") parsed_tokens = kUafV1NumTokens;
+            else if (meta_tokens == "13") parsed_tokens = kUafNumTokens;
+            else {
+                backend_name_ = "none (ort_metadata_invalid)";
+                status_message_ = "Invalid uma_num_tokens metadata: " + meta_tokens;
+                impl_->session.reset();
+                return;
+            }
+            if (shape_num_tokens > 0 && parsed_tokens != shape_num_tokens) {
+                backend_name_ = "none (ort_metadata_conflict)";
+                status_message_ =
+                    "ONNX uma_num_tokens (" + meta_tokens + ") conflicts with input shape (" +
+                    std::to_string(shape_num_tokens) + ")";
+                impl_->session.reset();
+                return;
+            }
+
+            const std::string schema_l = to_lower_str(meta_schema);
+            const bool schema_v1 = (schema_l == "1" || schema_l == "1.0" || schema_l == "v1");
+            const bool schema_v2 = (schema_l == "2" || schema_l == "2.0" || schema_l == "2.1" ||
+                                    schema_l == "2.2" || schema_l == "v2");
+            if (!schema_v1 && !schema_v2) {
+                backend_name_ = "none (ort_metadata_invalid)";
+                status_message_ = "Unsupported uma_schema_version metadata: " + meta_schema;
+                impl_->session.reset();
+                return;
+            }
+            if (schema_v1 && parsed_tokens == kUafNumTokens) {
+                backend_name_ = "none (ort_metadata_conflict)";
+                status_message_ =
+                    "ONNX uma_schema_version (" + meta_schema + ") conflicts with 13-token input";
+                impl_->session.reset();
+                return;
+            }
+
+            const std::string after_l = to_lower_str(meta_after);
+            bool parsed_after = false;
+            if (after_l == "0" || after_l == "false") parsed_after = false;
+            else if (after_l == "1" || after_l == "true") parsed_after = true;
+            else {
+                backend_name_ = "none (ort_metadata_invalid)";
+                status_message_ = "Invalid uma_has_afterstate metadata: " + meta_after;
+                impl_->session.reset();
+                return;
+            }
+            if (parsed_after && parsed_tokens != kUafNumTokens) {
+                backend_name_ = "none (ort_metadata_conflict)";
+                status_message_ = "12-token ONNX model cannot declare uma_has_afterstate=true";
+                impl_->session.reset();
+                return;
+            }
+
+            const std::string aux_l = to_lower_str(meta_aux);
+            UafAuxMode parsed_aux = UafAuxMode::Absolute;
+            if (aux_l == "absolute") parsed_aux = UafAuxMode::Absolute;
+            else if (aux_l == "residual") parsed_aux = UafAuxMode::Residual;
+            else {
+                backend_name_ = "none (ort_metadata_invalid)";
+                status_message_ = "Invalid uma_aux_mode metadata: " + meta_aux;
+                impl_->session.reset();
+                return;
+            }
+
+            num_tokens_ = parsed_tokens;
+            supports_afterstate_ = parsed_after;
+            aux_mode_ = parsed_aux;
+        }
+        eval_stride_ = num_tokens_ * kUafTokenDim;
+
         // Resolve and validate required outputs by exact name & shape
         int idx_policy = -1;
         int idx_value = -1;
+        int idx_after_value = -1;
         int idx_aux = -1;
         for (std::size_t i = 0; i < n_out; ++i) {
             auto name_alloc = impl_->session->GetOutputNameAllocated(i, alloc);
@@ -284,6 +461,8 @@ OnnxUafEvaluator::OnnxUafEvaluator(
                 idx_policy = static_cast<int>(i);
             } else if (name == "value_mu_logstd" && (out_shape[1] == -1 || out_shape[1] == 2)) {
                 idx_value = static_cast<int>(i);
+            } else if (name == "afterstate_value_mu_logstd" && (out_shape[1] == -1 || out_shape[1] == 2)) {
+                idx_after_value = static_cast<int>(i);
             } else if (name == "aux_final_panel" && (out_shape[1] == -1 || out_shape[1] == 6)) {
                 idx_aux = static_cast<int>(i);
             }
@@ -291,6 +470,18 @@ OnnxUafEvaluator::OnnxUafEvaluator(
         if (idx_policy < 0 || idx_value < 0 || idx_aux < 0) {
             backend_name_ = "none (ort_io_mismatch)";
             status_message_ = "ONNX model missing required float32 outputs (policy_logits, value_mu_logstd, aux_final_panel)";
+            impl_->session.reset();
+            return;
+        }
+        if (supports_afterstate_ && idx_after_value < 0) {
+            backend_name_ = "none (ort_io_mismatch)";
+            status_message_ = "ONNX model declares uma_has_afterstate=true but lacks afterstate_value_mu_logstd output";
+            impl_->session.reset();
+            return;
+        }
+        if (!supports_afterstate_ && idx_after_value >= 0) {
+            backend_name_ = "none (ort_metadata_conflict)";
+            status_message_ = "ONNX model declares uma_has_afterstate=false but exports afterstate_value_mu_logstd output";
             impl_->session.reset();
             return;
         }
@@ -302,7 +493,7 @@ OnnxUafEvaluator::OnnxUafEvaluator(
         ready_ = true;
 
         // Warm up ORT/DirectML session once at load time so the first live turn avoids cold shader compilation.
-        std::vector<float> warmup_in(static_cast<std::size_t>(8) * static_cast<std::size_t>(kUafInputFloats), 0.0f);
+        std::vector<float> warmup_in(static_cast<std::size_t>(8) * static_cast<std::size_t>(eval_stride_), 0.0f);
         std::array<UafEvalOutput, 8> warmup_out{};
         (void)evaluate_batch(warmup_in.data(), 1, warmup_out.data());
         (void)evaluate_batch(warmup_in.data(), 8, warmup_out.data());
@@ -330,12 +521,12 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
     }
     try {
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        const std::array<int64_t, 3> shape3d = {batch_size, kUafNumTokens, kUafTokenDim};
-        const std::array<int64_t, 2> shape2d = {batch_size, kUafInputFloats};
+        const std::array<int64_t, 3> shape3d = {batch_size, num_tokens_, kUafTokenDim};
+        const std::array<int64_t, 2> shape2d = {batch_size, eval_stride_};
         const int64_t* shape_ptr = impl_->input_is_3d ? shape3d.data() : shape2d.data();
         const std::size_t shape_len = impl_->input_is_3d ? shape3d.size() : shape2d.size();
 
-        const std::size_t elem_count = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(kUafInputFloats);
+        const std::size_t elem_count = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(eval_stride_);
         Ort::Value in_tensor = Ort::Value::CreateTensor<float>(
             mem,
             const_cast<float*>(tokens_batch),
@@ -379,7 +570,8 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
         const float* p_val = outputs[1].GetTensorData<float>();
         const float* p_aux = outputs[2].GetTensorData<float>();
 
-        decode_uaf_eval_outputs(p_logits, p_val, p_aux, batch_size, out_batch);
+        decode_uaf_eval_outputs(
+            p_logits, p_val, p_aux, batch_size, out_batch, aux_mode_, tokens_batch, eval_stride_);
         return true;
     } catch (...) {
         return false;
@@ -402,6 +594,7 @@ struct AsyncBatchedUafEvaluator::Impl {
     };
 
     std::shared_ptr<const IUafEvaluator> inner;
+    int eval_stride = kUafInputFloats;
     BatchedEvalConfig cfg;
     mutable std::mutex mu;
     mutable std::condition_variable cv_worker;
@@ -465,17 +658,17 @@ struct AsyncBatchedUafEvaluator::Impl {
 
             bool ok = false;
             try {
-                packed_tokens.resize(static_cast<std::size_t>(batch_items) * static_cast<std::size_t>(kUafInputFloats));
+                const std::size_t stride = static_cast<std::size_t>(eval_stride);
+                packed_tokens.resize(static_cast<std::size_t>(batch_items) * stride);
                 packed_out.resize(static_cast<std::size_t>(batch_items));
 
                 int offset = 0;
                 for (const BatchItem* item : active) {
-                    const std::size_t elems =
-                        static_cast<std::size_t>(item->count) * static_cast<std::size_t>(kUafInputFloats);
+                    const std::size_t elems = static_cast<std::size_t>(item->count) * stride;
                     std::copy_n(
                         item->tokens,
                         elems,
-                        packed_tokens.data() + static_cast<std::size_t>(offset) * static_cast<std::size_t>(kUafInputFloats));
+                        packed_tokens.data() + static_cast<std::size_t>(offset) * stride);
                     offset += item->count;
                 }
 
@@ -512,10 +705,12 @@ AsyncBatchedUafEvaluator::AsyncBatchedUafEvaluator(
     impl_->cfg.max_wait_us = std::max(0, config.max_wait_us);
 
     if (impl_->inner && impl_->inner->is_ready()) {
+        impl_->eval_stride = std::max(kUafTokenDim, impl_->inner->eval_stride());
         ready_ = true;
         backend_name_ = std::string(impl_->inner->backend_name()) + " [batched]";
         impl_->worker = std::thread(&Impl::worker_loop, impl_.get());
     } else {
+        impl_->eval_stride = impl_->inner ? impl_->inner->eval_stride() : kUafInputFloats;
         ready_ = false;
         backend_name_ = impl_->inner ? std::string(impl_->inner->backend_name()) : "none (pure_mcts)";
     }
@@ -542,11 +737,12 @@ bool AsyncBatchedUafEvaluator::evaluate_batch(
         return false;
     }
 
+    const std::size_t stride = static_cast<std::size_t>(impl_->eval_stride);
     int offset = 0;
     while (offset < batch_size) {
         const int chunk = std::min(impl_->cfg.max_batch_size, batch_size - offset);
         Impl::BatchItem item;
-        item.tokens = tokens_batch + static_cast<std::size_t>(offset) * static_cast<std::size_t>(kUafInputFloats);
+        item.tokens = tokens_batch + static_cast<std::size_t>(offset) * stride;
         item.count = chunk;
         item.out = out_batch + offset;
 
@@ -562,6 +758,18 @@ bool AsyncBatchedUafEvaluator::evaluate_batch(
         offset += chunk;
     }
     return true;
+}
+
+int AsyncBatchedUafEvaluator::num_tokens() const noexcept {
+    return (impl_ && impl_->inner) ? impl_->inner->num_tokens() : kUafNumTokens;
+}
+
+bool AsyncBatchedUafEvaluator::supports_afterstate() const noexcept {
+    return (impl_ && impl_->inner) ? impl_->inner->supports_afterstate() : false;
+}
+
+UafAuxMode AsyncBatchedUafEvaluator::aux_mode() const noexcept {
+    return (impl_ && impl_->inner) ? impl_->inner->aux_mode() : UafAuxMode::Absolute;
 }
 
 BatchedEvalStats AsyncBatchedUafEvaluator::stats() const {

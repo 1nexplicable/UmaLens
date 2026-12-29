@@ -1295,6 +1295,8 @@ def reinfer_task(
                     int(deck_config["uma_id"]),
                     stars=int(deck_config.get("uma_stars", tracker.state.uma_stars)),
                 )
+            if "inheritance_blue" in deck_config and deck_config["inheritance_blue"] is not None:
+                tracker.set_inheritance_blue(deck_config["inheritance_blue"])
             if "cards" in deck_config and isinstance(deck_config["cards"], list):
                 tracker.set_deck_ids(
                     [(int(c["card_id"]), int(c.get("lb", 4))) for c in deck_config["cards"]],

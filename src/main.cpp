@@ -1545,8 +1545,15 @@ int cmd_selfplay(
                   << ", avg_batch_size=" << bs.avg_batch_size << "\n";
     }
 
+    const double g_denom = static_cast<double>(std::max(1, stats.games_completed));
+    const double r_denom = static_cast<double>(std::max<std::size_t>(1, stats.total_records));
+    const double emit_denom = static_cast<double>(std::max<std::size_t>(1, stats.total_records + stats.dropped_records));
+    const double adv_game_pct = 100.0 * static_cast<double>(stats.adverse_games) / g_denom;
+    const double adv_rec_pct = 100.0 * static_cast<double>(stats.adverse_records) / r_denom;
+    const double drop_pct = 100.0 * static_cast<double>(stats.dropped_records) / emit_denom;
+
     std::cout << std::fixed << std::setprecision(1)
-              << "=== UAF Selfplay Generation Complete ===\n"
+              << "=== UAF Selfplay Generation Complete (Shard v3, " << sizeof(SelfplayRecord) << "B) ===\n"
               << "Games: " << stats.games_completed
               << ", Records: " << stats.total_records
               << ", Shards: " << stats.shards_written
@@ -1554,9 +1561,47 @@ int cmd_selfplay(
               << "Throughput: " << sims_per_s << " sims/s (" << std::setprecision(2) << games_per_s << " games/s)\n"
               << std::setprecision(1)
               << "Avg Rating Score: " << stats.avg_rating_score
-              << " | Avg Custom Score: " << stats.avg_custom_score << "\n";
-    for (const auto& p : stats.shard_paths) {
-        std::cout << "  - " << p << "\n";
+              << " | Avg Custom Score: " << stats.avg_custom_score << "\n"
+              << std::setprecision(2)
+              << "Adverse Games: " << stats.adverse_games << "/" << stats.games_completed
+              << " (" << adv_game_pct << "%)"
+              << " [init=" << stats.adverse_init_games
+              << ", low_lb=" << stats.adverse_low_lb_games
+              << ", non_ryoka=" << stats.adverse_non_ryoka_games
+              << ", weak_blue=" << stats.adverse_weak_blue_games
+              << ", injected=" << stats.adverse_injected_games
+              << ", injections=" << stats.total_injections << "]\n"
+              << "Adverse Records: " << stats.adverse_records << "/" << stats.total_records
+              << " (" << adv_rec_pct << "%)"
+              << " | Dropped Records: " << stats.dropped_records
+              << " (" << drop_pct << "% of emitted)\n"
+              << "Turn Buckets [0-11,12-23,24-35,36-47,48-59,60-71,72+]: ["
+              << stats.turn_buckets[0] << ", " << stats.turn_buckets[1] << ", "
+              << stats.turn_buckets[2] << ", " << stats.turn_buckets[3] << ", "
+              << stats.turn_buckets[4] << ", " << stats.turn_buckets[5] << ", "
+              << stats.turn_buckets[6] << "]\n"
+              << "Blue Marginals: power_18=" << stats.blue_power_18_games
+              << " (" << (100.0 * static_cast<double>(stats.blue_power_18_games) / g_denom) << "%)"
+              << ", high_power_meta=" << stats.blue_high_power_meta_games
+              << " (" << (100.0 * static_cast<double>(stats.blue_high_power_meta_games) / g_denom) << "%)"
+              << ", random=" << stats.blue_random_games
+              << " (" << (100.0 * static_cast<double>(stats.blue_random_games) / g_denom) << "%)"
+              << ", weak_sum<=12=" << stats.blue_weak_sum_games
+              << ", mean_sum=" << stats.blue_sum_mean
+              << ", mean_stats=[" << stats.blue_stat_means[0] << ", "
+              << stats.blue_stat_means[1] << ", " << stats.blue_stat_means[2] << ", "
+              << stats.blue_stat_means[3] << ", " << stats.blue_stat_means[4] << "]\n"
+              << "Uma Stars [1*,2*,3*,4*,5*]: ["
+              << stats.uma_star_counts[0] << ", " << stats.uma_star_counts[1] << ", "
+              << stats.uma_star_counts[2] << ", " << stats.uma_star_counts[3] << ", "
+              << stats.uma_star_counts[4] << "]\n";
+    if (eval_ptr != nullptr) {
+        std::cout << "NN Fallback Audit: batch_failures=" << stats.nn_batch_failures
+                  << ", root_fallbacks=" << stats.nn_root_fallbacks << "\n";
+    }
+    for (std::size_t i = 0; i < stats.shard_paths.size(); ++i) {
+        const std::string sha = (i < stats.shard_sha256s.size()) ? stats.shard_sha256s[i] : std::string("missing");
+        std::cout << "  - " << stats.shard_paths[i] << " sha256=" << sha << "\n";
     }
     return 0;
 }

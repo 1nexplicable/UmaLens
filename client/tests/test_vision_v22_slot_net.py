@@ -402,6 +402,71 @@ def test_eval_blind_onnx_no_free_credit_for_missed_occupied(monkeypatch: pytest.
     assert kpi["hint_acc"] == 0.0
 
 
+def test_v020_slot_net_npc_max_bond_protection_and_diag_out() -> None:
+    uaf = load_layout_for_scenario("uaf")
+    pcfg = uaf["training"]["portraits"]
+    canvas = np.full((1280, 720, 3), 240, dtype=np.uint8)
+
+    # Slot 0 (director): standard 5-segment bond bar with 5th segment only ~55% filled -> MUST downgrade 5 -> 4
+    cy0 = int(pcfg["cy_start"])
+    bx0, bx1 = [int(v) for v in pcfg["bond_border_x"]]
+    top_y = cy0 + int(pcfg["bond_bar_top_dy"])
+    bot_y = cy0 + int(pcfg["bond_bar_bot_dy"])
+    mid_y0, mid_y1 = [cy0 + int(d) for d in pcfg["bond_bar_mid_dy"]]
+    canvas[top_y : bot_y + 1, bx0:bx1] = (45, 45, 45)
+    for i, (sx0, sx1) in enumerate(pcfg["bond_segments_x"]):
+        if i < 4:
+            canvas[mid_y0:mid_y1, int(sx0) : int(sx1)] = (250, 172, 38)
+        else:
+            canvas[mid_y0:mid_y1, int(sx0) : int(sx0) + 6] = (250, 172, 38)
+            canvas[mid_y0:mid_y1, int(sx0) + 6 : int(sx1)] = (165, 160, 155)
+
+    # Slot 1 (reporter): bright gold/cream MAX pill (no dark top border) -> MUST stay 5 (100)
+    cy1 = int(pcfg["cy_start"]) + int(pcfg["cy_step"])
+    top_y1 = cy1 + int(pcfg["bond_bar_top_dy"])
+    bot_y1 = cy1 + int(pcfg["bond_bar_bot_dy"])
+    canvas[top_y1 - 2 : bot_y1 + 3, bx0:bx1] = (255, 224, 90)
+    canvas[bot_y1 - 2 : bot_y1 + 3, bx0 + 2 : bx1 - 2] = (120, 75, 25)  # bottom shadow so bot_min < 155 and std >= 40
+
+    class _FakeNpcMaxSession:
+        def get_inputs(self) -> list[Any]:
+            return [type("Inp", (), {"name": "images"})()]
+
+        def get_outputs(self) -> list[Any]:
+            return [type("Out", (), {"name": n})() for n in SLOT_OUTPUT_NAMES]
+
+        def run(self, _names: Any, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            b = 5
+            occ = np.tile(np.array([[5.0, -5.0]], dtype=np.float32), (b, 1))
+            occ[:2] = np.array([-5.0, 5.0], dtype=np.float32)
+            ent = np.full((b, len(ENTITY_TYPES)), -5.0, dtype=np.float32)
+            ent[0, ENTITY_TYPES.index("director")] = 5.0
+            ent[1, ENTITY_TYPES.index("reporter")] = 5.0
+            rbw = np.tile(np.array([[5.0, -5.0]], dtype=np.float32), (b, 1))
+            bnd = np.full((b, 6), -5.0, dtype=np.float32)
+            bnd[:2, 5] = 5.0  # Both NPCs predicted as 5-bar / MAX
+            hnt = np.tile(np.array([[5.0, -5.0]], dtype=np.float32), (b, 1))
+            return [occ, ent, rbw, bnd, hnt]
+
+    net = CoreSlotNet(session=_FakeNpcMaxSession())
+    diags: list[dict[str, Any]] = []
+    slots, _vecs = net.analyze_slots_with_embeddings(canvas, uaf, diag_out=diags)
+    assert len(slots) == 2 and len(diags) == 2
+
+    # Director downgraded 5 -> 4 (85)
+    assert slots[0].is_npc is True and slots[0].npc_role == "director"
+    assert slots[0].bond_bars == 4 and slots[0].bond_est == 85 and slots[0].bond_color == "orange"
+    assert diags[0]["raw_bond_bars"] == 5 and diags[0]["adopted_bond_bars"] == 4
+    assert diags[0]["max_guard_checked"] is True and diags[0]["max_guard_downgraded"] is True
+    assert diags[0]["entity_conf"] > 0.9 and diags[0]["bond_conf"] > 0.9
+
+    # Reporter genuine MAX pill stays 5 (100)
+    assert slots[1].is_npc is True and slots[1].npc_role == "reporter"
+    assert slots[1].bond_bars == 5 and slots[1].bond_est == 100 and slots[1].bond_color == "max"
+    assert diags[1]["max_guard_checked"] is True and diags[1]["max_guard_is_pill"] is True
+    assert diags[1]["max_guard_downgraded"] is False
+
+
 def _make_uaf_training_frame(cfg: dict[str, Any], *, selected_idx: int = 3) -> np.ndarray:
     arr = np.full((1280, 720, 3), 160, dtype=np.uint8)
     arr[:400, :] = (165, 205, 240)

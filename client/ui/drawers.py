@@ -41,7 +41,10 @@ from PySide6.QtWidgets import (
 )
 
 from client.core.presets import (
+    BLUE_FACTOR_PRESETS,
     BUILTIN_GOAL_TEMPLATES,
+    DEFAULT_INHERITANCE_BLUE,
+    MAX_INHERITANCE_BLUE_TOTAL,
     CourseCatalog,
     DeckPreset,
     DeckSlotPreset,
@@ -49,6 +52,7 @@ from client.core.presets import (
     SessionConfig,
     SupportCardCatalog,
     UmaCatalog,
+    normalize_inheritance_blue,
 )
 from client.core.state_tracker import RunState
 from client.ui.workers import EngineStatusResult
@@ -941,6 +945,47 @@ class DeckAndGoalTab(QWidget):
         deck_grid.setColumnStretch(1, 1)
         root.addLayout(deck_grid)
 
+        # Parent Blue Factors (default assumption: 18 Power, clearly distinguished from observed values)
+        blue_hdr_row = QHBoxLayout()
+        blue_hdr_row.setSpacing(6)
+        blue_hdr = QLabel("种马蓝因子（默认假设 18力，非实机识别）")
+        blue_hdr.setObjectName("sectionLabel")
+        blue_hdr.setToolTip("新会话默认假设为 [0,0,18,0,0]（18力），并非从画面识别的真实数值，请按实际种马修改。单项 0~18★，总和 ≤18★。")
+        self.blue_total_lbl = QLabel("")
+        self.blue_total_lbl.setObjectName("mutedLabel")
+        self.blue_total_lbl.setToolTip("种马蓝因子总星数上限为 18★；超过 18★ 时会自动限幅。")
+        blue_hdr_row.addWidget(blue_hdr, 1)
+        blue_hdr_row.addWidget(self.blue_total_lbl)
+        root.addLayout(blue_hdr_row)
+
+        blue_grid = QGridLayout()
+        blue_grid.setSpacing(4)
+        self.blue_spins: list[QSpinBox] = []
+        for idx, short_lbl in enumerate(STAT_SHORT_LABELS):
+            hdr = QLabel(short_lbl)
+            hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            blue_grid.addWidget(hdr, 0, idx)
+            bs = _compact_spin(0, MAX_INHERITANCE_BLUE_TOTAL, int(DEFAULT_INHERITANCE_BLUE[idx]))
+            bs.setSuffix("★")
+            bs.setToolTip(f"{short_lbl}蓝因子星数（0~18★，五项总和 ≤18★）")
+            bs.valueChanged.connect(lambda val, i=idx: self._on_blue_spin_changed(i, val))
+            self.blue_spins.append(bs)
+            blue_grid.addWidget(bs, 1, idx)
+            blue_grid.setColumnStretch(idx, 1)
+        root.addLayout(blue_grid)
+
+        blue_preset_row = QHBoxLayout()
+        blue_preset_row.setSpacing(4)
+        self.blue_preset_btns: dict[str, QPushButton] = {}
+        for label, preset_vals in BLUE_FACTOR_PRESETS:
+            btn = QPushButton(label)
+            btn.setToolTip(f"快捷设为 {list(preset_vals)} ({sum(preset_vals)}★)")
+            btn.clicked.connect(lambda _chk=False, vals=preset_vals: self.set_inheritance_blue(list(vals)))
+            self.blue_preset_btns[label] = btn
+            blue_preset_row.addWidget(btn)
+        root.addLayout(blue_preset_row)
+        self._update_blue_total_label()
+
         self.apply_btn = QPushButton("应用卡组与目标并重算")
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self._emit_apply)
@@ -973,6 +1018,32 @@ class DeckAndGoalTab(QWidget):
     def _update_weights_summary(self) -> None:
         parts = [f"{lbl}{spin.value()}" for lbl, spin in zip(STAT_SHORT_LABELS, self.target_spins)]
         self.weights_summary_lbl.setText(f"当前目标：{' · '.join(parts)}")
+
+    def _on_blue_spin_changed(self, changed_idx: int, value: int) -> None:
+        other_sum = sum(int(s.value()) for j, s in enumerate(self.blue_spins) if j != changed_idx)
+        max_allowed = max(0, MAX_INHERITANCE_BLUE_TOTAL - other_sum)
+        if value > max_allowed:
+            sb = self.blue_spins[changed_idx]
+            sb.blockSignals(True)
+            sb.setValue(max_allowed)
+            sb.blockSignals(False)
+        self._update_blue_total_label()
+
+    def set_inheritance_blue(self, values: list[int] | tuple[int, ...]) -> None:
+        norm = normalize_inheritance_blue(values)
+        for spin, val in zip(self.blue_spins, norm):
+            spin.blockSignals(True)
+            spin.setValue(int(val))
+            spin.blockSignals(False)
+        self._update_blue_total_label()
+
+    def _update_blue_total_label(self) -> None:
+        vals = tuple(int(s.value()) for s in self.blue_spins)
+        total = sum(vals)
+        if vals == DEFAULT_INHERITANCE_BLUE:
+            self.blue_total_lbl.setText(f"总计 {total}/{MAX_INHERITANCE_BLUE_TOTAL}★ · 默认假设")
+        else:
+            self.blue_total_lbl.setText(f"总计 {total}/{MAX_INHERITANCE_BLUE_TOTAL}★ (≤{MAX_INHERITANCE_BLUE_TOTAL}★)")
 
     def _set_status_banner(self, text: str, *, warn: bool = False) -> None:
         self.formation_status_lbl.setObjectName("bannerWarn" if warn else "bannerInfo")
@@ -1053,6 +1124,7 @@ class DeckAndGoalTab(QWidget):
 
             self._select_combo_by_data(self.uma_combo, int(cfg.uma_id))
             self.uma_stars_spin.setValue(int(cfg.uma_stars))
+            self.set_inheritance_blue(getattr(cfg, "inheritance_blue", list(DEFAULT_INHERITANCE_BLUE)))
 
             for slot_idx in range(6):
                 if slot_idx < len(cfg.deck):
@@ -1093,6 +1165,7 @@ class DeckAndGoalTab(QWidget):
             "course": self.course_combo.currentText().strip() or "东京 草 2400m",
             "uma_id": int(self.uma_combo.currentData() or 100601),
             "uma_stars": int(self.uma_stars_spin.value()),
+            "inheritance_blue": normalize_inheritance_blue([int(s.value()) for s in self.blue_spins]),
             "cards": [d.to_dict() for d in deck_slots],
             "deck_slots": deck_slots,
         }
@@ -1108,6 +1181,7 @@ class DeckAndGoalTab(QWidget):
             course=info["course"],
             uma_id=info["uma_id"],
             uma_stars=info["uma_stars"],
+            inheritance_blue=info["inheritance_blue"],
         )
         self.store.save_preset(preset)
         self.refresh_preset_list(clean)
@@ -1126,6 +1200,7 @@ class DeckAndGoalTab(QWidget):
             course=preset.course,
             uma_id=preset.uma_id,
             uma_stars=preset.uma_stars,
+            inheritance_blue=list(preset.inheritance_blue),
             deck=list(preset.cards),
             active_preset_name=preset.name,
         )
