@@ -450,7 +450,8 @@ public:
             const DecisionNode& node,
             const SearchConfig& cfg,
             int min_warmup,
-            double nn_score_scale = 0.0) const noexcept {
+            double nn_score_scale = 0.0,
+            double root_race_bias = 0.0) const noexcept {
             const std::size_t n = node.actions.size();
             if (n == 0) return -1;
 
@@ -535,12 +536,15 @@ public:
                 const int na_real = node.visits[i];
                 const int vl = node.virtual_loss[i];
                 const int na_eff = na_real + vl;
+                const double q_bias = (root_race_bias != 0.0 && node.actions[i].kind == ACT_RACE)
+                    ? root_race_bias
+                    : 0.0;
                 const double q = (na_real > 0)
                     ? ((node.mean_score[i] * static_cast<double>(na_real) + fpu * static_cast<double>(vl)) /
                        static_cast<double>(na_eff))
                     : fpu;
                 const double u = c_scale * node.priors[i] * sqrt_parent / (1.0 + static_cast<double>(na_eff));
-                const double val = q + u;
+                const double val = (q + q_bias) + u;
                 if (val > best_ucb) {
                     best_ucb = val;
                     best_i = static_cast<int>(i);
@@ -640,7 +644,7 @@ public:
             const IUafEvaluator* eval = nullptr,
             int terminal_rollout_rem_turns = kTerminalRolloutRemTurns) {
             const double nn_score_scale = get_nn_score_scale(goal, eval);
-            const int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale);
+            const int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale, goal.optional_race_bias);
             if (a_idx < 0) {
                 return evaluate_leaf(s, extra, goal, db, rng, eval, nullptr, false, terminal_rollout_rem_turns);
             }
@@ -797,7 +801,7 @@ public:
                     ExtraState cur_e = extra;
                     int depth = 0;
 
-                    int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale);
+                    int a_idx = select_action(d_nodes[0], cfg, warmup, nn_score_scale, goal.optional_race_bias);
                     if (a_idx < 0) {
                         ps.leaf_s = cur_s;
                         ps.leaf_e = cur_e;
@@ -1532,7 +1536,7 @@ public:
             const double sample_var = (n_tot > 1) ? std::max(0.0, m2_tot / static_cast<double>(n_tot - 1)) : 0.0;
             const double mean_res_var = (n_tot > 0) ? (sum_res_var / static_cast<double>(n_tot)) : 0.0;
             cs.score_std = std::sqrt(std::max(0.0, sample_var + mean_res_var));
-            if (cs.action.kind == ACT_RACE && goal.optional_race_bias != 0.0) {
+            if (n_tot > 0 && cs.action.kind == ACT_RACE && goal.optional_race_bias != 0.0) {
                 cs.score_mean += goal.optional_race_bias;
             }
             cs.risk_adjusted_score = cs.score_mean + cfg.risk_lambda * cs.score_std;

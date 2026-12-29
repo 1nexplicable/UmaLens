@@ -13,14 +13,18 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -118,12 +122,262 @@ void init_sample_scenario_game(BaseState& s, typename Scenario::ExtraState& extr
     }
 }
 
+struct EvalCase {
+    std::string case_id;
+    uint64_t seed = 0;
+    GoalMode goal_mode = GoalMode::Rating;
+    int uma_id = kSampleUmaId;
+    int uma_stars = 3;
+    std::array<int, 6> card_ids = kUafSampleDeck;
+    std::array<int, 6> card_lbs = kSampleLbs;
+    std::array<int, 5> inheritance_blue = {9, 0, 9, 0, 0};
+    std::array<int16_t, 6> inheritance_extra = {30, 20, 30, 10, 10, 100};
+    std::array<int, 5> stat_targets = {1650, 1100, 1250, 1150, 1200};
+    std::string stratum_blue = "fixed_template";
+    std::string stratum_difficulty = "normal";
+};
+
+struct GamePlayResult {
+    double score = 0.0;
+    double avg_sims = 0.0;
+    int turns = 0;
+};
+
+struct PairedStats {
+    std::size_t n = 0;
+    double mean_a = 0.0;
+    double mean_b = 0.0;
+    double diff_mean = 0.0;
+    double diff_se = 0.0;
+    double lcb95 = 0.0;
+};
+
+constexpr double kZ95OneSided = 1.6448536269514722;
+
+PairedStats compute_paired_stats(const std::vector<double>& a, const std::vector<double>& b) {
+    PairedStats ps;
+    const std::size_t n = std::min(a.size(), b.size());
+    ps.n = n;
+    if (n == 0) return ps;
+    double sum_a = 0.0;
+    double sum_b = 0.0;
+    double sum_d = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        sum_a += a[i];
+        sum_b += b[i];
+        sum_d += (a[i] - b[i]);
+    }
+    const double inv = 1.0 / static_cast<double>(n);
+    ps.mean_a = sum_a * inv;
+    ps.mean_b = sum_b * inv;
+    ps.diff_mean = sum_d * inv;
+    if (n >= 2) {
+        double sq = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double d = (a[i] - b[i]) - ps.diff_mean;
+            sq += d * d;
+        }
+        const double var = sq / static_cast<double>(n - 1);
+        ps.diff_se = std::sqrt(std::max(0.0, var) * inv);
+    }
+    ps.lcb95 = ps.diff_mean - kZ95OneSided * ps.diff_se;
+    return ps;
+}
+
+nlohmann::json paired_stats_to_json(const PairedStats& ps) {
+    return {
+        {"n", ps.n},
+        {"mean_a", ps.mean_a},
+        {"mean_b", ps.mean_b},
+        {"diff_mean", ps.diff_mean},
+        {"diff_se", ps.diff_se},
+        {"lcb95", ps.lcb95}
+    };
+}
+
 template <ScenarioConcept Scenario>
-double play_random_game(const GameDatabase& db, const GoalConfig& goal, uint64_t seed) {
-    Rng rng(seed);
+void init_eval_case_game(
+    BaseState& s,
+    typename Scenario::ExtraState& extra,
+    const GameDatabase& db,
+    Rng& rng,
+    const EvalCase& tc) {
+    if constexpr (std::is_same_v<Scenario, UafScenario>) {
+        if (!init_uaf_game(
+                s, extra, db, rng,
+                tc.uma_id, tc.uma_stars, tc.card_ids, tc.card_lbs,
+                tc.inheritance_blue, tc.inheritance_extra)) {
+            std::cerr << "Error: init_uaf_game failed for case '" << tc.case_id
+                      << "' (uma_id=" << tc.uma_id << ")\n";
+            std::exit(1);
+        }
+    } else {
+        init_ura_game(s, extra, db, rng, tc.uma_id, tc.uma_stars, kSampleDeck, tc.card_lbs);
+    }
+}
+
+bool load_eval_manifest(
+    const std::string& path,
+    const GameDatabase& db,
+    std::vector<EvalCase>& mode_a_out,
+    std::vector<EvalCase>& mode_b_out,
+    std::string* err_out) {
+    mode_a_out.clear();
+    mode_b_out.clear();
+    std::ifstream ifs(path);
+    if (!ifs) {
+        if (err_out) *err_out = "Failed to open eval manifest: " + path;
+        return false;
+    }
+    nlohmann::json root;
+    try {
+        ifs >> root;
+    } catch (const std::exception& e) {
+        if (err_out) *err_out = std::string("Invalid JSON in eval manifest: ") + e.what();
+        return false;
+    }
+    const nlohmann::json* cases_ptr = nullptr;
+    if (root.is_array()) {
+        cases_ptr = &root;
+    } else if (root.is_object() && root.contains("cases") && root["cases"].is_array()) {
+        cases_ptr = &root["cases"];
+    } else {
+        if (err_out) *err_out = "Eval manifest must contain a top-level 'cases' array";
+        return false;
+    }
+
+    try {
+        for (std::size_t idx = 0; idx < cases_ptr->size(); ++idx) {
+            const auto& j = (*cases_ptr)[idx];
+            const std::string ctx = "case[" + std::to_string(idx) + "]";
+            if (!j.is_object()) {
+                if (err_out) *err_out = ctx + " must be a JSON object";
+                return false;
+            }
+            EvalCase tc;
+            if (!j.contains("case_id") || !j["case_id"].is_string()) {
+                if (err_out) *err_out = ctx + " missing string 'case_id'";
+                return false;
+            }
+            tc.case_id = j["case_id"].get<std::string>();
+            if (!j.contains("seed") || !j["seed"].is_number_integer()) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") missing integer 'seed'";
+                return false;
+            }
+            if (!j["seed"].is_number_unsigned() && j["seed"].get<int64_t>() < 0) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") 'seed' must be non-negative";
+                return false;
+            }
+            tc.seed = j["seed"].get<uint64_t>();
+            if (!j.contains("goal_mode") || !j["goal_mode"].is_string()) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") missing string 'goal_mode'";
+                return false;
+            }
+            const std::string gm = j["goal_mode"].get<std::string>();
+            if (gm == "rating") tc.goal_mode = GoalMode::Rating;
+            else if (gm == "custom_weights") tc.goal_mode = GoalMode::CustomWeights;
+            else {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") invalid goal_mode '" + gm + "'";
+                return false;
+            }
+            if (!j.contains("uma_id") || !j["uma_id"].is_number_integer() ||
+                !j.contains("uma_stars") || !j["uma_stars"].is_number_integer()) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") missing uma_id/uma_stars";
+                return false;
+            }
+            tc.uma_id = j["uma_id"].get<int>();
+            tc.uma_stars = j["uma_stars"].get<int>();
+            if (!db.find_uma(tc.uma_id) || tc.uma_stars < 1 || tc.uma_stars > 5) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") invalid uma_id/uma_stars";
+                return false;
+            }
+            if (!j.contains("card_ids") || !j["card_ids"].is_array() || j["card_ids"].size() != 6 ||
+                !j.contains("card_lbs") || !j["card_lbs"].is_array() || j["card_lbs"].size() != 6) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") card_ids/card_lbs must be length 6 arrays";
+                return false;
+            }
+            for (int k = 0; k < 6; ++k) {
+                if (!j["card_ids"][k].is_number_integer() || !j["card_lbs"][k].is_number_integer()) {
+                    if (err_out) *err_out = ctx + " (" + tc.case_id + ") card_ids/card_lbs must contain integers";
+                    return false;
+                }
+                tc.card_ids[k] = j["card_ids"][k].get<int>();
+                tc.card_lbs[k] = j["card_lbs"][k].get<int>();
+                if (!db.find_card(tc.card_ids[k]) || tc.card_lbs[k] < 0 || tc.card_lbs[k] > 4) {
+                    if (err_out) *err_out = ctx + " (" + tc.case_id + ") invalid card_id/lb at slot " + std::to_string(k);
+                    return false;
+                }
+            }
+            if (!j.contains("inheritance_blue") || !j["inheritance_blue"].is_array() ||
+                j["inheritance_blue"].size() != 5) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_blue must be length 5 array";
+                return false;
+            }
+            int blue_sum = 0;
+            for (int k = 0; k < 5; ++k) {
+                if (!j["inheritance_blue"][k].is_number_integer()) {
+                    if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_blue must contain integers";
+                    return false;
+                }
+                const int v = j["inheritance_blue"][k].get<int>();
+                if (v < 0 || v > 18) {
+                    if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_blue out of range [0,18]";
+                    return false;
+                }
+                tc.inheritance_blue[k] = v;
+                blue_sum += v;
+            }
+            if (blue_sum > 18) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_blue sum exceeds 18";
+                return false;
+            }
+            if (!j.contains("inheritance_extra") || !j["inheritance_extra"].is_array() ||
+                j["inheritance_extra"].size() != 6) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_extra must be length 6 array";
+                return false;
+            }
+            for (int k = 0; k < 6; ++k) {
+                if (!j["inheritance_extra"][k].is_number_integer()) {
+                    if (err_out) *err_out = ctx + " (" + tc.case_id + ") inheritance_extra must contain integers";
+                    return false;
+                }
+                tc.inheritance_extra[k] = static_cast<int16_t>(j["inheritance_extra"][k].get<int>());
+            }
+            if (j.contains("stat_targets") && j["stat_targets"].is_array() && j["stat_targets"].size() == 5) {
+                for (int k = 0; k < 5; ++k) {
+                    if (!j["stat_targets"][k].is_number_integer()) {
+                        if (err_out) *err_out = ctx + " (" + tc.case_id + ") stat_targets must contain integers";
+                        return false;
+                    }
+                    tc.stat_targets[k] = j["stat_targets"][k].get<int>();
+                }
+            } else if (tc.goal_mode == GoalMode::CustomWeights) {
+                if (err_out) *err_out = ctx + " (" + tc.case_id + ") custom_weights requires length 5 stat_targets";
+                return false;
+            }
+            tc.stratum_blue = j.value("stratum_blue", std::string("unspecified"));
+            tc.stratum_difficulty = j.value("stratum_difficulty", std::string("unspecified"));
+
+            if (tc.goal_mode == GoalMode::Rating) mode_a_out.push_back(std::move(tc));
+            else mode_b_out.push_back(std::move(tc));
+        }
+    } catch (const std::exception& e) {
+        if (err_out) *err_out = std::string("Failed to parse eval manifest fields: ") + e.what();
+        return false;
+    }
+    if (mode_a_out.empty() && mode_b_out.empty()) {
+        if (err_out) *err_out = "Eval manifest contains no cases";
+        return false;
+    }
+    return true;
+}
+
+template <ScenarioConcept Scenario>
+double play_random_game(const GameDatabase& db, const GoalConfig& goal, const EvalCase& tc) {
+    Rng rng(tc.seed);
     BaseState s;
     typename Scenario::ExtraState extra;
-    init_sample_scenario_game<Scenario>(s, extra, db, rng);
+    init_eval_case_game<Scenario>(s, extra, db, rng, tc);
     typename Scenario::ActionList actions;
     while (!Scenario::is_terminal(s, extra)) {
         Scenario::legal_actions(s, extra, db, actions);
@@ -134,55 +388,71 @@ double play_random_game(const GameDatabase& db, const GoalConfig& goal, uint64_t
 }
 
 template <ScenarioConcept Scenario>
-double play_heuristic_game(const GameDatabase& db, const GoalConfig& goal, uint64_t seed) {
-    Rng rng(seed);
+double play_heuristic_game(const GameDatabase& db, const GoalConfig& goal, const EvalCase& tc) {
+    Rng rng(tc.seed);
     BaseState s;
     typename Scenario::ExtraState extra;
-    init_sample_scenario_game<Scenario>(s, extra, db, rng);
+    init_eval_case_game<Scenario>(s, extra, db, rng, tc);
     return HeuristicPolicy<Scenario>::rollout_to_end(s, extra, goal, db, rng).score;
 }
 
 template <ScenarioConcept Scenario>
-double play_mcts_game(const GameDatabase& db, const GoalConfig& goal, int sims, int threads, uint64_t seed) {
-    Rng rng(seed);
-    BaseState s;
-    typename Scenario::ExtraState extra;
-    init_sample_scenario_game<Scenario>(s, extra, db, rng);
-    SearchConfig cfg;
-    cfg.time_budget_ms = 0;  // Bounded cleanly by simulation count
-    cfg.max_simulations = sims;
-    cfg.num_threads = threads;
-    cfg.max_depth = 4;
-
-    while (!Scenario::is_terminal(s, extra)) {
-        cfg.seed = rng.next_u64();
-        const SearchResult res = StochasticMcts<Scenario>::search(s, extra, goal, cfg, db);
-        Scenario::step(s, extra, res.best_action, db, rng);
-    }
-    return evaluate_final_score(s, goal, db);
-}
-
-template <ScenarioConcept Scenario>
-double play_nn_mcts_game(
+GamePlayResult play_mcts_game(
     const GameDatabase& db,
     const GoalConfig& goal,
     int sims,
+    int time_budget_ms,
+    int threads,
+    int max_depth,
+    const EvalCase& tc) {
+    Rng rng(tc.seed);
+    BaseState s;
+    typename Scenario::ExtraState extra;
+    init_eval_case_game<Scenario>(s, extra, db, rng, tc);
+    SearchConfig cfg;
+    cfg.time_budget_ms = time_budget_ms;
+    cfg.max_simulations = sims;
+    cfg.num_threads = threads;
+    cfg.max_depth = max_depth;
+
+    double sum_sims = 0.0;
+    int turns = 0;
+    while (!Scenario::is_terminal(s, extra)) {
+        cfg.seed = rng.next_u64();
+        const SearchResult res = StochasticMcts<Scenario>::search(s, extra, goal, cfg, db);
+        sum_sims += static_cast<double>(res.simulations_run);
+        ++turns;
+        Scenario::step(s, extra, res.best_action, db, rng);
+    }
+    return {
+        evaluate_final_score(s, goal, db),
+        (turns > 0) ? (sum_sims / static_cast<double>(turns)) : 0.0,
+        turns
+    };
+}
+
+template <ScenarioConcept Scenario>
+GamePlayResult play_nn_mcts_game(
+    const GameDatabase& db,
+    const GoalConfig& goal,
+    int sims,
+    int time_budget_ms,
     int threads,
     int max_depth,
     int leaf_batch,
-    uint64_t seed,
+    const EvalCase& tc,
     const IUafEvaluator* eval,
     double c_puct = 2.5,
     uint8_t root_select_by_visits = 1,
     double fpu_reduction = 0.8,
     double pw_c = 0.8,
     double pw_alpha = 0.35) {
-    Rng rng(seed);
+    Rng rng(tc.seed);
     BaseState s;
     typename Scenario::ExtraState extra;
-    init_sample_scenario_game<Scenario>(s, extra, db, rng);
+    init_eval_case_game<Scenario>(s, extra, db, rng, tc);
     SearchConfig cfg;
-    cfg.time_budget_ms = 0;
+    cfg.time_budget_ms = time_budget_ms;
     cfg.max_simulations = sims;
     cfg.num_threads = threads;
     cfg.max_depth = max_depth;
@@ -193,12 +463,20 @@ double play_nn_mcts_game(
     cfg.pw_alpha = pw_alpha;
     cfg.root_select_by_visits = root_select_by_visits;
 
+    double sum_sims = 0.0;
+    int turns = 0;
     while (!Scenario::is_terminal(s, extra)) {
         cfg.seed = rng.next_u64();
         const SearchResult res = StochasticMcts<Scenario>::search_with_nn(s, extra, goal, cfg, db, eval);
+        sum_sims += static_cast<double>(res.simulations_run);
+        ++turns;
         Scenario::step(s, extra, res.best_action, db, rng);
     }
-    return evaluate_final_score(s, goal, db);
+    return {
+        evaluate_final_score(s, goal, db),
+        (turns > 0) ? (sum_sims / static_cast<double>(turns)) : 0.0,
+        turns
+    };
 }
 
 template <ScenarioConcept Scenario>
@@ -289,130 +567,471 @@ int cmd_trace_scenario(
     return 0;
 }
 
+struct EvalArmSpec {
+    std::string name;
+    std::string display_label;
+    std::string model_path;
+    const IUafEvaluator* eval = nullptr;
+};
+
+struct CompareOptions {
+    int games = 100;
+    bool games_specified = false;
+    int sims = 512;
+    int time_budget_ms = 0;
+    int threads = 1;
+    int threads_per_game = 1;
+    int max_depth = 6;
+    int leaf_batch = 8;
+    double c_puct = 2.5;
+    double fpu_reduction = 0.8;
+    double pw_c = 0.8;
+    double pw_alpha = 0.35;
+    uint8_t root_select_by_visits = 1;
+    bool skip_baselines = false;
+    std::string scenario = "uaf";
+    std::string eval_manifest_path;
+    std::string eval_out_path;
+};
+
+std::vector<EvalCase> build_track_a_cases(int games, int mode_idx) {
+    std::vector<EvalCase> out;
+    out.reserve(static_cast<std::size_t>(games));
+    for (int g = 0; g < games; ++g) {
+        EvalCase tc;
+        tc.case_id = (mode_idx == 0 ? "TA_A_" : "TA_B_") + std::to_string(g);
+        tc.seed = 10000ULL + static_cast<uint64_t>(g) * 97ULL + static_cast<uint64_t>(mode_idx) * 100000ULL;
+        tc.goal_mode = (mode_idx == 0) ? GoalMode::Rating : GoalMode::CustomWeights;
+        tc.uma_id = kSampleUmaId;
+        tc.uma_stars = 3;
+        tc.card_ids = kUafSampleDeck;
+        tc.card_lbs = kSampleLbs;
+        tc.inheritance_blue = {9, 0, 9, 0, 0};
+        tc.inheritance_extra = {30, 20, 30, 10, 10, 100};
+        tc.stat_targets = {1650, 1100, 1250, 1150, 1200};
+        tc.stratum_blue = "fixed_template";
+        tc.stratum_difficulty = "normal";
+        out.push_back(std::move(tc));
+    }
+    return out;
+}
+
 template <ScenarioConcept Scenario>
 int cmd_compare_scenario(
     const char* label,
     const GameDatabase& db,
-    int games,
-    int sims,
-    int threads,
-    const IUafEvaluator* high_eval = nullptr,
-    const IUafEvaluator* bal_eval = nullptr,
-    double c_puct = 2.5,
-    uint8_t root_select_by_visits = 1,
-    bool skip_baselines = false,
-    double fpu_reduction = 0.8,
-    double pw_c = 0.8,
-    double pw_alpha = 0.35,
-    int max_depth_override = -1) {
-    const int high_depth = (max_depth_override >= 1) ? max_depth_override : 6;
-    const int bal_depth = (max_depth_override >= 1) ? max_depth_override : 6;
-    std::cout << "=== " << label << " Policy Comparison (games=" << games << ", mcts_sims=" << sims
-              << ", threads=" << threads << ", c_puct=" << c_puct
-              << ", fpu=" << fpu_reduction << ", pw=" << pw_c << "/" << pw_alpha
-              << ", depth=" << high_depth << "/" << bal_depth
-              << ", root_select=" << (root_select_by_visits ? "visits" : "lcb") << ") ===\n";
+    const CompareOptions& opts,
+    const std::vector<EvalArmSpec>& arms,
+    const std::vector<EvalCase>& track_b_mode_a,
+    const std::vector<EvalCase>& track_b_mode_b) {
+    const bool is_track_b = !opts.eval_manifest_path.empty();
+    const int threads_per_game = std::max(1, opts.threads_per_game);
+    const int max_workers = std::max(1, opts.threads / threads_per_game);
+    const int leaf_batch = std::max(1, opts.leaf_batch);
+    const int max_depth = std::max(1, opts.max_depth);
 
-    const int workers = std::min(std::max(1, games), std::max(1, threads));
-    const bool has_high = (high_eval && high_eval->is_ready());
-    const bool has_bal = (bal_eval && bal_eval->is_ready());
-    auto paired_diff_stats = [](const std::vector<double>& a, const std::vector<double>& b) -> std::pair<double, double> {
-        const std::size_t n = a.size();
-        if (n == 0) return {0.0, 0.0};
-        double sum = 0.0;
-        for (std::size_t i = 0; i < n; ++i) sum += (a[i] - b[i]);
-        const double mean = sum / static_cast<double>(n);
-        if (n < 2) return {mean, 0.0};
-        double sq = 0.0;
-        for (std::size_t i = 0; i < n; ++i) {
-            const double d = (a[i] - b[i]) - mean;
-            sq += d * d;
+    auto find_arm_idx = [&](const std::string& name) -> int {
+        for (std::size_t i = 0; i < arms.size(); ++i) {
+            if (arms[i].name == name) return static_cast<int>(i);
         }
-        const double var = sq / static_cast<double>(n - 1);
-        return {mean, std::sqrt(var / static_cast<double>(n))};
+        return -1;
+    };
+    const int idx_baseline = find_arm_idx("baseline");
+    const int idx_fp32 = find_arm_idx("fp32");
+    const int idx_high = find_arm_idx("high");
+    const int idx_bal = find_arm_idx("balanced");
+
+    std::cout << "=== " << label << " Policy Comparison (track=" << (is_track_b ? "B-manifest" : "A-fixed")
+              << ", sims=" << opts.sims
+              << ", time_budget_ms=" << opts.time_budget_ms
+              << ", max_depth=" << max_depth
+              << ", leaf_batch=" << leaf_batch
+              << ", threads_per_game=" << threads_per_game
+              << ", workers=" << max_workers
+              << ", c_puct=" << opts.c_puct
+              << ", fpu=" << opts.fpu_reduction
+              << ", pw=" << opts.pw_c << "/" << opts.pw_alpha
+              << ", root_select=" << (opts.root_select_by_visits ? "visits" : "lcb") << ") ===\n";
+    if (is_track_b) {
+        std::cout << "Manifest: " << opts.eval_manifest_path << "\n";
+    }
+    for (const auto& arm : arms) {
+        std::cout << "  Arm [" << arm.name << "] (" << arm.display_label << ")"
+                  << " backend=" << arm.eval->backend_name()
+                  << " model=" << arm.model_path << "\n";
+    }
+
+    nlohmann::json report;
+    report["schema_version"] = "v0.2.0-eval-report-v1";
+    report["track"] = is_track_b ? "B" : "A";
+    report["scenario"] = opts.scenario;
+    report["manifest_path"] = opts.eval_manifest_path;
+    report["config"] = {
+        {"games_requested", opts.games_specified ? opts.games : -1},
+        {"sims", opts.sims},
+        {"time_budget_ms", opts.time_budget_ms},
+        {"max_depth", max_depth},
+        {"leaf_batch", leaf_batch},
+        {"threads_per_game", threads_per_game},
+        {"workers", max_workers},
+        {"c_puct", opts.c_puct},
+        {"fpu_reduction", opts.fpu_reduction},
+        {"pw_c", opts.pw_c},
+        {"pw_alpha", opts.pw_alpha},
+        {"root_select", opts.root_select_by_visits ? "visits" : "lcb"},
+        {"skip_baselines", opts.skip_baselines}
+    };
+    report["models"] = nlohmann::json::object();
+    for (const auto& arm : arms) {
+        report["models"][arm.name] = {
+            {"path", arm.model_path},
+            {"backend", std::string(arm.eval->backend_name())}
+        };
+    }
+    report["modes"] = nlohmann::json::object();
+
+    auto print_paired_line = [](const std::string& tag, const PairedStats& ps) {
+        std::cout << std::fixed << std::setprecision(1)
+                  << "    " << tag << ": n=" << ps.n
+                  << " diff=" << std::showpos << ps.diff_mean << std::noshowpos
+                  << " +/- " << ps.diff_se
+                  << " lcb95=" << std::showpos << ps.lcb95 << std::noshowpos << "\n";
+    };
+
+    auto eval_strata = [&](
+        const std::vector<EvalCase>& cases,
+        const std::vector<double>& a,
+        const std::vector<double>& b,
+        const std::string& key_name,
+        nlohmann::json& out_json,
+        nlohmann::json& out_worst) {
+        std::map<std::string, std::pair<std::vector<double>, std::vector<double>>> by_blue;
+        std::map<std::string, std::pair<std::vector<double>, std::vector<double>>> by_diff;
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            by_blue[cases[i].stratum_blue].first.push_back(a[i]);
+            by_blue[cases[i].stratum_blue].second.push_back(b[i]);
+            by_diff[cases[i].stratum_difficulty].first.push_back(a[i]);
+            by_diff[cases[i].stratum_difficulty].second.push_back(b[i]);
+        }
+        bool has_worst = false;
+        std::string worst_dim;
+        std::string worst_name;
+        PairedStats worst_ps;
+        auto consider = [&](const std::string& dim, const std::string& name, const PairedStats& ps) {
+            if (ps.n == 0) return;
+            if (!has_worst || ps.diff_mean < worst_ps.diff_mean) {
+                has_worst = true;
+                worst_dim = dim;
+                worst_name = name;
+                worst_ps = ps;
+            }
+        };
+
+        out_json["by_blue"][key_name] = nlohmann::json::object();
+        for (const auto& [name, vecs] : by_blue) {
+            const PairedStats ps = compute_paired_stats(vecs.first, vecs.second);
+            out_json["by_blue"][key_name][name] = paired_stats_to_json(ps);
+            consider("blue", name, ps);
+        }
+        out_json["by_difficulty"][key_name] = nlohmann::json::object();
+        for (const auto& [name, vecs] : by_diff) {
+            const PairedStats ps = compute_paired_stats(vecs.first, vecs.second);
+            out_json["by_difficulty"][key_name][name] = paired_stats_to_json(ps);
+            consider("difficulty", name, ps);
+        }
+        if (has_worst) {
+            nlohmann::json wj = paired_stats_to_json(worst_ps);
+            wj["dimension"] = worst_dim;
+            wj["name"] = worst_name;
+            out_worst[key_name] = wj;
+            std::cout << std::fixed << std::setprecision(1)
+                      << "      Strata [" << key_name << "]:";
+            for (const auto& [name, vecs] : by_blue) {
+                const PairedStats ps = compute_paired_stats(vecs.first, vecs.second);
+                std::cout << " blue=" << name << "(n=" << ps.n << ",d="
+                          << std::showpos << ps.diff_mean << std::noshowpos << "±" << ps.diff_se << ")";
+            }
+            for (const auto& [name, vecs] : by_diff) {
+                const PairedStats ps = compute_paired_stats(vecs.first, vecs.second);
+                std::cout << " diff=" << name << "(n=" << ps.n << ",d="
+                          << std::showpos << ps.diff_mean << std::noshowpos << "±" << ps.diff_se << ")";
+            }
+            std::cout << " | worst=" << worst_dim << ":" << worst_name
+                      << "(n=" << worst_ps.n
+                      << ",d=" << std::showpos << worst_ps.diff_mean << std::noshowpos
+                      << "±" << worst_ps.diff_se
+                      << ",lcb95=" << std::showpos << worst_ps.lcb95 << std::noshowpos << ")\n";
+        }
     };
 
     for (int m = 0; m < 2; ++m) {
-        GoalConfig goal;
-        goal.mode = (m == 0) ? GoalMode::Rating : GoalMode::CustomWeights;
-        if (goal.mode == GoalMode::CustomWeights) {
-            if constexpr (std::is_same_v<Scenario, UafScenario>) {
-                goal.stat_targets = {1650, 1100, 1250, 1150, 1200};
-            }
+        std::vector<EvalCase> cases;
+        if (is_track_b) {
+            const auto& src = (m == 0) ? track_b_mode_a : track_b_mode_b;
+            const std::size_t limit = opts.games_specified
+                ? std::min<std::size_t>(src.size(), static_cast<std::size_t>(opts.games))
+                : src.size();
+            cases.assign(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(limit));
+        } else {
+            cases = build_track_a_cases(opts.games, m);
         }
-        std::vector<double> t_rand(static_cast<std::size_t>(workers), 0.0);
-        std::vector<double> t_heur(static_cast<std::size_t>(workers), 0.0);
-        std::vector<double> t_mcts(static_cast<std::size_t>(workers), 0.0);
-        std::vector<double> g_nn_high(has_high ? static_cast<std::size_t>(games) : 0, 0.0);
-        std::vector<double> g_nn_high_direct(has_high ? static_cast<std::size_t>(games) : 0, 0.0);
-        std::vector<double> g_nn_bal(has_bal ? static_cast<std::size_t>(games) : 0, 0.0);
-        std::vector<double> g_nn_direct(has_bal ? static_cast<std::size_t>(games) : 0, 0.0);
+        if (cases.empty()) continue;
 
-        std::atomic<int> next_g{0};
-        auto run_worker = [&](int tid) {
-            while (true) {
-                const int g = next_g.fetch_add(1, std::memory_order_relaxed);
-                if (g >= games) break;
-                const uint64_t seed = 10000ULL + static_cast<uint64_t>(g) * 97ULL + static_cast<uint64_t>(m) * 100000ULL;
-                if (!skip_baselines) {
-                    t_rand[tid] += play_random_game<Scenario>(db, goal, seed);
-                    t_heur[tid] += play_heuristic_game<Scenario>(db, goal, seed);
-                    t_mcts[tid] += play_mcts_game<Scenario>(db, goal, sims, 1, seed);
+        const std::size_t n_cases = cases.size();
+        const int workers = std::min<int>(static_cast<int>(n_cases), max_workers);
+        const char* mode_key = (m == 0) ? "rating" : "custom_weights";
+        const char* mode_header = (m == 0) ? "[Mode A: Rating]" : "[Mode B: CustomWeights]";
+
+        std::vector<double> g_rand(opts.skip_baselines ? 0 : n_cases, 0.0);
+        std::vector<double> g_heur(opts.skip_baselines ? 0 : n_cases, 0.0);
+        std::vector<double> g_mcts(opts.skip_baselines ? 0 : n_cases, 0.0);
+        std::vector<double> g_mcts_sims(opts.skip_baselines ? 0 : n_cases, 0.0);
+
+        const std::size_t n_arms = arms.size();
+        std::vector<std::vector<double>> g_score(n_arms, std::vector<double>(n_cases, 0.0));
+        std::vector<std::vector<double>> g_score_0s(n_arms, std::vector<double>(n_cases, 0.0));
+        std::vector<std::vector<double>> g_avg_sims(n_arms, std::vector<double>(n_cases, 0.0));
+        std::vector<std::vector<int>> g_turns(n_arms, std::vector<int>(n_cases, 0));
+
+        auto run_parallel = [&](auto&& fn) {
+            std::atomic<std::size_t> next_g{0};
+            auto worker = [&]() {
+                while (true) {
+                    const std::size_t g = next_g.fetch_add(1, std::memory_order_relaxed);
+                    if (g >= n_cases) break;
+                    fn(g);
                 }
-                if (has_high) {
-                    g_nn_high[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, sims, 1, high_depth, 8, seed, high_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
-                    g_nn_high_direct[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, 0, 1, 1, 1, seed, high_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
-                }
-                if (has_bal) {
-                    g_nn_bal[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, std::min(sims, 512), 1, bal_depth, 4, seed, bal_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
-                    g_nn_direct[static_cast<std::size_t>(g)] = play_nn_mcts_game<Scenario>(db, goal, 0, 1, 1, 1, seed, bal_eval, c_puct, root_select_by_visits, fpu_reduction, pw_c, pw_alpha);
-                }
+            };
+            if (workers <= 1) {
+                worker();
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<std::size_t>(workers));
+                for (int t = 0; t < workers; ++t) pool.emplace_back(worker);
+                for (auto& th : pool) th.join();
             }
         };
-        if (workers == 1) {
-            run_worker(0);
-        } else {
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<std::size_t>(workers));
-            for (int t = 0; t < workers; ++t) pool.emplace_back(run_worker, t);
-            for (auto& th : pool) th.join();
-        }
-        double sum_rand = 0.0, sum_heur = 0.0, sum_mcts = 0.0;
-        for (int t = 0; t < workers; ++t) {
-            sum_rand += t_rand[t];
-            sum_heur += t_heur[t];
-            sum_mcts += t_mcts[t];
-        }
-        double sum_nn_high = 0.0, sum_nn_high_direct = 0.0;
-        double sum_nn_bal = 0.0, sum_nn_direct = 0.0;
-        for (double v : g_nn_high) sum_nn_high += v;
-        for (double v : g_nn_high_direct) sum_nn_high_direct += v;
-        for (double v : g_nn_bal) sum_nn_bal += v;
-        for (double v : g_nn_direct) sum_nn_direct += v;
 
-        const double inv = 1.0 / static_cast<double>(games);
+        auto make_goal = [&](const EvalCase& tc) {
+            GoalConfig goal;
+            goal.mode = tc.goal_mode;
+            if (tc.goal_mode == GoalMode::CustomWeights) {
+                if constexpr (std::is_same_v<Scenario, UafScenario>) {
+                    goal.stat_targets = tc.stat_targets;
+                }
+            }
+            return goal;
+        };
+
+        // Run baselines and each arm in separate passes to avoid cross-arm GPU/CPU contention.
+        if (!opts.skip_baselines) {
+            run_parallel([&](std::size_t g) {
+                const EvalCase& tc = cases[g];
+                const GoalConfig goal = make_goal(tc);
+                g_rand[g] = play_random_game<Scenario>(db, goal, tc);
+                g_heur[g] = play_heuristic_game<Scenario>(db, goal, tc);
+                const GamePlayResult mr = play_mcts_game<Scenario>(
+                    db, goal, opts.sims, opts.time_budget_ms, threads_per_game, max_depth, tc);
+                g_mcts[g] = mr.score;
+                g_mcts_sims[g] = mr.avg_sims;
+            });
+        }
+        for (std::size_t a = 0; a < n_arms; ++a) {
+            run_parallel([&](std::size_t g) {
+                const EvalCase& tc = cases[g];
+                const GoalConfig goal = make_goal(tc);
+                const GamePlayResult sr = play_nn_mcts_game<Scenario>(
+                    db, goal, opts.sims, opts.time_budget_ms, threads_per_game, max_depth, leaf_batch,
+                    tc, arms[a].eval, opts.c_puct, opts.root_select_by_visits,
+                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha);
+                g_score[a][g] = sr.score;
+                g_avg_sims[a][g] = sr.avg_sims;
+                g_turns[a][g] = sr.turns;
+            });
+            run_parallel([&](std::size_t g) {
+                const EvalCase& tc = cases[g];
+                const GoalConfig goal = make_goal(tc);
+                const GamePlayResult dr = play_nn_mcts_game<Scenario>(
+                    db, goal, 0, 0, 1, 1, 1,
+                    tc, arms[a].eval, opts.c_puct, opts.root_select_by_visits,
+                    opts.fpu_reduction, opts.pw_c, opts.pw_alpha);
+                g_score_0s[a][g] = dr.score;
+            });
+        }
+
+        auto mean_of = [](const std::vector<double>& v) -> double {
+            if (v.empty()) return 0.0;
+            double s = 0.0;
+            for (double x : v) s += x;
+            return s / static_cast<double>(v.size());
+        };
+
+        nlohmann::json mode_json;
+        mode_json["num_cases"] = n_cases;
+
         std::cout << std::fixed << std::setprecision(1)
-                  << (m == 0 ? "[Mode A: Rating] " : "[Mode B: CustomWeights] ");
-        if (!skip_baselines) {
-            std::cout << "Random=" << (sum_rand * inv)
-                      << " | Heuristic=" << (sum_heur * inv)
-                      << " | PureMCTS=" << (sum_mcts * inv);
+                  << mode_header << " n=" << n_cases << " | ";
+        if (!opts.skip_baselines) {
+            const double r_mean = mean_of(g_rand);
+            const double h_mean = mean_of(g_heur);
+            const double m_mean = mean_of(g_mcts);
+            const double m_sims = mean_of(g_mcts_sims);
+            std::cout << "Random=" << r_mean
+                      << " | Heuristic=" << h_mean
+                      << " | PureMCTS=" << m_mean << "(sims=" << m_sims << ")";
+            mode_json["baselines"] = {
+                {"random_mean", r_mean},
+                {"heuristic_mean", h_mean},
+                {"pure_mcts_mean", m_mean},
+                {"pure_mcts_avg_sims", m_sims}
+            };
         } else {
             std::cout << "Baselines=skipped";
-        }
-        if (has_high) {
-            const auto [d_mean, d_se] = paired_diff_stats(g_nn_high, g_nn_high_direct);
-            std::cout << " | NN-High=" << (sum_nn_high * inv)
-                      << " | NN-High-0S=" << (sum_nn_high_direct * inv)
-                      << " | dHigh=" << std::showpos << d_mean << std::noshowpos << "±" << d_se;
-        }
-        if (has_bal) {
-            const auto [d_mean, d_se] = paired_diff_stats(g_nn_bal, g_nn_direct);
-            std::cout << " | NN-Bal=" << (sum_nn_bal * inv)
-                      << " | NN-0Search=" << (sum_nn_direct * inv)
-                      << " | dBal=" << std::showpos << d_mean << std::noshowpos << "±" << d_se;
+            mode_json["baselines"] = nullptr;
         }
         std::cout << "\n";
+
+        // Q1: dSearch (search vs 0S) for each arm
+        mode_json["arms"] = nlohmann::json::object();
+        if (n_arms > 0) {
+            std::cout << "  [Q1 dSearch]\n";
+        }
+        for (std::size_t a = 0; a < n_arms; ++a) {
+            const PairedStats ds = compute_paired_stats(g_score[a], g_score_0s[a]);
+            const double avg_sims = mean_of(g_avg_sims[a]);
+            std::cout << std::fixed << std::setprecision(1)
+                      << "    " << arms[a].display_label << "=" << ds.mean_a
+                      << " | " << arms[a].display_label << "-0S=" << ds.mean_b
+                      << " | avg_sims=" << avg_sims
+                      << " | dSearch=" << std::showpos << ds.diff_mean << std::noshowpos
+                      << " +/- " << ds.diff_se
+                      << " lcb95=" << std::showpos << ds.lcb95 << std::noshowpos << "\n";
+            mode_json["arms"][arms[a].name] = {
+                {"mean", ds.mean_a},
+                {"mean_0s", ds.mean_b},
+                {"avg_sims", avg_sims},
+                {"dSearch", paired_stats_to_json(ds)}
+            };
+        }
+
+        nlohmann::json strata_json = {
+            {"by_blue", nlohmann::json::object()},
+            {"by_difficulty", nlohmann::json::object()}
+        };
+        nlohmann::json worst_json = {
+            {"dSearch", nlohmann::json::object()},
+            {"dVersion", nlohmann::json::object()},
+            {"dTier", nlohmann::json::object()}
+        };
+
+        // Q2: dVersion (candidate vs baseline)
+        mode_json["dVersion"] = nlohmann::json::object();
+        if (idx_baseline >= 0) {
+            bool printed_hdr = false;
+            for (std::size_t a = 0; a < n_arms; ++a) {
+                if (static_cast<int>(a) == idx_baseline) continue;
+                if (!printed_hdr) {
+                    std::cout << "  [Q2 dVersion vs baseline]\n";
+                    printed_hdr = true;
+                }
+                const std::string key = arms[a].name + "_vs_baseline";
+                const PairedStats dv = compute_paired_stats(g_score[a], g_score[idx_baseline]);
+                print_paired_line(key, dv);
+                mode_json["dVersion"][key] = paired_stats_to_json(dv);
+                if (is_track_b) {
+                    eval_strata(cases, g_score[a], g_score[idx_baseline], key, strata_json, worst_json["dVersion"]);
+                }
+            }
+        }
+
+        // Q3: dTier (quantized arms vs fp32)
+        mode_json["dTier"] = nlohmann::json::object();
+        if (idx_fp32 >= 0 && (idx_high >= 0 || idx_bal >= 0)) {
+            std::cout << "  [Q3 dTier vs fp32]\n";
+            if (idx_high >= 0) {
+                const PairedStats dt = compute_paired_stats(g_score[idx_high], g_score[idx_fp32]);
+                print_paired_line("high_vs_fp32", dt);
+                mode_json["dTier"]["high_vs_fp32"] = paired_stats_to_json(dt);
+                if (is_track_b) {
+                    eval_strata(cases, g_score[idx_high], g_score[idx_fp32], "high_vs_fp32", strata_json, worst_json["dTier"]);
+                }
+            }
+            if (idx_bal >= 0) {
+                const PairedStats dt = compute_paired_stats(g_score[idx_bal], g_score[idx_fp32]);
+                print_paired_line("balanced_vs_fp32", dt);
+                mode_json["dTier"]["balanced_vs_fp32"] = paired_stats_to_json(dt);
+                if (is_track_b) {
+                    eval_strata(cases, g_score[idx_bal], g_score[idx_fp32], "balanced_vs_fp32", strata_json, worst_json["dTier"]);
+                }
+            }
+        } else if (idx_high >= 0 && idx_bal >= 0) {
+            std::cout << "  [Q3 dTier (balanced vs high; no --model-fp32 provided)]\n";
+            const PairedStats dt = compute_paired_stats(g_score[idx_bal], g_score[idx_high]);
+            print_paired_line("balanced_vs_high", dt);
+            mode_json["dTier"]["balanced_vs_high"] = paired_stats_to_json(dt);
+            if (is_track_b) {
+                eval_strata(cases, g_score[idx_bal], g_score[idx_high], "balanced_vs_high", strata_json, worst_json["dTier"]);
+            }
+        }
+
+        // Track B per-stratum absolute mean breakdown even when no baseline/pair comparison is requested
+        if (is_track_b && mode_json["dVersion"].empty() && mode_json["dTier"].empty() && n_arms > 0) {
+            std::cout << "  [Strata dSearch]\n";
+            for (std::size_t a = 0; a < n_arms; ++a) {
+                eval_strata(cases, g_score[a], g_score_0s[a], arms[a].name + "_dSearch", strata_json, worst_json["dSearch"]);
+            }
+        }
+
+        mode_json["strata"] = std::move(strata_json);
+        mode_json["worst_stratum"] = std::move(worst_json);
+
+        nlohmann::json cases_json = nlohmann::json::array();
+        for (std::size_t g = 0; g < n_cases; ++g) {
+            const EvalCase& tc = cases[g];
+            nlohmann::json cj = {
+                {"case_id", tc.case_id},
+                {"seed", tc.seed},
+                {"goal_mode", mode_key},
+                {"uma_id", tc.uma_id},
+                {"uma_stars", tc.uma_stars},
+                {"stratum_blue", tc.stratum_blue},
+                {"stratum_difficulty", tc.stratum_difficulty},
+                {"arms", nlohmann::json::object()}
+            };
+            if (!opts.skip_baselines) {
+                cj["baselines"] = {
+                    {"random", g_rand[g]},
+                    {"heuristic", g_heur[g]},
+                    {"pure_mcts", g_mcts[g]},
+                    {"pure_mcts_avg_sims", g_mcts_sims[g]}
+                };
+            }
+            for (std::size_t a = 0; a < n_arms; ++a) {
+                cj["arms"][arms[a].name] = {
+                    {"score", g_score[a][g]},
+                    {"score_0s", g_score_0s[a][g]},
+                    {"avg_sims", g_avg_sims[a][g]},
+                    {"turns", g_turns[a][g]}
+                };
+            }
+            cases_json.push_back(std::move(cj));
+        }
+        mode_json["cases"] = std::move(cases_json);
+        report["modes"][mode_key] = std::move(mode_json);
+    }
+
+    if (!opts.eval_out_path.empty()) {
+        const std::filesystem::path out_p(opts.eval_out_path);
+        if (out_p.has_parent_path()) {
+            std::filesystem::create_directories(out_p.parent_path());
+        }
+        std::ofstream ofs(out_p);
+        if (!ofs) {
+            std::cerr << "Error: failed to write --eval-out file: " << opts.eval_out_path << "\n";
+            return 1;
+        }
+        ofs << report.dump(2) << "\n";
+        std::cout << "Saved eval report JSON: " << opts.eval_out_path << "\n";
     }
     return 0;
 }
@@ -587,11 +1206,54 @@ void handle_serve_signal(int /*sig*/) {
     g_serve_stop_requested.store(true, std::memory_order_release);
 }
 
+bool parse_backend_pref_strict(const std::string& name, OnnxBackendPref& out) {
+    if (name == "auto" || name == "AUTO") { out = OnnxBackendPref::Auto; return true; }
+    if (name == "cuda" || name == "CUDA") { out = OnnxBackendPref::Cuda; return true; }
+    if (name == "dml" || name == "directml" || name == "DirectML") { out = OnnxBackendPref::DirectML; return true; }
+    if (name == "cpu" || name == "CPU") { out = OnnxBackendPref::Cpu; return true; }
+    return false;
+}
+
 OnnxBackendPref parse_backend_pref(const std::string& name) {
-    if (name == "cuda" || name == "CUDA") return OnnxBackendPref::Cuda;
-    if (name == "dml" || name == "directml" || name == "DirectML") return OnnxBackendPref::DirectML;
-    if (name == "cpu" || name == "CPU") return OnnxBackendPref::Cpu;
+    OnnxBackendPref out = OnnxBackendPref::Auto;
+    (void)parse_backend_pref_strict(name, out);
+    return out;
+}
+
+bool is_int8_model_path(const std::string& path) {
+    return path.find("int8") != std::string::npos || path.find("INT8") != std::string::npos;
+}
+
+OnnxBackendPref resolve_eval_backend_pref(
+    const std::string& explicit_arm_backend,
+    const std::string& global_backend,
+    const std::string& model_path) {
+    if (!explicit_arm_backend.empty() && explicit_arm_backend != "auto") {
+        return parse_backend_pref(explicit_arm_backend);
+    }
+    if (is_int8_model_path(model_path)) {
+        return OnnxBackendPref::Cpu;
+    }
+    if (!global_backend.empty() && global_backend != "auto") {
+        return parse_backend_pref(global_backend);
+    }
     return OnnxBackendPref::Auto;
+}
+
+std::shared_ptr<const IUafEvaluator> make_compare_eval(
+    const std::string& path,
+    OnnxBackendPref pref) {
+    if (path.empty()) return nullptr;
+    auto raw = std::make_shared<OnnxUafEvaluator>(path, pref, 1);
+    if (!raw->is_ready()) {
+        std::cerr << "Error: ONNX model '" << path << "' failed to load (" << raw->status_message() << ")\n";
+        return nullptr;
+    }
+    const std::string_view bname = raw->backend_name();
+    if (bname.find("CPU") != std::string_view::npos) {
+        return raw;
+    }
+    return std::make_shared<AsyncBatchedUafEvaluator>(std::move(raw), BatchedEvalConfig{256, 300});
 }
 
 std::shared_ptr<const AsyncBatchedUafEvaluator> make_batched_onnx_eval(
@@ -912,9 +1574,13 @@ int main(int argc, char** argv) {
     bool do_trace = false;
     bool json_output = false;
     bool skip_baselines = false;
+    bool games_specified = false;
     int games = 10000;
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    int threads_per_game = 1;
     int sims = 512;
+    int time_budget_ms = 0;
+    int leaf_batch = 8;
     int concurrent_games = 0;
     int eval_batch_size = 0;
     double c_puct = 2.5;
@@ -927,13 +1593,21 @@ int main(int argc, char** argv) {
     std::string data_dir = "data";
     std::string scenario = "ura";
     std::string backend_arg = "auto";
+    std::string baseline_backend_arg = "auto";
+    std::string fp32_backend_arg = "auto";
+    std::string high_backend_arg = "auto";
+    std::string balanced_backend_arg = "auto";
     std::string mode_arg = "rating";
     std::string host = "127.0.0.1";
     int port = 18765;
     std::string profile = "auto";
     std::string calibrate_path;
     std::string selfplay_out = ".gemini/selfplay_data";
+    std::string eval_manifest_path;
+    std::string eval_out_path;
     std::string model_path;
+    std::string baseline_model_path;
+    std::string model_fp32_path;
     std::string model_high_path;
     std::string model_balanced_path;
 
@@ -955,12 +1629,19 @@ int main(int argc, char** argv) {
             do_calibrate = true;
             calibrate_path = argv[++i];
         }
-        else if (arg == "--games" && i + 1 < argc) games = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--games" && i + 1 < argc) { games = std::max(1, std::atoi(argv[++i])); games_specified = true; }
         else if (arg == "--threads" && i + 1 < argc) threads = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--threads-per-game" && i + 1 < argc) threads_per_game = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--sims" && i + 1 < argc) sims = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--time-budget-ms" && i + 1 < argc) time_budget_ms = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--leaf-batch" && i + 1 < argc) leaf_batch = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--concurrent-games" && i + 1 < argc) concurrent_games = std::max(0, std::atoi(argv[++i]));
         else if (arg == "--eval-batch-size" && i + 1 < argc) eval_batch_size = std::max(0, std::atoi(argv[++i]));
         else if (arg == "--backend" && i + 1 < argc) backend_arg = argv[++i];
+        else if (arg == "--baseline-backend" && i + 1 < argc) baseline_backend_arg = argv[++i];
+        else if (arg == "--fp32-backend" && i + 1 < argc) fp32_backend_arg = argv[++i];
+        else if (arg == "--high-backend" && i + 1 < argc) high_backend_arg = argv[++i];
+        else if (arg == "--balanced-backend" && i + 1 < argc) balanced_backend_arg = argv[++i];
         else if (arg == "--mode" && i + 1 < argc) mode_arg = argv[++i];
         else if (arg == "--c-puct" && i + 1 < argc) c_puct = std::max(0.05, std::atof(argv[++i]));
         else if (arg == "--fpu-reduction" && i + 1 < argc) fpu_reduction = std::max(0.0, std::atof(argv[++i]));
@@ -971,7 +1652,11 @@ int main(int argc, char** argv) {
         else if (arg == "--skip-baselines") skip_baselines = true;
         else if (arg == "--seed" && i + 1 < argc) seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (arg == "--out" && i + 1 < argc) selfplay_out = argv[++i];
+        else if (arg == "--eval-manifest" && i + 1 < argc) eval_manifest_path = argv[++i];
+        else if (arg == "--eval-out" && i + 1 < argc) eval_out_path = argv[++i];
         else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (arg == "--baseline-model" && i + 1 < argc) baseline_model_path = argv[++i];
+        else if (arg == "--model-fp32" && i + 1 < argc) model_fp32_path = argv[++i];
         else if (arg == "--model-high" && i + 1 < argc) model_high_path = argv[++i];
         else if (arg == "--model-balanced" && i + 1 < argc) model_balanced_path = argv[++i];
         else if (arg == "--data" && i + 1 < argc) data_dir = argv[++i];
@@ -988,6 +1673,21 @@ int main(int argc, char** argv) {
     PerformanceProfile parsed_profile = PerformanceProfile::Auto;
     if (!parse_performance_profile(profile, parsed_profile)) {
         std::cerr << "Invalid --profile: " << profile << " (expected auto|high|balanced)\n";
+        return 1;
+    }
+    auto check_backend_flag = [](const char* flag, const std::string& val) -> bool {
+        OnnxBackendPref tmp = OnnxBackendPref::Auto;
+        if (!parse_backend_pref_strict(val, tmp)) {
+            std::cerr << "Invalid " << flag << ": " << val << " (expected auto|cuda|dml|directml|cpu)\n";
+            return false;
+        }
+        return true;
+    };
+    if (!check_backend_flag("--backend", backend_arg) ||
+        !check_backend_flag("--baseline-backend", baseline_backend_arg) ||
+        !check_backend_flag("--fp32-backend", fp32_backend_arg) ||
+        !check_backend_flag("--high-backend", high_backend_arg) ||
+        !check_backend_flag("--balanced-backend", balanced_backend_arg)) {
         return 1;
     }
 
@@ -1010,20 +1710,72 @@ int main(int argc, char** argv) {
     }
     const uint8_t root_select_by_visits = (root_select_arg == "visits" || root_select_arg == "visit") ? 1u : 0u;
     if (do_compare) {
-        const int cmp_games = games;
-        const OnnxBackendPref high_pref = parse_backend_pref(backend_arg);
-        auto cmp_high = make_batched_onnx_eval(model_high_path, high_pref, 1, 256, 300);
-        std::shared_ptr<OnnxUafEvaluator> cmp_bal;
-        if (!model_balanced_path.empty()) {
-            cmp_bal = std::make_shared<OnnxUafEvaluator>(model_balanced_path, OnnxBackendPref::Cpu, 1);
-            if (!cmp_bal->is_ready()) {
-                std::cerr << "Warning: ONNX model '" << model_balanced_path << "' not active ("
-                          << cmp_bal->status_message() << ")\n";
-                cmp_bal.reset();
+        if (time_budget_ms > 0 && sims == 0) {
+            std::cerr << "Error: --time-budget-ms > 0 requires --sims > 0\n";
+            return 1;
+        }
+        CompareOptions cmp_opts;
+        cmp_opts.games = games;
+        cmp_opts.games_specified = games_specified;
+        cmp_opts.sims = (time_budget_ms > 0) ? sims : std::max(16, sims);
+        cmp_opts.time_budget_ms = time_budget_ms;
+        cmp_opts.threads = threads;
+        cmp_opts.threads_per_game = threads_per_game;
+        cmp_opts.max_depth = (max_depth_override >= 1) ? max_depth_override : 6;
+        cmp_opts.leaf_batch = leaf_batch;
+        cmp_opts.c_puct = c_puct;
+        cmp_opts.fpu_reduction = fpu_reduction;
+        cmp_opts.pw_c = pw_c;
+        cmp_opts.pw_alpha = pw_alpha;
+        cmp_opts.root_select_by_visits = root_select_by_visits;
+        cmp_opts.skip_baselines = skip_baselines;
+        cmp_opts.scenario = scenario;
+        cmp_opts.eval_manifest_path = eval_manifest_path;
+        cmp_opts.eval_out_path = eval_out_path;
+
+        std::vector<EvalCase> manifest_a;
+        std::vector<EvalCase> manifest_b;
+        if (!eval_manifest_path.empty()) {
+            std::string merr;
+            if (!load_eval_manifest(eval_manifest_path, db, manifest_a, manifest_b, &merr)) {
+                std::cerr << "Eval manifest error: " << merr << "\n";
+                return 1;
             }
         }
-        if (scenario == "ura" || scenario == "all") rc |= cmd_compare_scenario<UraScenario>("URA", db, cmp_games, std::max(16, sims), threads, nullptr, nullptr, c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
-        if (scenario == "uaf" || scenario == "all") rc |= cmd_compare_scenario<UafScenario>("UAF", db, cmp_games, std::max(16, sims), threads, cmp_high.get(), cmp_bal.get(), c_puct, root_select_by_visits, skip_baselines, fpu_reduction, pw_c, pw_alpha, max_depth_override);
+
+        if (scenario == "ura" || scenario == "all") {
+            CompareOptions ura_opts = cmp_opts;
+            ura_opts.scenario = "ura";
+            if (scenario == "all" && !ura_opts.eval_out_path.empty()) {
+                ura_opts.eval_out_path.clear();
+            }
+            rc |= cmd_compare_scenario<UraScenario>("URA", db, ura_opts, {}, manifest_a, manifest_b);
+        }
+        if (scenario == "uaf" || scenario == "all") {
+            std::vector<std::shared_ptr<const IUafEvaluator>> owned_evals;
+            std::vector<EvalArmSpec> arms;
+            auto add_arm = [&](const std::string& name,
+                               const std::string& display_label,
+                               const std::string& mpath,
+                               const std::string& arm_backend) -> bool {
+                if (mpath.empty()) return true;
+                const OnnxBackendPref pref = resolve_eval_backend_pref(arm_backend, backend_arg, mpath);
+                auto ev = make_compare_eval(mpath, pref);
+                if (!ev) return false;
+                arms.push_back({name, display_label, mpath, ev.get()});
+                owned_evals.push_back(std::move(ev));
+                return true;
+            };
+            if (!add_arm("baseline", "Baseline", baseline_model_path, baseline_backend_arg) ||
+                !add_arm("fp32", "NN-FP32", model_fp32_path, fp32_backend_arg) ||
+                !add_arm("high", "NN-High", model_high_path, high_backend_arg) ||
+                !add_arm("balanced", "NN-Bal", model_balanced_path, balanced_backend_arg)) {
+                return 1;
+            }
+            CompareOptions uaf_opts = cmp_opts;
+            uaf_opts.scenario = "uaf";
+            rc |= cmd_compare_scenario<UafScenario>("UAF", db, uaf_opts, arms, manifest_a, manifest_b);
+        }
     }
     if (do_infer) rc |= cmd_infer_sample(db, scenario);
     if (do_calibrate) rc |= cmd_calibrate(db, calibrate_path, json_output);

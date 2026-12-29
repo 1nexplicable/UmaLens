@@ -4028,6 +4028,289 @@ UMA_TEST(V014SyntheticOodBoundaryRegression) {
     }
 }
 
+// 49. V020M0UafLevelGainYear1FlipAndDeficit
+UMA_TEST(V020M0UafLevelGainYear1FlipAndDeficit) {
+    const auto& db = get_db();
+    const GoalConfig goal;
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    auto make_board = [&](int turn, int color, int spd_lv, int sta_lv, bool all_bonded, bool yellow_activated) {
+        BaseState s;
+        UafExtraState e;
+        Rng rng(20264901ULL);
+        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+        s.turn = static_cast<int8_t>(turn);
+        s.energy = 85;
+        s.max_energy = 100;
+        s.mood = 3;
+        s.growth_rates = {0, 0, 0, 0, 0};
+        s.mandatory_race_mask = {0, 0};
+        s.is_mandatory_race_turn = false;
+        for (auto& row : s.distribution) row.fill(-1);
+        for (int i = 0; i < 6; ++i) {
+            // Put unbonded cards in slots 0..2 (guaranteed PERSON_SUPPORT_CARD; slot 5 is Ryoka SSR).
+            s.persons[i].bond = static_cast<int8_t>((all_bonded || i >= 3) ? 85 : 30);
+        }
+        e.consultations_left = 0;
+        e.heat_buff_charges = {0, 0, 0};
+        e.heat_buff_activated = {
+            static_cast<int8_t>(yellow_activated ? 1 : 0),
+            static_cast<int8_t>(yellow_activated ? 1 : 0),
+            static_cast<int8_t>(yellow_activated ? 1 : 0)
+        };
+        e.last_turn_not_train = false;
+        const int8_t c0 = static_cast<int8_t>(color);
+        const int8_t o1 = static_cast<int8_t>((color + 1) % 3);
+        const int8_t o2 = static_cast<int8_t>((color + 2) % 3);
+        e.turn_colors = {c0, o1, o2, o1, o2};
+        for (int c = 0; c < 3; ++c) e.sport_levels[c].fill(1);
+        e.sport_levels[color] = {
+            static_cast<int8_t>(spd_lv),
+            static_cast<int8_t>(sta_lv),
+            10, 10, 10
+        };
+        UafScenario::calculate_training(s, e, db);
+        return std::pair<BaseState, UafExtraState>{s, e};
+    };
+
+    auto marginal_lv_weight = [&](int turn, int color, bool all_bonded, bool yellow_activated) {
+        const int max_lv = db.uaf.max_sport_level;
+        auto [s_lo, e_lo] = make_board(turn, color, max_lv - 4, 15, all_bonded, yellow_activated);
+        auto [s_hi, e_hi] = make_board(turn, color, max_lv - 1, 15, all_bonded, yellow_activated);
+        EXPECT_EQ(s_lo.train_value[STAT_SPD], s_hi.train_value[STAT_SPD]);
+        EXPECT_EQ(s_lo.train_energy[STAT_SPD], s_hi.train_energy[STAT_SPD]);
+        EXPECT_EQ(e_lo.train_level_gain[STAT_SPD], e_hi.train_level_gain[STAT_SPD]);
+        const int step = std::max(1, db.uaf.heat_buff_level_step);
+        const int d = e_lo.train_level_gain[STAT_SPD];
+        EXPECT_EQ(e_lo.color_level_total[color] / step, (e_lo.color_level_total[color] + d) / step);
+        EXPECT_EQ(e_hi.color_level_total[color] / step, (e_hi.color_level_total[color] + std::min(1, d)) / step);
+        const int d_lo = std::min(4, d);
+        const int d_hi = std::min(1, d);
+        EXPECT_GT(d_lo, d_hi);
+        const double sc_lo = HeuristicPolicy<UafScenario>::score_action(
+            s_lo, e_lo, Action{ACT_TRAIN_SPD, 0}, goal, db);
+        const double sc_hi = HeuristicPolicy<UafScenario>::score_action(
+            s_hi, e_hi, Action{ACT_TRAIN_SPD, 0}, goal, db);
+        return (sc_lo - sc_hi) / static_cast<double>(d_lo - d_hi);
+    };
+
+    // 1) Year 1 (turn < 24): Yellow = 6.0, Red = 4.0, Blue = 6.0
+    EXPECT_NEAR(marginal_lv_weight(10, UAF_YELLOW, true, true), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(10, UAF_RED, true, true), 4.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(10, UAF_BLUE, true, true), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(23, UAF_YELLOW, true, true), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(23, UAF_RED, true, true), 4.0, 1e-6);
+
+    // 2) Year 2+ (turn >= 24): restore exact existing weights (Yellow = 4.0, Red/Blue = 6.0),
+    //    plus Yellow = 6.0 when yellow_activated == 0 && unbonded >= 3
+    EXPECT_NEAR(marginal_lv_weight(24, UAF_YELLOW, true, true), 4.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(24, UAF_RED, true, true), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(24, UAF_BLUE, true, true), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(24, UAF_YELLOW, false, false), 6.0, 1e-6);
+    EXPECT_NEAR(marginal_lv_weight(24, UAF_YELLOW, false, true), 4.0, 1e-6);
+
+    // 3) Year-1 Heat trigger bonus with 3 unbonded cards at turn 23:
+    //    Yellow trigger must not be penalized below Red trigger; at turn 24 exact existing formula returns.
+    auto heat_trigger_bonus = [&](int turn, int color, bool all_bonded) {
+        const int step = std::max(1, db.uaf.heat_buff_level_step);
+        auto [s_t, e_t] = make_board(turn, color, 55, 14, all_bonded, false);
+        const int d = e_t.train_level_gain[STAT_SPD];
+        EXPECT_GE(d, 2);
+        const int sta_trig = 14 + (step - 1 - (e_t.color_level_total[color] % step));
+        const int sta_notrig = sta_trig - (d + 1);
+        EXPECT_GE(sta_notrig, 1);
+        auto [s_trig, e_trig] = make_board(turn, color, 55, sta_trig, all_bonded, false);
+        auto [s_no, e_no] = make_board(turn, color, 55, sta_notrig, all_bonded, false);
+        EXPECT_EQ(s_trig.train_value[STAT_SPD], s_no.train_value[STAT_SPD]);
+        EXPECT_EQ(s_trig.train_energy[STAT_SPD], s_no.train_energy[STAT_SPD]);
+        EXPECT_EQ(e_trig.train_level_gain[STAT_SPD], e_no.train_level_gain[STAT_SPD]);
+        EXPECT_GT((e_trig.color_level_total[color] + d) / step, e_trig.color_level_total[color] / step);
+        EXPECT_EQ((e_no.color_level_total[color] + d) / step, e_no.color_level_total[color] / step);
+        const double sc_trig = HeuristicPolicy<UafScenario>::score_action(
+            s_trig, e_trig, Action{ACT_TRAIN_SPD, 0}, goal, db);
+        const double sc_no = HeuristicPolicy<UafScenario>::score_action(
+            s_no, e_no, Action{ACT_TRAIN_SPD, 0}, goal, db);
+        return sc_trig - sc_no;
+    };
+
+    const double y_trig_t23 = heat_trigger_bonus(23, UAF_YELLOW, false);
+    const double r_trig_t23 = heat_trigger_bonus(23, UAF_RED, false);
+    EXPECT_GE(y_trig_t23, r_trig_t23 - 1e-6);
+
+    const double y_trig_t24 = heat_trigger_bonus(24, UAF_YELLOW, false);
+    const double r_trig_t24 = heat_trigger_bonus(24, UAF_RED, false);
+    EXPECT_LT(y_trig_t24, r_trig_t24 - 1.0);
+
+    // 4) Year-1 competition deficit penalty (lv < target_lv = 10) remains protected even for Red (base_lv_w = 4.0)
+    auto [s_def7, e_def7] = make_board(23, UAF_RED, 7, 15, true, true);
+    auto [s_def9, e_def9] = make_board(23, UAF_RED, 9, 15, true, true);
+    EXPECT_EQ(s_def7.train_value[STAT_SPD], s_def9.train_value[STAT_SPD]);
+    EXPECT_EQ(s_def7.train_energy[STAT_SPD], s_def9.train_energy[STAT_SPD]);
+    EXPECT_EQ(e_def7.train_level_gain[STAT_SPD], e_def9.train_level_gain[STAT_SPD]);
+    const int d_def = e_def7.train_level_gain[STAT_SPD];
+    EXPECT_GE(7 + d_def, 10);
+    const double sc_def7 = HeuristicPolicy<UafScenario>::score_action(
+        s_def7, e_def7, Action{ACT_TRAIN_SPD, 0}, goal, db);
+    const double sc_def9 = HeuristicPolicy<UafScenario>::score_action(
+        s_def9, e_def9, Action{ACT_TRAIN_SPD, 0}, goal, db);
+    // At turn 23, rem_turn = 0 => f1 = 1.0, kTargetFactor = 100.0.
+    // Crossing Lv10 from Lv7 removes strictly more deficit penalty than starting at Lv9.
+    auto t1_pen = [](int lv) -> double {
+        return (lv < 10) ? (-100.0 * (static_cast<double>(10 - lv) + 8.0)) : 0.0;
+    };
+    const double expected_def_diff =
+        (t1_pen(7 + d_def) - t1_pen(7)) - (t1_pen(9 + d_def) - t1_pen(9));
+    EXPECT_GT(expected_def_diff, 150.0);
+    EXPECT_NEAR(sc_def7 - sc_def9, expected_def_diff, 1e-6);
+}
+
+// 50. V020M0OptionalRaceBiasAffectsRootSearch
+UMA_TEST(V020M0OptionalRaceBiasAffectsRootSearch) {
+    using UafMcts = StochasticMcts<UafScenario>;
+    static_assert(std::is_trivially_copyable_v<BaseState>);
+    static_assert(std::is_trivially_copyable_v<UafExtraState>);
+    static_assert(std::is_trivially_copyable_v<SearchConfig>);
+    static_assert(std::is_trivially_copyable_v<GoalConfig>);
+
+    const auto& db = get_db();
+    const std::array<int, 6> deck = {30161, 30186, 30183, 30187, 30172, 30188};
+    const std::array<int, 6> lbs = {4, 4, 4, 4, 4, 4};
+
+    BaseState s;
+    UafExtraState e;
+    Rng rng(20265001ULL);
+    EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+    s.turn = 20;
+    s.energy = 80;
+    s.mandatory_race_mask = {0, 0};
+    s.is_mandatory_race_turn = false;
+    e.consultations_left = 0;
+    UafScenario::calculate_training(s, e, db);
+
+    UafScenario::ActionList legal;
+    UafScenario::legal_actions(s, e, db, legal);
+    Action race_act{};
+    bool has_race = false;
+    for (std::size_t i = 0; i < legal.size(); ++i) {
+        if (legal[i].kind == ACT_RACE) {
+            race_act = legal[i];
+            has_race = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(has_race);
+
+    auto sum_race_visits = [](const SearchResult& sr) {
+        int total = 0;
+        for (const auto& c : sr.candidates) {
+            if (c.action.kind == ACT_RACE) total += c.visits;
+        }
+        return total;
+    };
+
+    const GoalConfig base_goal;
+    const double denorm_mu = uaf_denormalize_score(0.2f, base_goal);
+
+    for (int leaf_batch : {4, 1}) {
+        SearchConfig cfg;
+        cfg.time_budget_ms = 0;
+        cfg.max_simulations = 128;
+        cfg.max_depth = 1;
+        cfg.num_threads = 1;
+        cfg.nn_leaf_batch_size = leaf_batch;
+        cfg.root_select_by_visits = 1;
+        cfg.risk_lambda = 0.0;
+        cfg.seed = 20265002ULL;
+
+        ConfigurableMockEvaluator uniform_eval;
+        uniform_eval.preferred_policy_idx = -1;
+        uniform_eval.value_mu = 0.2f;
+        uniform_eval.value_sigma = 0.1f;
+
+        // 1) bias == 0.0 must be deterministic and leave raw scores untouched
+        GoalConfig g0 = base_goal;
+        g0.optional_race_bias = 0.0;
+        const SearchResult sr0_a = UafMcts::search_with_nn(s, e, g0, cfg, db, &uniform_eval);
+        const SearchResult sr0_b = UafMcts::search_with_nn(s, e, g0, cfg, db, &uniform_eval);
+        EXPECT_EQ(sr0_a.best_action, sr0_b.best_action);
+        EXPECT_EQ(sr0_a.candidates.size(), sr0_b.candidates.size());
+        for (std::size_t i = 0; i < sr0_a.candidates.size(); ++i) {
+            EXPECT_EQ(sr0_a.candidates[i].action, sr0_b.candidates[i].action);
+            EXPECT_EQ(sr0_a.candidates[i].visits, sr0_b.candidates[i].visits);
+            EXPECT_NEAR(sr0_a.candidates[i].score_mean, sr0_b.candidates[i].score_mean, 1e-12);
+            if (sr0_a.candidates[i].visits > 0) {
+                EXPECT_NEAR(sr0_a.candidates[i].score_mean, denorm_mu, 1e-6);
+            }
+        }
+
+        // 2) Realistic UI bias range (-200 / 0 / +100) shifts root visit allocation & action selection
+        GoalConfig g_neg = base_goal;
+        g_neg.optional_race_bias = -200.0;
+        GoalConfig g_pos = base_goal;
+        g_pos.optional_race_bias = 100.0;
+        const SearchResult sr_neg = UafMcts::search_with_nn(s, e, g_neg, cfg, db, &uniform_eval);
+        const SearchResult sr_pos = UafMcts::search_with_nn(s, e, g_pos, cfg, db, &uniform_eval);
+
+        const int v_neg = sum_race_visits(sr_neg);
+        const int v_zero = sum_race_visits(sr0_a);
+        const int v_pos = sum_race_visits(sr_pos);
+        EXPECT_LT(v_neg, v_zero);
+        EXPECT_LT(v_zero, v_pos);
+        EXPECT_EQ(sr_pos.best_action.kind, ACT_RACE);
+        EXPECT_TRUE(sr_neg.best_action.kind != ACT_RACE);
+
+        // Verify exact bias applied once (no double counting) to ACT_RACE score_mean & risk_adjusted_score
+        for (const auto& c : sr_pos.candidates) {
+            if (c.visits <= 0) continue;
+            const double expected = (c.action.kind == ACT_RACE) ? (denorm_mu + 100.0) : denorm_mu;
+            EXPECT_NEAR(c.score_mean, expected, 1e-6);
+            EXPECT_NEAR(c.risk_adjusted_score, expected, 1e-6);
+        }
+        for (const auto& c : sr_neg.candidates) {
+            if (c.visits <= 0) continue;
+            const double expected = (c.action.kind == ACT_RACE) ? (denorm_mu - 200.0) : denorm_mu;
+            EXPECT_NEAR(c.score_mean, expected, 1e-6);
+            EXPECT_NEAR(c.risk_adjusted_score, expected, 1e-6);
+        }
+
+        // 3) Strong bias overrides opposing NN policy prior under root_select_by_visits = 1 && risk_lambda == 0
+        ConfigurableMockEvaluator rest_prior_eval;
+        rest_prior_eval.preferred_policy_idx = uaf_action_to_policy_index(Action{ACT_REST, 0});
+        rest_prior_eval.value_mu = 0.2f;
+        rest_prior_eval.value_sigma = 0.1f;
+        GoalConfig g_big_pos = base_goal;
+        g_big_pos.optional_race_bias = 5000.0;
+        const SearchResult sr_big_pos = UafMcts::search_with_nn(s, e, g_big_pos, cfg, db, &rest_prior_eval);
+        EXPECT_EQ(sr_big_pos.best_action.kind, ACT_RACE);
+
+        ConfigurableMockEvaluator race_prior_eval;
+        race_prior_eval.preferred_policy_idx = uaf_action_to_policy_index(race_act);
+        race_prior_eval.value_mu = 0.2f;
+        race_prior_eval.value_sigma = 0.1f;
+        GoalConfig g_big_neg = base_goal;
+        g_big_neg.optional_race_bias = -5000.0;
+        const SearchResult sr_big_neg = UafMcts::search_with_nn(s, e, g_big_neg, cfg, db, &race_prior_eval);
+        EXPECT_TRUE(sr_big_neg.best_action.kind != ACT_RACE);
+        for (const auto& c : sr_big_neg.candidates) {
+            if (c.action.kind == ACT_RACE && c.visits == 0) {
+                EXPECT_NEAR(c.score_mean, 0.0, 1e-12);
+                EXPECT_NEAR(c.risk_adjusted_score, 0.0, 1e-12);
+            }
+        }
+        // Also explicitly verify the unvisited-0 invariant for any zero-visit ACT_RACE candidate.
+        for (const auto& c : sr_big_pos.candidates) {
+            if (c.action.kind == ACT_RACE && c.visits == 0) {
+                EXPECT_NEAR(c.score_mean, 0.0, 1e-12);
+                EXPECT_NEAR(c.risk_adjusted_score, 0.0, 1e-12);
+            } else if (c.action.kind == ACT_RACE) {
+                EXPECT_NEAR(c.score_mean, denorm_mu + 5000.0, 1e-6);
+                EXPECT_NEAR(c.risk_adjusted_score, denorm_mu + 5000.0, 1e-6);
+            }
+        }
+    }
+}
+
 int main() {
     return uma::test::run_all();
 }

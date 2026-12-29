@@ -486,9 +486,16 @@ double uaf_level_gain_value(
 
     int target_lv = std::clamp(10 * (s.turn / 12), 10, 50);
     const int target_lv2 = target_lv + 10;
-    double base_lv_w = (color == UAF_YELLOW) ? 4.0 : 6.0;
-    if (color == UAF_YELLOW && extra.heat_buff_activated[UAF_YELLOW] == 0 && unbonded >= 3) {
-        base_lv_w = 6.0;
+    double base_lv_w = 6.0;
+    if (s.turn < 24) {
+        // Year 1: flip Yellow/Red base level weight to prioritize Yellow for early Heat/bond acceleration
+        // while keeping competition deficit penalties below intact.
+        base_lv_w = (color == UAF_RED) ? 4.0 : 6.0;
+    } else {
+        base_lv_w = (color == UAF_YELLOW) ? 4.0 : 6.0;
+        if (color == UAF_YELLOW && extra.heat_buff_activated[UAF_YELLOW] == 0 && unbonded >= 3) {
+            base_lv_w = 6.0;
+        }
     }
     constexpr double kTargetFactor = 100.0;
 
@@ -528,6 +535,10 @@ double uaf_level_gain_value(
             trig_val = 65.0 + 135.0 * progress;
         } else {
             trig_val = 45.0 + 125.0 * bond_need * remaining_ratio;
+            if (s.turn < 24 && unbonded > 0) {
+                const double red_trig_val = 65.0 + 135.0 * progress;
+                trig_val = std::max(trig_val, red_trig_val);
+            }
         }
         if (uaf_is_pre_burst_turn(s.turn) && (color == UAF_RED || color == UAF_BLUE)) {
             trig_val += 55.0;
