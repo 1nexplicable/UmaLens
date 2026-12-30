@@ -922,8 +922,8 @@ class StateTracker:
         s = self.state
         scfg = {
             "performance_profile": "auto",
-            "time_budget_ms": 250,
-            "max_simulations": 2048,
+            "time_budget_ms": 600,
+            "max_simulations": 3072,
             "risk_lambda": 0.0,
         }
         if search_config:

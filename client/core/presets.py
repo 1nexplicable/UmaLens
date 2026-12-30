@@ -102,6 +102,8 @@ class GoalTemplate:
             "weights_below_target": list(self.weights_below_target),
             "weights_above_target": list(self.weights_above_target),
             "skill_pt_weight": float(self.skill_pt_weight),
+            "allow_optional_race": True,
+            "optional_race_bias": 10.0,
         }
         if skill_values:
             out["skill_values"] = dict(skill_values)

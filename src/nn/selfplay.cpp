@@ -835,20 +835,51 @@ void run_interleaved_selfplay_worker(
 
     const int eval_tokens = eval->num_tokens();
     const int eval_stride = eval->eval_stride();
-    std::vector<float> shared_tokens;
-    shared_tokens.reserve(static_cast<std::size_t>(n_slots) * static_cast<std::size_t>(leaf_batch) * static_cast<std::size_t>(kUafInputFloats));
-    std::vector<float> packed_tokens;
-    std::vector<UafEvalOutput> shared_out;
-    shared_out.reserve(static_cast<std::size_t>(n_slots) * static_cast<std::size_t>(leaf_batch));
+    const auto* async_eval = dynamic_cast<const AsyncBatchedUafEvaluator*>(eval);
+    const int num_groups = (async_eval != nullptr && n_slots >= 2) ? 2 : 1;
 
-    while (!acc.io_failed.load(std::memory_order_acquire)) {
-        bool any_active = false;
-        shared_tokens.clear();
+    struct GroupBuf {
+        int begin = 0;
+        int end = 0;
         int global_slot = 0;
+        bool any_active = false;
+        bool in_flight = false;
+        bool nn_ok = false;
+        std::vector<float> shared_tokens;
+        std::vector<float> packed_tokens;
+        std::vector<UafEvalOutput> shared_out;
+        AsyncEvalTicket ticket{};
+    };
 
-        for (auto& sl : slots) {
+    std::array<GroupBuf, 2> groups{};
+    if (num_groups == 2) {
+        const int half = n_slots / 2;
+        groups[0].begin = 0;
+        groups[0].end = half;
+        groups[1].begin = half;
+        groups[1].end = n_slots;
+    } else {
+        groups[0].begin = 0;
+        groups[0].end = n_slots;
+    }
+    for (int g = 0; g < num_groups; ++g) {
+        const std::size_t g_slots = static_cast<std::size_t>(groups[g].end - groups[g].begin);
+        groups[g].shared_tokens.reserve(
+            g_slots * static_cast<std::size_t>(leaf_batch) * static_cast<std::size_t>(kUafInputFloats));
+        groups[g].shared_out.reserve(g_slots * static_cast<std::size_t>(leaf_batch));
+    }
+
+    auto collect_and_submit = [&](GroupBuf& grp) -> bool {
+        grp.any_active = false;
+        grp.shared_tokens.clear();
+        grp.global_slot = 0;
+        grp.in_flight = false;
+        grp.nn_ok = false;
+
+        for (int idx = grp.begin; idx < grp.end; ++idx) {
+            GameSlot& sl = slots[static_cast<std::size_t>(idx)];
             if (!sl.active) continue;
-            any_active = true;
+            grp.any_active = true;
             if (!sl.root_ready) {
                 sl.scfg = SearchConfig{};
                 sl.scfg.time_budget_ms = 0;
@@ -862,8 +893,8 @@ void run_interleaved_selfplay_worker(
 
                 std::array<float, kUafInputFloats> tok{};
                 if (uaf_encode_tokens(sl.s, sl.extra, sl.meta.goal, db, tok)) {
-                    sl.root_batch_slot = global_slot++;
-                    shared_tokens.insert(shared_tokens.end(), tok.begin(), tok.end());
+                    sl.root_batch_slot = grp.global_slot++;
+                    grp.shared_tokens.insert(grp.shared_tokens.end(), tok.begin(), tok.end());
                 } else {
                     sl.root_batch_slot = -1;
                 }
@@ -872,36 +903,57 @@ void run_interleaved_selfplay_worker(
                 // Pass eval (not nullptr) so uncached child nodes never silently degrade to heuristic priors.
                 sl.wctx.collect_root_batch_nn(
                     bk, sl.s, sl.extra, sl.meta.goal, sl.scfg, db, 0,
-                    shared_tokens, global_slot, sl.pending_sims, eval);
+                    grp.shared_tokens, grp.global_slot, sl.pending_sims, eval);
             }
         }
-        if (!any_active) break;
+        if (!grp.any_active) return false;
 
-        bool nn_ok = false;
-        if (global_slot > 0) {
-            shared_out.resize(static_cast<std::size_t>(global_slot));
-            if (eval_tokens == kUafNumTokens && eval_stride == kUafInputFloats) {
-                nn_ok = eval->evaluate_batch(shared_tokens.data(), global_slot, shared_out.data());
+        if (grp.global_slot > 0) {
+            grp.shared_out.resize(static_cast<std::size_t>(grp.global_slot));
+            const float* submit_ptr = grp.shared_tokens.data();
+            if (eval_tokens != kUafNumTokens || eval_stride != kUafInputFloats) {
+                grp.packed_tokens.resize(
+                    static_cast<std::size_t>(grp.global_slot) * static_cast<std::size_t>(eval_stride));
+                pack_uaf_tokens_for_eval(
+                    grp.shared_tokens.data(), grp.global_slot, eval_tokens, grp.packed_tokens.data());
+                submit_ptr = grp.packed_tokens.data();
+            }
+            if (async_eval != nullptr) {
+                grp.ticket.tokens = submit_ptr;
+                grp.ticket.count = grp.global_slot;
+                grp.ticket.out = grp.shared_out.data();
+                if (async_eval->submit_batch(grp.ticket)) {
+                    grp.in_flight = true;
+                } else {
+                    grp.nn_ok = false;
+                }
             } else {
-                packed_tokens.resize(static_cast<std::size_t>(global_slot) * static_cast<std::size_t>(eval_stride));
-                pack_uaf_tokens_for_eval(shared_tokens.data(), global_slot, eval_tokens, packed_tokens.data());
-                nn_ok = eval->evaluate_batch(packed_tokens.data(), global_slot, shared_out.data());
-            }
-            if (!nn_ok) {
-                log_selfplay_diag(acc.nn_batch_failures, "interleaved evaluate_batch returned false; falling back to rollout");
+                grp.nn_ok = eval->evaluate_batch(submit_ptr, grp.global_slot, grp.shared_out.data());
             }
         }
+        return true;
+    };
 
-        for (auto& sl : slots) {
+    auto wait_and_finish = [&](GroupBuf& grp) {
+        if (grp.in_flight) {
+            grp.nn_ok = async_eval->wait_batch(grp.ticket);
+            grp.in_flight = false;
+        }
+        if (grp.global_slot > 0 && !grp.nn_ok) {
+            log_selfplay_diag(acc.nn_batch_failures, "interleaved evaluate_batch returned false; falling back to rollout");
+        }
+
+        for (int idx = grp.begin; idx < grp.end; ++idx) {
+            GameSlot& sl = slots[static_cast<std::size_t>(idx)];
             if (!sl.active) continue;
             if (!sl.root_ready) {
                 const bool has_root_nn =
-                    nn_ok && sl.root_batch_slot >= 0 && sl.root_batch_slot < global_slot;
+                    grp.nn_ok && sl.root_batch_slot >= 0 && sl.root_batch_slot < grp.global_slot;
                 if (!has_root_nn) {
                     log_selfplay_diag(acc.nn_root_fallbacks, "interleaved root NN missing; falling back to heuristic priors");
                 }
                 const auto* root_nn = has_root_nn
-                    ? &shared_out[static_cast<std::size_t>(sl.root_batch_slot)]
+                    ? &grp.shared_out[static_cast<std::size_t>(sl.root_batch_slot)]
                     : nullptr;
                 const std::array<float, kUafPolicySize>* root_logits =
                     root_nn ? &root_nn->policy_logits : nullptr;
@@ -932,7 +984,8 @@ void run_interleaved_selfplay_worker(
                     advance_until_decision(sl);
                 }
             } else {
-                sl.wctx.finish_root_batch_nn(sl.pending_sims, shared_out.data(), global_slot, nn_ok, sl.meta.goal, db);
+                sl.wctx.finish_root_batch_nn(
+                    sl.pending_sims, grp.shared_out.data(), grp.global_slot, grp.nn_ok, sl.meta.goal, db);
                 sl.wctx.sims_run += static_cast<int>(sl.pending_sims.size());
                 if (sl.wctx.sims_run >= cfg.sims_per_turn) {
                     const SearchResult sr = sl.wctx.finalize_result(sl.scfg, sl.meta.goal, true);
@@ -940,6 +993,43 @@ void run_interleaved_selfplay_worker(
                     advance_until_decision(sl);
                 }
             }
+        }
+    };
+
+    // Prime all Ping-Pong groups so GPU begins evaluating group 0 while CPU collects group 1.
+    for (int g = 0; g < num_groups; ++g) {
+        if (acc.io_failed.load(std::memory_order_acquire)) break;
+        (void)collect_and_submit(groups[g]);
+    }
+
+    int cur_g = 0;
+    while (!acc.io_failed.load(std::memory_order_acquire)) {
+        bool any_group_active = false;
+        for (int g = 0; g < num_groups; ++g) {
+            if (groups[g].any_active) {
+                any_group_active = true;
+                break;
+            }
+        }
+        if (!any_group_active) break;
+
+        GroupBuf& grp = groups[cur_g];
+        if (grp.any_active) {
+            wait_and_finish(grp);
+            if (!acc.io_failed.load(std::memory_order_acquire)) {
+                (void)collect_and_submit(grp);
+            } else {
+                grp.any_active = false;
+            }
+        }
+        cur_g = (cur_g + 1) % num_groups;
+    }
+
+    // Always drain any in-flight async ticket before stack-owned GroupBufs are destroyed.
+    for (int g = 0; g < num_groups; ++g) {
+        if (groups[g].in_flight && async_eval != nullptr) {
+            (void)async_eval->wait_batch(groups[g].ticket);
+            groups[g].in_flight = false;
         }
     }
 }

@@ -251,8 +251,8 @@ struct GoalConfig {
 };
 
 struct SearchConfig {
-    int time_budget_ms = 250;
-    int max_simulations = 4096;
+    int time_budget_ms = 600;
+    int max_simulations = 3072;
     int num_threads = 4;
     int max_depth = 6;
     int nn_leaf_batch_size = 8;

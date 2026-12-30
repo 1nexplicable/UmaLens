@@ -1233,6 +1233,9 @@ public:
             std::vector<float> batch_tokens;
             int total_nn = 0;
 
+            const bool use_after_event =
+                (ctx.event_phase == "pre_deal") && eval->supports_afterstate();
+
             for (std::size_t oi = 0; oi < ctx.options.size(); ++oi) {
                 const auto& opt = ctx.options[oi];
                 double total_prob = 0.0;
@@ -1258,9 +1261,12 @@ public:
                         Scenario::calculate_training(post_s, post_e, db);
                         const std::size_t off = batch_tokens.size();
                         batch_tokens.resize(off + static_cast<std::size_t>(kUafInputFloats));
-                        ScenarioNnTraits<Scenario>::encode_tokens(
-                            post_s, post_e, goal, db,
-                            std::span<float>(batch_tokens.data() + off, kUafInputFloats));
+                        if (!ScenarioNnTraits<Scenario>::encode_tokens(
+                                post_s, post_e, goal, db,
+                                std::span<float>(batch_tokens.data() + off, kUafInputFloats),
+                                use_after_event)) {
+                            return evaluate_event(base_state, base_extra, ctx, goal, cfg, db);
+                        }
                         item.batch_pos = total_nn++;
                     }
                     items.push_back(item);
@@ -1298,7 +1304,9 @@ public:
                         static std::atomic<uint64_t> ev_nf_counter{0};
                         detail::log_mcts_diag(
                             ev_nf_counter, "evaluate_event_with_nn",
-                            "non-finite value_mu/value_sigma, falling back to evaluate_event");
+                            use_after_event
+                                ? "non-finite afterstate value_mu/value_sigma, falling back to evaluate_event"
+                                : "non-finite value_mu/value_sigma, falling back to evaluate_event");
                         return evaluate_event(base_state, base_extra, ctx, goal, cfg, db);
                     }
                 }
@@ -1856,6 +1864,12 @@ public:
             eval_seeds[r] = master_rng.next_u64();
         }
 
+        constexpr bool kHasDistributeFromAfterstate = requires(
+            BaseState& rs, ExtraState& re, const GameDatabase& rdb, Rng& rrng) {
+            Scenario::distribute_from_afterstate(rs, re, rdb, rrng);
+        };
+        const bool redeal_pre_deal = kHasDistributeFromAfterstate && (ctx.event_phase == "pre_deal");
+
         for (const auto& opt : ctx.options) {
             double total_prob = 0.0;
             for (const auto& o : opt.outcomes) total_prob += std::max(0.0, o.prob);
@@ -1872,15 +1886,28 @@ public:
                 BaseState post_s = base_state;
                 ExtraState post_e = base_extra;
                 apply_event_outcome(post_s, outcome, db.constants, ctx.owner_id);
-                if (!Scenario::is_terminal(post_s, post_e)) {
+                if (!redeal_pre_deal && !Scenario::is_terminal(post_s, post_e)) {
                     Scenario::calculate_training(post_s, post_e, db);
                 }
+
+                auto run_single_rollout = [&](int r) -> double {
+                    Rng rr(eval_seeds[r]);
+                    if constexpr (kHasDistributeFromAfterstate) {
+                        if (redeal_pre_deal) {
+                            BaseState roll_s = post_s;
+                            ExtraState roll_e = post_e;
+                            Rng dist_rng = rr.split();
+                            Scenario::distribute_from_afterstate(roll_s, roll_e, db, dist_rng);
+                            return HeuristicPolicy<Scenario>::rollout_to_end(roll_s, roll_e, goal, db, rr).score;
+                        }
+                    }
+                    return HeuristicPolicy<Scenario>::rollout_to_end(post_s, post_e, goal, db, rr).score;
+                };
 
                 std::vector<double> scores(static_cast<std::size_t>(rollouts_per_option), 0.0);
                 if (eval_threads <= 1) {
                     for (int r = 0; r < rollouts_per_option; ++r) {
-                        Rng rr(eval_seeds[r]);
-                        scores[r] = HeuristicPolicy<Scenario>::rollout_to_end(post_s, post_e, goal, db, rr).score;
+                        scores[r] = run_single_rollout(r);
                     }
                 } else {
                     std::vector<std::thread> threads;
@@ -1890,8 +1917,7 @@ public:
                         const int r_end = (rollouts_per_option * (tid + 1)) / eval_threads;
                         threads.emplace_back([&, r_begin, r_end]() {
                             for (int r = r_begin; r < r_end; ++r) {
-                                Rng rr(eval_seeds[r]);
-                                scores[r] = HeuristicPolicy<Scenario>::rollout_to_end(post_s, post_e, goal, db, rr).score;
+                                scores[r] = run_single_rollout(r);
                             }
                         });
                     }

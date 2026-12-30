@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import glob
 import hashlib
@@ -153,24 +154,66 @@ def read_shard_header(file_path: str) -> ShardHeader:
     )
 
 
-def load_shard_numpy(file_path: str) -> Tuple[ShardHeader, np.ndarray]:
-    hdr = read_shard_header(file_path)
-    if hdr.version == 1:
+def _load_shard_with_optional_hash(file_path: str, compute_hash: bool) -> Tuple[ShardHeader, np.ndarray, str | None]:
+    with open(file_path, "rb") as f:
+        raw = f.read()
+    if len(raw) < HEADER_STRUCT.size:
+        raise ValueError(f"Truncated shard header in {file_path}: {len(raw)} bytes")
+    magic, version, num_tokens, token_dim, policy_size, num_records, record_bytes = HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != SHARD_MAGIC:
+        raise ValueError(f"Invalid shard magic in {file_path}: {magic!r}")
+    if token_dim != TOKEN_DIM or policy_size != POLICY_SIZE:
+        raise ValueError(
+            f"Incompatible shard metadata in {file_path}: version={version}, "
+            f"tokens={num_tokens}x{token_dim}, policy={policy_size}"
+        )
+    if version in (1, 2):
+        expected_tokens = V1_NUM_TOKENS
+        expected_bytes = RECORD_DTYPE_V1.itemsize if version == 1 else RECORD_DTYPE_V2.itemsize
+    elif version == 3:
+        expected_tokens = V2_NUM_TOKENS
+        expected_bytes = RECORD_DTYPE_V3.itemsize
+    else:
+        raise ValueError(
+            f"Unsupported shard version in {file_path}: version={version}, "
+            f"tokens={num_tokens}x{token_dim}, policy={policy_size}"
+        )
+    if num_tokens != expected_tokens:
+        raise ValueError(
+            f"Token count mismatch in {file_path}: expected {expected_tokens} for v{version}, got {num_tokens}"
+        )
+    if record_bytes != expected_bytes:
+        raise ValueError(
+            f"Record size mismatch in {file_path}: expected {expected_bytes} for v{version}, got {record_bytes}"
+        )
+    hdr = ShardHeader(
+        magic=magic,
+        version=version,
+        num_tokens=num_tokens,
+        token_dim=token_dim,
+        policy_size=policy_size,
+        num_records=num_records,
+        record_bytes=record_bytes,
+    )
+    if version == 1:
         src_dtype = RECORD_DTYPE_V1
-    elif hdr.version == 2:
+    elif version == 2:
         src_dtype = RECORD_DTYPE_V2
     else:
         src_dtype = RECORD_DTYPE_V3
-    with open(file_path, "rb") as f:
-        f.seek(HEADER_STRUCT.size)
-        arr = np.fromfile(f, dtype=src_dtype, count=hdr.num_records)
-    if len(arr) != hdr.num_records:
+
+    expected_data_bytes = num_records * src_dtype.itemsize
+    avail_data_bytes = len(raw) - HEADER_STRUCT.size
+    if avail_data_bytes < expected_data_bytes:
+        actual_records = avail_data_bytes // src_dtype.itemsize
         raise ValueError(
-            f"Truncated shard records in {file_path}: expected {hdr.num_records}, got {len(arr)}"
+            f"Truncated shard records in {file_path}: expected {num_records}, got {actual_records}"
         )
-    if hdr.version == 1:
+    digest = hashlib.sha256(raw).hexdigest() if compute_hash else None
+    arr_view = np.frombuffer(raw, dtype=src_dtype, count=num_records, offset=HEADER_STRUCT.size)
+    if version == 1:
         # Read-only legacy compat upgrade v1 -> v2 (12 tokens, NEVER zero-padded to v3).
-        out = np.empty(len(arr), dtype=RECORD_DTYPE_V2)
+        out = np.empty(len(arr_view), dtype=RECORD_DTYPE_V2)
         for name in (
             "tokens",
             "legal_mask",
@@ -181,10 +224,15 @@ def load_shard_numpy(file_path: str) -> Tuple[ShardHeader, np.ndarray]:
             "final_stats",
             "final_pt",
         ):
-            out[name] = arr[name]
+            out[name] = arr_view[name]
         out["flags"] = 0
-        out["root_q_target"] = arr["value_target"]
-        return hdr, out
+        out["root_q_target"] = arr_view["value_target"]
+        return hdr, out, digest
+    return hdr, arr_view.copy(), digest
+
+
+def load_shard_numpy(file_path: str) -> Tuple[ShardHeader, np.ndarray]:
+    hdr, arr, _ = _load_shard_with_optional_hash(file_path, compute_hash=False)
     return hdr, arr
 
 
@@ -243,11 +291,17 @@ class UafSelfplayShardReader:
             except ValueError:
                 common_root = None
 
-        for p, base in zip(paths, basenames):
-            hdr, arr = load_shard_numpy(p)
+        if len(paths) >= 4:
+            max_workers = min(8, os.cpu_count() or 4, len(paths))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                loaded_items = list(pool.map(lambda p: _load_shard_with_optional_hash(p, compute_hashes), paths))
+        else:
+            loaded_items = [_load_shard_with_optional_hash(p, compute_hashes) for p in paths]
+
+        for p, base, (hdr, arr, digest) in zip(paths, basenames, loaded_items):
             self.shard_headers.append(hdr)
             self.shard_versions.append(hdr.version)
-            if compute_hashes:
+            if compute_hashes and digest is not None:
                 if has_dup_basenames:
                     abs_p = os.path.abspath(p)
                     key = (
@@ -257,7 +311,7 @@ class UafSelfplayShardReader:
                     )
                 else:
                     key = base
-                self.shard_hashes[key] = sha256_file(p)
+                self.shard_hashes[key] = digest
             if len(arr) > 0:
                 chunks.append(arr)
 
@@ -526,11 +580,13 @@ try:
             max_vram_fraction: float = 0.65,
             token_slice: int | None = None,
             aux_mode: str = "auto",
+            include_aux_target: bool = True,
         ) -> None:
             self.batch_size = max(1, int(batch_size))
             self.shuffle = bool(shuffle)
             self.drop_last = bool(drop_last)
             self.device = torch.device(device)
+            self.include_aux_target = bool(include_aux_target)
             self.num_tokens = (
                 reader.num_tokens
                 if token_slice is None or int(token_slice) == 0
@@ -635,7 +691,7 @@ try:
                 hrq = hrq.to(self.device, non_blocking=nb)
                 fs = fs.to(self.device, non_blocking=nb)
                 fp = fp.to(self.device, non_blocking=nb)
-            return {
+            out = {
                 "tokens": tok,
                 "legal_mask": legal,
                 "policy_target": pol,
@@ -644,8 +700,10 @@ try:
                 "has_root_q": hrq,
                 "final_stats": fs,
                 "final_pt": fp,
-                "aux_target": compute_aux_target(tok, fs, fp, self.aux_mode),
             }
+            if self.include_aux_target:
+                out["aux_target"] = compute_aux_target(tok, fs, fp, self.aux_mode)
+            return out
 
         def __iter__(self):
             n = self.num_samples

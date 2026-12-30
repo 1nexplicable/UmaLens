@@ -188,8 +188,8 @@ def test_v020_blue_factor_presets_validation_and_legacy_compat(tmp_path: Path) -
     req = tracker.build_turn_request({"mode": "rating"})
     assert req["protocol_version"] == "2.2"
     assert req["uma"]["inheritance_blue"] == [9, 0, 9, 0, 0]
-    assert req["search_config"]["time_budget_ms"] == 250
-    assert req["search_config"]["max_simulations"] == 2048
+    assert req["search_config"]["time_budget_ms"] == 600
+    assert req["search_config"]["max_simulations"] == 3072
 
 
 def test_v020_npc_bond_tracking_reset_and_anti_stale_decay() -> None:

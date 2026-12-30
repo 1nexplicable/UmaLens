@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace uma {
 
@@ -156,11 +157,25 @@ struct BatchedEvalStats {
     double avg_batch_size = 0.0;
 };
 
-// Thread-safe micro-batching wrapper around any IUafEvaluator (merges concurrent MCTS leaf evaluations).
+struct AsyncEvalTicket {
+    const float* tokens = nullptr;
+    int count = 0;
+    UafEvalOutput* out = nullptr;
+    int dispatched = 0;
+    int completed = 0;
+    bool ok = true;
+    bool done = false;
+};
+
+// Thread-safe micro-batching wrapper around one or more IUafEvaluator instances
+// (merges concurrent MCTS leaf evaluations and supports non-blocking Ping-Pong submit/wait).
 class AsyncBatchedUafEvaluator final : public IUafEvaluator {
 public:
     explicit AsyncBatchedUafEvaluator(
         std::shared_ptr<const IUafEvaluator> inner,
+        BatchedEvalConfig config = {});
+    explicit AsyncBatchedUafEvaluator(
+        std::vector<std::shared_ptr<const IUafEvaluator>> inners,
         BatchedEvalConfig config = {});
     ~AsyncBatchedUafEvaluator() override;
 
@@ -168,6 +183,9 @@ public:
     AsyncBatchedUafEvaluator& operator=(const AsyncBatchedUafEvaluator&) = delete;
 
     bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override;
+    bool submit_batch(AsyncEvalTicket& ticket) const;
+    bool wait_batch(AsyncEvalTicket& ticket) const;
+
     std::string_view backend_name() const noexcept override { return backend_name_; }
     bool is_ready() const noexcept override { return ready_; }
     int num_tokens() const noexcept override;

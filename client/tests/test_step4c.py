@@ -325,6 +325,12 @@ def test_controls_manual_override_presets_and_skill_export(qt_app: QApplication,
         p_idx = win.profile_combo.findData("balanced")
         win.profile_combo.setCurrentIndex(p_idx)
         win.zero_search_cb.setChecked(True)
+        sc_default = build_search_config("high", 0.0, False)
+        assert sc_default["time_budget_ms"] == 600
+        assert sc_default["max_simulations"] == 3072
+        sc_bal = build_search_config("balanced", 0.0, False)
+        assert sc_bal["time_budget_ms"] == 600
+        assert sc_bal["max_simulations"] == 3072
         sc = build_search_config("balanced", 0.7, True)
         assert sc["max_simulations"] == 0
         assert sc["performance_profile"] == "balanced"
@@ -1046,11 +1052,14 @@ def test_formation_thumb_matcher_hybrid_scan_and_ui_learning(
         assert learned_n == 6
         assert learn_cache.match(crops[0], expected_card_type_id=4)[0] == 30172
 
-        # Optional race preference selector & L'Arc tracker career reset / live observation sync
-        dt.race_pref_combo.setCurrentIndex(0)  # forbid optional race
+        # Optional race preference input & L'Arc tracker career reset / live observation sync
+        assert dt.allow_race_chk.isChecked() is True
+        assert dt.race_bias_spin.value() == pytest.approx(10.0)
+        dt.allow_race_chk.setChecked(False)  # forbid optional race
         g_forbid = dt.collect_goal_config()
         assert g_forbid["allow_optional_race"] is False
-        dt.race_pref_combo.setCurrentIndex(1)  # -200 bias
+        dt.allow_race_chk.setChecked(True)
+        dt.race_bias_spin.setValue(-200.0)  # -200 bias
         g_bias = dt.collect_goal_config()
         assert g_bias["allow_optional_race"] is True
         assert g_bias["optional_race_bias"] == pytest.approx(-200.0)

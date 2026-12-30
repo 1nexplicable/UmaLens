@@ -56,9 +56,9 @@ Key flags & stability notes:
   --init-ckpt .gemini/uaf_train_v3/uaf_r2_merged.pt `
   --start-round 3 --rounds 2 `
   --games 4000 --sims 512 --sims-step 128 `
-  --threads 15 --concurrent-games 24 --eval-batch-size 1024 `
-  --epochs 15 --batch-size 2048 --lr 8e-4 --warmup-epochs 1 --amp bf16 --preload gpu `
-  --compare-games 40 --compare-sims 512 --compare-threads 8
+  --threads 15 --concurrent-games 32 --eval-batch-size 2048 `
+  --epochs 15 --batch-size 2048 --lr 8e-4 --warmup-epochs 1 --amp bf16 --preload gpu --cuda-graph auto `
+  --compare-games 40 --compare-sims 512 --compare-threads 8 --skip-baselines --async-compare
 ```
 
 ## 5. Tier-1 Offline RL Fine-Tuning (AWR + KL Anchor)

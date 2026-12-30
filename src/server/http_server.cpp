@@ -896,7 +896,7 @@ HttpServer::PreparedInfer HttpServer::prepare_infer_request(const nlohmann::json
         }
     } else {
         if (!sc_out.contains("max_depth") || sc_out["max_depth"].is_null()) {
-            sc_out["max_depth"] = 4;
+            sc_out["max_depth"] = 5;
         }
         if (!sc_out.contains("nn_leaf_batch_size") || sc_out["nn_leaf_batch_size"].is_null()) {
             sc_out["nn_leaf_batch_size"] = 8;

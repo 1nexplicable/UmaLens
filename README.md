@@ -26,7 +26,7 @@
 
 ## 快速上手（Windows 便携版）
 
-1. 前往 [Releases](../../releases) 下载最新便携压缩包（如 `Umalens-v0.1.4-win64.zip`）并解压到任意常规目录（建议避免放在需要管理员权限的 `Program Files` 目录下）。
+1. 前往 [Releases](../../releases) 下载最新便携压缩包（如 `Umalens-v0.2.0-win64.zip`）并解压到任意常规目录（建议避免放在需要管理员权限的 `Program Files` 目录下）。
 2. 将安卓模拟器（推荐雷电 9 或 MuMu 12）的显示分辨率设置为 **`720×1280`**（竖屏，DPI `320`），并开启 ADB 调试。
 3. 双击运行 **`Umalens.exe`**，等待顶部引擎状态显示就绪并自动发现模拟器设备。
 4. 开始育成前，可在游戏「编成信息」界面点击「从编成信息读取」或按 `F6` 自动导入马娘与支援卡；进入育成后，可开启「自动跟随」或按 `F6` 进行只读 5 页签扫描并查看推荐。
@@ -36,7 +36,7 @@
 ### 便携包目录概览
 
 ```text
-Umalens-v0.1.4-win64/
+Umalens-v0.2.0-win64/
 ├── Umalens.exe                  # 客户端主程序（双击运行）
 ├── _internal/                   # PySide6 / RapidOCR / ONNX Runtime 运行时
 ├── bin/                         # C++ 本地引擎（uma_engine.exe + DirectML/ORT DLL）
@@ -94,7 +94,7 @@ python -m venv .venv
 在安装了 `pyinstaller` 的客户端环境中运行：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/release/build_portable.py --version 0.1.4
+.\.venv\Scripts\python.exe tools/release/build_portable.py --version 0.2.0
 ```
 
 脚本会自动组装可执行程序、引擎与运行时 DLL、脱敏 `data/`、`assets/bin/maatouch`、`models/`、许可证与第三方声明，并输出便携目录、`.zip` 压缩包以及 `SHA256SUMS.txt`。

@@ -1151,8 +1151,10 @@ public:
             parse_skill_values(request["event_context"]["skill_values"], ctx);
         }
 
-        const bool use_direct_nn_event = (eval != nullptr && cfg.max_simulations == 0);
-        const EventEvalResult res = use_direct_nn_event
+        const bool is_pre_deal = (ctx.event_phase == "pre_deal");
+        const bool use_nn_event =
+            (eval != nullptr && eval->is_ready()) && (is_pre_deal || cfg.max_simulations == 0);
+        const EventEvalResult res = use_nn_event
             ? StochasticMcts<UafScenario>::evaluate_event_with_nn(state, extra, ctx, goal, cfg, db, eval)
             : StochasticMcts<UafScenario>::evaluate_event(state, extra, ctx, goal, cfg, db);
         nlohmann::json opts_j = nlohmann::json::array();

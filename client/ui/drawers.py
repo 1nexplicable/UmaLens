@@ -779,17 +779,27 @@ class DeckAndGoalTab(QWidget):
         self.pt_weight_spin = _compact_dspin(0.0, 2.0, 0.05, 2, 0.45)
         self.pt_weight_spin.setToolTip("每 1 点技能 Pt 折算的评分权重（点击聚焦后可用滚轮微调）")
 
-        self.race_pref_combo = QComboBox()
-        self.race_pref_combo.addItem("禁止自主出赛 (推荐)", ("forbid", 0.0))
-        self.race_pref_combo.addItem("大幅降低出赛 (-200)", ("allow", -200.0))
-        self.race_pref_combo.addItem("略微降低出赛 (-80)", ("allow", -80.0))
-        self.race_pref_combo.addItem("默认出赛权重 (0)", ("allow", 0.0))
-        self.race_pref_combo.addItem("偏好出赛刷Pt (+100)", ("allow", 100.0))
-        self.race_pref_combo.setCurrentIndex(3)
-        self.race_pref_combo.setToolTip("控制 AI 是否主动建议参加非目标赛事")
+        self.allow_race_chk = QCheckBox("允许")
+        self.allow_race_chk.setChecked(True)
+        self.allow_race_chk.setToolTip("取消勾选可完全禁止 AI 建议参加非目标自主赛事")
+
+        self.race_bias_spin = _compact_dspin(-300.0, 200.0, 1.0, 0, 10.0)
+        self.race_bias_spin.setToolTip(
+            "自主出赛偏置权重（推荐 +10 甜点权重）：\n"
+            "• 模式B：+10 为甜点（约 5.2 场且不掉分），+15 偏强刷 Pt（约 9 场），0 为无偏置；\n"
+            "• 模式A：评分尺度较大，+20~+60 温和提频；\n"
+            "• 负值（如 -80 / -200）降低自主出赛频率。"
+        )
+        self.allow_race_chk.toggled.connect(self.race_bias_spin.setEnabled)
 
         pt_w_lbl = QLabel("Pt权重")
         pt_w_lbl.setToolTip("每 1 点技能 Pt 在综合评分中的权重系数")
+        race_w_lbl = QLabel("出赛权重")
+        race_w_lbl.setToolTip(self.race_bias_spin.toolTip())
+        race_hint_lbl = QLabel("提示：自主出赛推荐 +10 甜点权重（模式B 约5.2场且不掉分，+15 偏强刷Pt，0 无偏置）")
+        race_hint_lbl.setObjectName("mutedLabel")
+        race_hint_lbl.setWordWrap(True)
+
         goal_grid.addWidget(QLabel("目标模板"), 0, 0)
         goal_grid.addWidget(self.goal_combo, 0, 1, 1, 3)
         goal_grid.addWidget(QLabel("目标赛道"), 1, 0)
@@ -797,7 +807,10 @@ class DeckAndGoalTab(QWidget):
         goal_grid.addWidget(pt_w_lbl, 1, 2)
         goal_grid.addWidget(self.pt_weight_spin, 1, 3)
         goal_grid.addWidget(QLabel("自主出赛"), 2, 0)
-        goal_grid.addWidget(self.race_pref_combo, 2, 1, 1, 3)
+        goal_grid.addWidget(self.allow_race_chk, 2, 1)
+        goal_grid.addWidget(race_w_lbl, 2, 2)
+        goal_grid.addWidget(self.race_bias_spin, 2, 3)
+        goal_grid.addWidget(race_hint_lbl, 3, 0, 1, 4)
         root.addLayout(goal_grid)
 
         # Collapsible Custom Target & Weights Section
@@ -997,7 +1010,6 @@ class DeckAndGoalTab(QWidget):
             self.preset_combo,
             self.goal_combo,
             self.course_combo,
-            self.race_pref_combo,
             *self.lb_combos,
         ):
             _disable_wheel(combo)
@@ -1102,19 +1114,10 @@ class DeckAndGoalTab(QWidget):
                 self.above_spins[i].setValue(float(above[i]))
             self.pt_weight_spin.setValue(float(goal.get("skill_pt_weight", 0.45)))
             allow_race = bool(goal.get("allow_optional_race", True))
-            race_bias = float(goal.get("optional_race_bias", 0.0))
-            if not allow_race:
-                self.race_pref_combo.setCurrentIndex(0)
-            else:
-                best_ridx = 3
-                best_diff = 1e9
-                for ridx in range(1, self.race_pref_combo.count()):
-                    _mode, bval = self.race_pref_combo.itemData(ridx)
-                    diff = abs(float(bval) - race_bias)
-                    if diff < best_diff:
-                        best_diff = diff
-                        best_ridx = ridx
-                self.race_pref_combo.setCurrentIndex(best_ridx)
+            race_bias = float(goal.get("optional_race_bias", 10.0))
+            self.allow_race_chk.setChecked(allow_race)
+            self.race_bias_spin.setValue(race_bias)
+            self.race_bias_spin.setEnabled(allow_race)
 
             c_idx = self.course_combo.findText(cfg.course)
             if c_idx >= 0:
@@ -1140,15 +1143,14 @@ class DeckAndGoalTab(QWidget):
     def collect_goal_config(self) -> dict[str, Any]:
         key = str(self.goal_combo.currentData() or "cm_medium")
         tpl = BUILTIN_GOAL_TEMPLATES.get(key, BUILTIN_GOAL_TEMPLATES["cm_medium"])
-        race_mode, race_bias = self.race_pref_combo.currentData() or ("allow", 0.0)
         return {
             "mode": tpl.mode,
             "stat_targets": [int(s.value()) for s in self.target_spins],
             "weights_below_target": [round(float(s.value()), 3) for s in self.below_spins],
             "weights_above_target": [round(float(s.value()), 3) for s in self.above_spins],
             "skill_pt_weight": round(float(self.pt_weight_spin.value()), 3),
-            "allow_optional_race": race_mode != "forbid",
-            "optional_race_bias": float(race_bias),
+            "allow_optional_race": bool(self.allow_race_chk.isChecked()),
+            "optional_race_bias": round(float(self.race_bias_spin.value()), 2),
         }
 
     def collect_deck_and_uma(self) -> dict[str, Any]:

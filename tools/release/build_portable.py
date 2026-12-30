@@ -1,7 +1,7 @@
 """Build a clean, self-contained Windows x64 portable release package for Umalens.
 
 Usage (from repo root, using the client Python environment with PyInstaller installed):
-    python tools/release/build_portable.py --version 0.1.4
+    python tools/release/build_portable.py --version 0.2.0
 
 Outputs (under ``.gemini/release_dist/`` by default):
     - ``Umalens-v<version>-win64/``           staged portable directory
@@ -375,11 +375,13 @@ def write_checksums_and_notes(
 
 ## v{version} 核心更新
 
-- **残局叶子直通终局（P0.1）**：非根叶子剩余回合 `<= 3`（UAF `T76`）直接 `HeuristicPolicy::rollout_to_end` 且不再展开为 `DecisionNode`，消除二次访问的同步 `batch=1` NN 调用，同时保留根完整展开。
-- **物理面板钳位与全链路 NaN/Inf 保护（P0.2）**：统一 `clamp_aux_final_panel`（消除 `cur > cap` 时 `std::clamp` UB，`T54+` 严格锁死当前上限，`T0~T53` 预留剩余继承上限增量至 `2800` internal，`std::isfinite` 先于 `std::lround`）；ONNX 输出解码提取 `decode_uaf_eval_outputs` 并在全部 5 处 MCTS NN 调用点透传/拦截非有限值及输出限频 `[uma_onnx]`/`[uma_mcts]` 诊断日志；`visits == 0` 候选保持 0 标记并统一按 `policy_prior` 降序破平局。
-- **`sims==0` 保护与两级兜底（P0.3）**：将 trivially-copyable `RootEvalCache` 挂载至 `WorkerContext`；`tid == 0 && w.sims_run == 0` 同步豁免外层与两处内层 `dispatch_deadline` 检查；极端 `total_sims == 0` 时按有/无根 NN 缓存两级兜底并统一按 `policy_prior` 降序排序（修复 LCB `risk_lambda != 0` 回退缺陷），保留 NN `max_simulations == 0` 直出与终局/必跑赛空动作边界。
-- **实机日志回放与强度延迟验收（零重训、零模型变化）**：沿用 `v0.1.3` 线上 UAF R6+AWR-C2 权重。230 条实机日志 OOD 回放 `sims == 0` 由 `5` 降至 `0`、已访问属性倒扣由 `29`（最大 `-148.25`）降至 `0`、`time_budget_ms = 1` 强制超时压测 `5/5` 稳定完成 `sims = 8`；同预算 `sims=512` 300 局强度持平略升（Mode A `+2.3 / +11.6`，Mode B `+1.5 / -0.4`），ORT/CUDA 延迟变动 `≤ +0.71%`。
-- **视觉识别稳定性修复（`d218136`）**：收紧 UAF 选中箭头 HSV 判定、防护页签不匹配时的增量写回，并修复抬起按钮 `+N` 等级误读。
+- **UAF v2 架构升级（`13×48` Token12 + 残差 Aux + 4 输出 Afterstate 事件头）**：补齐马娘星级/固有/技能分、必跑赛程、蓝因子 5 格输入与有效上限增量、理事长/记者三态羁绊（`-1.0` 哨兵 + 跨局重置 + 防陈旧低值衰减）及当日最优可选赛档位；协议升至 `"2.2"`（向后兼容 `"2.1"`）。
+- **大规模 R1→R6 自博弈新权重（`v2_r6`，累计 126,000 局，末两轮 `1024 sims`）**：覆盖 198 名马娘、多突破卡组、45% 随机蓝因子与独立逆风层。**同预算模型级 `dVersion`**（300 局配对对比 `v0.1.4` 冻结基线）：
+  - 固定 `512 sims` Track B（多样化主门禁）：Mode A FP32 **`+800.1`** / FP16 **`+746.0`** / INT8 **`+732.7`**；Mode B FP32 **`+67.8`** / FP16 **`+70.0`** / INT8 **`+68.0`**（全分层 `lcb95 >> 0`）；Track A 主流模板 Mode A **`36,871–36,897`**、Mode B **`8,293–8,298`**；
+  - 同耗时 `600ms / 3072 sims` Track B：Mode A FP32 **`+616.2`** / FP16 **`+611.9`** / INT8 **`+698.0`**；Mode B **`+57.5 / +58.8 / +62.5`**（6/6 `lcb95 >> 0`）。
+- **实机 `pre_deal` 事件直连 `V_after`**：闭合非 0S 模式下未发牌事件弹窗的 NN `V_after` 路由与纯启发式按种子重发牌，消除空/过期牌面估值偏差。
+- **产品默认在线预算与偏好交互升级（独立归因）**：默认固定预算升级为 **`600ms / 3072 sims`**，经独立 A/B 实测将 High/Auto 档在线 `max_depth` 固化为 **`5`**（Mode B `d5−d4 = +11.25±4.88`）；前端「自主出赛」改为可自定义输入偏置权重，默认 **`+10` 甜点权重**（并保留一键允许/禁止开关）。
+- **训练与推理管线优化 + 全量终验**：新增 CUDA Pinned Memory + `IoBinding` 双流自博弈与 PyTorch CUDA Graph 训练；双构建 Release `/W4` 0 警告，`uma_tests` `55/55`，客户端 `pytest` `175 passed`，230 条实机 OOD 回归全项通过（0 错误/0 倒扣/0 诊断日志）。
 
 ## 随包分发组件与权重清单
 

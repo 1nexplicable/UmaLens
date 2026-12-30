@@ -4806,46 +4806,58 @@ UMA_TEST(V020M1DualStrideAndResidualAux) {
 
 #ifdef UMA_ENABLE_ONNXRUNTIME
     // 3) Real 12-token ONNX teacher model batch > 1 end-to-end test via AsyncBatchedUafEvaluator
-    const std::string fp16_path = "models/uaf_standard_fp16.onnx";
+    //    After v0.2.0 promotes 13-token models to models/uaf_standard_*.onnx, load the frozen v0.1.4 backup.
+    const std::string v1_backup_fp16 = ".gemini/v020_eval/v014_models_backup/uaf_standard_fp16.onnx";
+    const bool has_v1_backup = std::filesystem::exists(v1_backup_fp16);
+    const std::string fp16_path = has_v1_backup
+        ? v1_backup_fp16
+        : "models/uaf_standard_fp16.onnx";
     if (std::filesystem::exists(fp16_path)) {
         auto onnx_v1 = std::make_shared<OnnxUafEvaluator>(fp16_path, OnnxBackendPref::Cpu, 1);
         EXPECT_TRUE(onnx_v1->is_ready());
-        EXPECT_EQ(onnx_v1->num_tokens(), 12);
-        EXPECT_EQ(onnx_v1->eval_stride(), 576);
-        EXPECT_TRUE(!onnx_v1->supports_afterstate());
-        EXPECT_EQ(onnx_v1->aux_mode(), UafAuxMode::Absolute);
-
-        AsyncBatchedUafEvaluator batched_real(onnx_v1, BatchedEvalConfig{16, 500});
-        BaseState s;
-        UafExtraState e;
-        Rng rng(20265402ULL);
-        EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
-        GoalConfig goal;
-        std::array<float, kUafInputFloats> tok624{};
-        EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok624));
-        std::vector<float> batch624(static_cast<std::size_t>(4) * kUafInputFloats, 0.0f);
-        for (int i = 0; i < 4; ++i) {
-            std::copy_n(tok624.data(), kUafInputFloats, batch624.data() + i * kUafInputFloats);
+        if (has_v1_backup) {
+            EXPECT_EQ(onnx_v1->num_tokens(), 12);
+            EXPECT_EQ(onnx_v1->eval_stride(), 576);
+            EXPECT_TRUE(!onnx_v1->supports_afterstate());
+            EXPECT_EQ(onnx_v1->aux_mode(), UafAuxMode::Absolute);
         }
-        std::vector<float> packed576(static_cast<std::size_t>(4) * kUafV1InputFloats, 0.0f);
-        pack_uaf_tokens_for_eval(batch624.data(), 4, batched_real.num_tokens(), packed576.data());
-        std::array<UafEvalOutput, 4> out4{};
-        EXPECT_TRUE(batched_real.evaluate_batch(packed576.data(), 4, out4.data()));
-        for (int i = 0; i < 4; ++i) {
-            EXPECT_TRUE(std::isfinite(out4[i].value_mu));
-            EXPECT_TRUE(std::isfinite(out4[i].value_sigma));
-        }
+        if (onnx_v1->is_ready() && onnx_v1->num_tokens() == 12) {
+            EXPECT_EQ(onnx_v1->eval_stride(), 576);
+            EXPECT_TRUE(!onnx_v1->supports_afterstate());
+            EXPECT_EQ(onnx_v1->aux_mode(), UafAuxMode::Absolute);
 
-        SearchConfig cfg;
-        cfg.time_budget_ms = 0;
-        cfg.max_simulations = 32;
-        cfg.num_threads = 2;
-        cfg.nn_leaf_batch_size = 8;
-        cfg.seed = 456;
-        const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(s, e, goal, cfg, db, &batched_real);
-        EXPECT_EQ(sr.simulations_run, 32);
-        EXPECT_TRUE(!sr.candidates.empty());
-        EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+            AsyncBatchedUafEvaluator batched_real(onnx_v1, BatchedEvalConfig{16, 500});
+            BaseState s;
+            UafExtraState e;
+            Rng rng(20265402ULL);
+            EXPECT_TRUE(init_uaf_game(s, e, db, rng, 100101, 3, deck, lbs));
+            GoalConfig goal;
+            std::array<float, kUafInputFloats> tok624{};
+            EXPECT_TRUE(uaf_encode_tokens(s, e, goal, db, tok624));
+            std::vector<float> batch624(static_cast<std::size_t>(4) * kUafInputFloats, 0.0f);
+            for (int i = 0; i < 4; ++i) {
+                std::copy_n(tok624.data(), kUafInputFloats, batch624.data() + i * kUafInputFloats);
+            }
+            std::vector<float> packed576(static_cast<std::size_t>(4) * kUafV1InputFloats, 0.0f);
+            pack_uaf_tokens_for_eval(batch624.data(), 4, batched_real.num_tokens(), packed576.data());
+            std::array<UafEvalOutput, 4> out4{};
+            EXPECT_TRUE(batched_real.evaluate_batch(packed576.data(), 4, out4.data()));
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_TRUE(std::isfinite(out4[i].value_mu));
+                EXPECT_TRUE(std::isfinite(out4[i].value_sigma));
+            }
+
+            SearchConfig cfg;
+            cfg.time_budget_ms = 0;
+            cfg.max_simulations = 32;
+            cfg.num_threads = 2;
+            cfg.nn_leaf_batch_size = 8;
+            cfg.seed = 456;
+            const SearchResult sr = StochasticMcts<UafScenario>::search_with_nn(s, e, goal, cfg, db, &batched_real);
+            EXPECT_EQ(sr.simulations_run, 32);
+            EXPECT_TRUE(!sr.candidates.empty());
+            EXPECT_TRUE(std::isfinite(sr.candidates.front().score_mean));
+        }
     }
 #endif
 }
@@ -5033,54 +5045,64 @@ UMA_TEST(V020M1ShardV3AndUnifiedSelfplay) {
 
 #ifdef UMA_ENABLE_ONNXRUNTIME
     // 7) Real batch > 1 interleaved selfplay smoke with 12-token v0.1.4 teacher ONNX
-    const std::string fp16_path = "models/uaf_standard_fp16.onnx";
+    //    After v0.2.0 promotes 13-token models to models/uaf_standard_*.onnx, load the frozen v0.1.4 backup.
+    const std::string v1_backup_fp16 = ".gemini/v020_eval/v014_models_backup/uaf_standard_fp16.onnx";
+    const bool has_v1_backup = std::filesystem::exists(v1_backup_fp16);
+    const std::string fp16_path = has_v1_backup
+        ? v1_backup_fp16
+        : "models/uaf_standard_fp16.onnx";
     if (std::filesystem::exists(fp16_path)) {
         auto onnx_v1 = std::make_shared<OnnxUafEvaluator>(fp16_path, OnnxBackendPref::Cpu, 1);
         EXPECT_TRUE(onnx_v1->is_ready());
-        EXPECT_EQ(onnx_v1->num_tokens(), 12);
-        EXPECT_EQ(onnx_v1->eval_stride(), 576);
-        AsyncBatchedUafEvaluator batched(onnx_v1, BatchedEvalConfig{32, 1000});
+        if (has_v1_backup) {
+            EXPECT_EQ(onnx_v1->num_tokens(), 12);
+            EXPECT_EQ(onnx_v1->eval_stride(), 576);
+        }
+        if (onnx_v1->is_ready() && onnx_v1->num_tokens() == 12) {
+            EXPECT_EQ(onnx_v1->eval_stride(), 576);
+            AsyncBatchedUafEvaluator batched(onnx_v1, BatchedEvalConfig{32, 1000});
 
-        SelfplayConfig cfg;
-        cfg.games = 4;
-        cfg.sims_per_turn = 8;
-        cfg.threads = 1;
-        cfg.max_depth = 3;
-        cfg.concurrent_games_per_thread = 4;
-        cfg.leaf_batch_size = 4;
-        cfg.midgame_inject_prob = 0.0;
-        cfg.seed = 20265504ULL;
-        cfg.out_dir = base_dir + "/interleaved_12tok";
+            SelfplayConfig cfg;
+            cfg.games = 4;
+            cfg.sims_per_turn = 8;
+            cfg.threads = 1;
+            cfg.max_depth = 3;
+            cfg.concurrent_games_per_thread = 4;
+            cfg.leaf_batch_size = 4;
+            cfg.midgame_inject_prob = 0.0;
+            cfg.seed = 20265504ULL;
+            cfg.out_dir = base_dir + "/interleaved_12tok";
 
-        SelfplayStats st;
-        std::string err;
-        EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, &batched, &st, &err));
-        const BatchedEvalStats bs = batched.stats();
-        EXPECT_EQ(st.games_completed, 4);
-        EXPECT_EQ(st.nn_batch_failures, static_cast<std::size_t>(0));
-        EXPECT_EQ(st.nn_root_fallbacks, static_cast<std::size_t>(0));
-        EXPECT_GT(bs.total_batches, static_cast<uint64_t>(0));
-        EXPECT_GT(bs.avg_batch_size, 1.0);
-        EXPECT_EQ(st.shards_written, 1);
-        EXPECT_EQ(st.shard_sha256s.size(), static_cast<std::size_t>(1));
+            SelfplayStats st;
+            std::string err;
+            EXPECT_TRUE(generate_uaf_selfplay_shards(db, cfg, &batched, &st, &err));
+            const BatchedEvalStats bs = batched.stats();
+            EXPECT_EQ(st.games_completed, 4);
+            EXPECT_EQ(st.nn_batch_failures, static_cast<std::size_t>(0));
+            EXPECT_EQ(st.nn_root_fallbacks, static_cast<std::size_t>(0));
+            EXPECT_GT(bs.total_batches, static_cast<uint64_t>(0));
+            EXPECT_GT(bs.avg_batch_size, 1.0);
+            EXPECT_EQ(st.shards_written, 1);
+            EXPECT_EQ(st.shard_sha256s.size(), static_cast<std::size_t>(1));
 
-        std::ifstream ifs(st.shard_paths[0], std::ios::binary);
-        SelfplayShardHeader hdr{};
-        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-        EXPECT_EQ(hdr.version, 3u);
-        EXPECT_EQ(hdr.num_tokens, 13u);
-        EXPECT_EQ(hdr.record_bytes, 2804u);
-        std::vector<SelfplayRecord> recs(hdr.num_records);
-        ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
-        EXPECT_TRUE(ifs.good());
-        for (const auto& r : recs) {
-            for (int f = 0; f < kUafInputFloats; ++f) EXPECT_TRUE(std::isfinite(r.tokens[f]));
-            for (int k = 0; k < kUafPolicySize; ++k) EXPECT_TRUE(std::isfinite(r.policy_target[k]));
-            EXPECT_TRUE(std::isfinite(r.value_target));
-            EXPECT_TRUE(std::isfinite(r.final_raw_score));
-            EXPECT_TRUE(std::isfinite(r.final_pt));
-            EXPECT_TRUE(std::isfinite(r.root_q_target));
-            for (int k = 0; k < 5; ++k) EXPECT_TRUE(std::isfinite(r.final_stats[k]));
+            std::ifstream ifs(st.shard_paths[0], std::ios::binary);
+            SelfplayShardHeader hdr{};
+            ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+            EXPECT_EQ(hdr.version, 3u);
+            EXPECT_EQ(hdr.num_tokens, 13u);
+            EXPECT_EQ(hdr.record_bytes, 2804u);
+            std::vector<SelfplayRecord> recs(hdr.num_records);
+            ifs.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(SelfplayRecord)));
+            EXPECT_TRUE(ifs.good());
+            for (const auto& r : recs) {
+                for (int f = 0; f < kUafInputFloats; ++f) EXPECT_TRUE(std::isfinite(r.tokens[f]));
+                for (int k = 0; k < kUafPolicySize; ++k) EXPECT_TRUE(std::isfinite(r.policy_target[k]));
+                EXPECT_TRUE(std::isfinite(r.value_target));
+                EXPECT_TRUE(std::isfinite(r.final_raw_score));
+                EXPECT_TRUE(std::isfinite(r.final_pt));
+                EXPECT_TRUE(std::isfinite(r.root_q_target));
+                for (int k = 0; k < 5; ++k) EXPECT_TRUE(std::isfinite(r.final_stats[k]));
+            }
         }
     }
 #endif
@@ -5694,6 +5716,386 @@ UMA_TEST(V020M2AfterstateMaskEvaluatorAndMcts) {
         }
         EXPECT_TRUE(saw_after);
         EXPECT_TRUE(saw_dec);
+    }
+}
+
+// 57. V020M3EventPreDealRouting
+UMA_TEST(V020M3EventPreDealRouting) {
+    const auto& db = get_db();
+
+    class EventRoutingMockEval final : public IUafEvaluator {
+    public:
+        bool ready = true;
+        int tokens_n = kUafNumTokens;
+        bool after_supported = true;
+        bool poison_after_nan = false;
+        bool poison_after_inf_logstd = false;
+        bool poison_dec_nan = false;
+        bool route_via_decode = false;
+        mutable std::mutex mu;
+        mutable int batch_calls = 0;
+        mutable std::vector<float> seen_after_flags;
+        mutable std::vector<float> seen_card_pos_sum;
+        mutable std::vector<float> seen_card_hint_sum;
+        mutable std::vector<float> seen_card_shining_sum;
+        mutable std::vector<float> seen_fac_deal_sum;
+
+        int num_tokens() const noexcept override { return tokens_n; }
+        bool supports_afterstate() const noexcept override { return after_supported; }
+        UafAuxMode aux_mode() const noexcept override { return UafAuxMode::Residual; }
+        std::string_view backend_name() const noexcept override { return "m3_event_routing_mock"; }
+        bool is_ready() const noexcept override { return ready; }
+
+        void reset() {
+            std::lock_guard<std::mutex> lk(mu);
+            batch_calls = 0;
+            seen_after_flags.clear();
+            seen_card_pos_sum.clear();
+            seen_card_hint_sum.clear();
+            seen_card_shining_sum.clear();
+            seen_fac_deal_sum.clear();
+        }
+
+        bool evaluate_batch(const float* tokens_batch, int batch_size, UafEvalOutput* out_batch) const override {
+            if (!ready || !tokens_batch || !out_batch || batch_size <= 0) return false;
+            const int stride = tokens_n * kUafTokenDim;
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pos_inf = std::numeric_limits<float>::infinity();
+
+            std::vector<float> p_logits(static_cast<std::size_t>(batch_size) * kUafPolicySize, 0.0f);
+            std::vector<float> p_val(static_cast<std::size_t>(batch_size) * 2, 0.0f);
+            std::vector<float> p_after(static_cast<std::size_t>(batch_size) * 2, 0.0f);
+            std::vector<float> p_aux(static_cast<std::size_t>(batch_size) * 6, 0.0f);
+
+            std::lock_guard<std::mutex> lk(mu);
+            batch_calls++;
+            for (int b = 0; b < batch_size; ++b) {
+                const float* row = tokens_batch + static_cast<std::size_t>(b) * static_cast<std::size_t>(stride);
+                const float after_flag = (tokens_n >= kUafNumTokens) ? row[12 * kUafTokenDim + 0] : 0.0f;
+                const bool is_after = after_supported && (after_flag > 0.5f);
+                seen_after_flags.push_back(after_flag);
+
+                float pos_sum = 0.0f;
+                float hint_sum = 0.0f;
+                float shine_sum = 0.0f;
+                for (int i = 0; i < 6; ++i) {
+                    const float* ct = row + (1 + i) * kUafTokenDim;
+                    hint_sum += std::abs(ct[24]);
+                    for (int k = 25; k <= 29; ++k) pos_sum += std::abs(ct[k]);
+                    shine_sum += std::abs(ct[47]);
+                }
+                float fac_sum = 0.0f;
+                for (int f = 0; f < 5; ++f) {
+                    const float* ft = row + (7 + f) * kUafTokenDim;
+                    for (int k = 0; k <= 2; ++k) fac_sum += std::abs(ft[k]);
+                    for (int k = 6; k <= 17; ++k) fac_sum += std::abs(ft[k]);
+                    for (int k = 25; k <= 27; ++k) fac_sum += std::abs(ft[k]);
+                    for (int k = 38; k <= 47; ++k) fac_sum += std::abs(ft[k]);
+                }
+                seen_card_pos_sum.push_back(pos_sum);
+                seen_card_hint_sum.push_back(hint_sum);
+                seen_card_shining_sum.push_back(shine_sum);
+                seen_fac_deal_sum.push_back(fac_sum);
+
+                // Make V_dec and V_after clearly distinguishable AND flip option ranking!
+                // Option 0 gives +100 energy-like / spd stat bump (row[7*48+28] higher), Option 1 gives 0.
+                const float spd_norm = row[7 * kUafTokenDim + 28];
+                const float dec_mu = -0.35f - 0.5f * spd_norm;     // V_dec favors lower speed (option 1)
+                const float after_mu = 0.45f + 0.5f * spd_norm;    // V_after favors higher speed (option 0)
+
+                if (route_via_decode) {
+                    // Populate raw output buffers so decode_uaf_eval_outputs checks P0.2 isolation & NaN/Inf.
+                    for (int k = 0; k < kUafPolicySize; ++k) {
+                        p_logits[static_cast<std::size_t>(b) * kUafPolicySize + k] = is_after ? qnan : 0.0f;
+                    }
+                    p_val[static_cast<std::size_t>(b) * 2 + 0] = (is_after || poison_dec_nan) ? qnan : dec_mu;
+                    p_val[static_cast<std::size_t>(b) * 2 + 1] = is_after ? pos_inf : 0.0f;
+                    p_after[static_cast<std::size_t>(b) * 2 + 0] =
+                        !is_after ? qnan : (poison_after_nan ? qnan : after_mu);
+                    p_after[static_cast<std::size_t>(b) * 2 + 1] =
+                        !is_after ? pos_inf : (poison_after_inf_logstd ? pos_inf : 0.0f);
+                } else {
+                    UafEvalOutput& o = out_batch[b];
+                    if (is_after) {
+                        o.policy_logits.fill(qnan);
+                        o.value_mu = poison_after_nan ? qnan : after_mu;
+                        o.value_sigma = poison_after_inf_logstd ? pos_inf : 0.1f;
+                    } else {
+                        o.policy_logits.fill(0.0f);
+                        o.value_mu = poison_dec_nan ? qnan : dec_mu;
+                        o.value_sigma = 0.1f;
+                    }
+                    for (int k = 0; k < 5; ++k) o.aux_final_stats[k] = 500.0f;
+                    o.aux_final_pt = 500.0f;
+                }
+            }
+            if (route_via_decode) {
+                decode_uaf_eval_outputs(
+                    p_logits.data(), p_val.data(), after_supported ? p_after.data() : nullptr, p_aux.data(),
+                    batch_size, out_batch, UafAuxMode::Residual, tokens_batch, stride, after_supported);
+            }
+            return true;
+        }
+    };
+
+    auto make_event_req = [](const std::string& phase, int max_sims, int use_after, bool stacked_board, uint64_t seed) {
+        auto req = make_sample_uaf_turn_req();
+        req["state"]["turn"] = 18;
+        req["state"]["stats"] = {400, 400, 400, 400, 400};
+        req["state"]["energy"] = 55;
+        req["state"]["mood"] = 4;
+        req["state"]["deck"] = {
+            {{"card_id", 30161}, {"lb", 4}, {"bond", 95}},
+            {{"card_id", 30186}, {"lb", 4}, {"bond", 95}},
+            {{"card_id", 30183}, {"lb", 4}, {"bond", 95}},
+            {{"card_id", 30187}, {"lb", 4}, {"bond", 95}},
+            {{"card_id", 30172}, {"lb", 4}, {"bond", 95}},
+            {{"card_id", 30188}, {"lb", 4}, {"bond", 95}}
+        };
+        if (stacked_board) {
+            req["state"]["training_distribution"] = {
+                {"speed", {{"cards", {0, 1, 2, 3, 4}}, {"npcs", nlohmann::json::array()}, {"hint_cards", {0, 1}}}},
+                {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"power", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"guts", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"wit", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+            };
+            req["state"]["scenario_extra"]["turn_facility_colors"] = {"red", "red", "red", "red", "red"};
+        } else {
+            req["state"]["training_distribution"] = {
+                {"speed", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"stamina", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"power", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"guts", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}},
+                {"wit", {{"cards", nlohmann::json::array()}, {"npcs", nlohmann::json::array()}, {"hint_cards", nlohmann::json::array()}}}
+            };
+            req["state"]["scenario_extra"]["turn_facility_colors"] = {"blue", "yellow", "blue", "yellow", "blue"};
+        }
+        req["goal"] = {{"mode", "rating"}};
+        req["search_config"] = {
+            {"time_budget_ms", 250},
+            {"max_simulations", max_sims},
+            {"num_threads", 1},
+            {"use_afterstate", use_after},
+            {"seed", seed}
+        };
+        req["event_context"] = {
+            {"event_id", "m3_pre_deal_test"},
+            {"options", {
+                {
+                    {"index", 0},
+                    {"label", "opt_spd_boost"},
+                    {"outcomes", {{{"prob", 1.0}, {"stats", {80, 0, 0, 0, 0}}}}}
+                },
+                {
+                    {"index", 1},
+                    {"label", "opt_nothing"},
+                    {"outcomes", {{{"prob", 1.0}, {"stats", {0, 0, 0, 0, 0}}}}}
+                }
+            }}
+        };
+        if (!phase.empty()) {
+            req["event_context"]["event_phase"] = phase;
+        }
+        return req;
+    };
+
+    const GoalConfig goal;
+    const double exp_after_0 = uaf_denormalize_score(0.45f + 0.5f * (480.0f / 2000.0f), goal);
+    const double exp_after_1 = uaf_denormalize_score(0.45f + 0.5f * (400.0f / 2000.0f), goal);
+    const double exp_dec_0 = uaf_denormalize_score(-0.35f - 0.5f * (480.0f / 2000.0f), goal);
+    const double exp_dec_1 = uaf_denormalize_score(-0.35f - 0.5f * (400.0f / 2000.0f), goal);
+
+    // 1) pre_deal non-0S + supports_afterstate()==true + cfg.use_afterstate==0 -> hits V_after (NOT V_dec)
+    //    AND masks all §7.4 dealt slots AND ignores NaN/Inf in unused dec/policy heads!
+    {
+        auto mock = std::make_shared<EventRoutingMockEval>();
+        mock->after_supported = true;
+        mock->route_via_decode = true;
+        auto eng = make_uaf_engine(mock);
+
+        const auto req = make_event_req("pre_deal", 2048, 0, true, 20265701ULL);
+        std::string cap_str;
+        nlohmann::json resp;
+        {
+            ScopedCerrCapture cap;
+            resp = eng->infer_event(req, db);
+            cap_str = cap.str();
+        }
+        EXPECT_EQ(cap_str.find("[uma_onnx]"), std::string::npos);
+        EXPECT_EQ(cap_str.find("[uma_mcts]"), std::string::npos);
+        EXPECT_EQ(mock->batch_calls, 1);
+        EXPECT_EQ(mock->seen_after_flags, (std::vector<float>{1.0f, 1.0f}));
+        for (int b = 0; b < 2; ++b) {
+            EXPECT_EQ(mock->seen_card_pos_sum[b], 0.0f);
+            EXPECT_EQ(mock->seen_card_hint_sum[b], 0.0f);
+            EXPECT_EQ(mock->seen_card_shining_sum[b], 0.0f);
+            EXPECT_EQ(mock->seen_fac_deal_sum[b], 0.0f);
+        }
+        EXPECT_EQ(resp["best_option_index"].get<int>(), 0);
+        EXPECT_NEAR(resp["options"][0]["score_mean"].get<double>(), exp_after_0, 1e-1);
+        EXPECT_NEAR(resp["options"][1]["score_mean"].get<double>(), exp_after_1, 1e-1);
+        EXPECT_GT(std::abs(exp_after_0 - exp_dec_0), 1000.0);
+
+        // Also confirm via AsyncBatchedUafEvaluator (live server path)
+        mock->reset();
+        auto batched = std::make_shared<AsyncBatchedUafEvaluator>(mock, BatchedEvalConfig{8, 1000});
+        auto eng_b = make_uaf_engine(batched);
+        const auto resp_b = eng_b->infer_event(req, db);
+        EXPECT_EQ(mock->seen_after_flags, (std::vector<float>{1.0f, 1.0f}));
+        EXPECT_EQ(resp_b["best_option_index"].get<int>(), 0);
+        EXPECT_NEAR(resp_b["options"][0]["score_mean"].get<double>(), exp_after_0, 1e-1);
+    }
+
+    // 2) pre_deal non-0S + supports_afterstate()==false -> hits V_dec (both 13-tok and 12-tok)
+    {
+        auto mock_13 = std::make_shared<EventRoutingMockEval>();
+        mock_13->tokens_n = kUafNumTokens;
+        mock_13->after_supported = false;
+        mock_13->route_via_decode = true;
+        auto eng_13 = make_uaf_engine(mock_13);
+
+        const auto req = make_event_req("pre_deal", 2048, 0, true, 20265702ULL);
+        const auto resp_13 = eng_13->infer_event(req, db);
+        EXPECT_EQ(mock_13->batch_calls, 1);
+        EXPECT_EQ(mock_13->seen_after_flags, (std::vector<float>{0.0f, 0.0f}));
+        EXPECT_EQ(resp_13["best_option_index"].get<int>(), 1);
+        EXPECT_NEAR(resp_13["options"][0]["score_mean"].get<double>(), exp_dec_0, 1e-1);
+        EXPECT_NEAR(resp_13["options"][1]["score_mean"].get<double>(), exp_dec_1, 1e-1);
+
+        auto mock_12 = std::make_shared<EventRoutingMockEval>();
+        mock_12->tokens_n = kUafV1NumTokens;
+        mock_12->after_supported = false;
+        mock_12->route_via_decode = true;
+        auto eng_12 = make_uaf_engine(mock_12);
+        const auto resp_12 = eng_12->infer_event(req, db);
+        EXPECT_EQ(mock_12->batch_calls, 1);
+        EXPECT_EQ(resp_12["best_option_index"].get<int>(), 1);
+        EXPECT_NEAR(resp_12["options"][0]["score_mean"].get<double>(), exp_dec_0, 1e-1);
+        EXPECT_NEAR(resp_12["options"][1]["score_mean"].get<double>(), exp_dec_1, 1e-1);
+    }
+
+    // 3) pre_deal heuristic fallback (eval == nullptr and !eval->is_ready()) re-deals per eval_seeds[r]
+    //    instead of reusing empty/stale training_distribution!
+    const auto req_pre_stacked = make_event_req("pre_deal", 128, 0, true, 20265703ULL);
+    const auto req_pre_empty = make_event_req("pre_deal", 128, 0, false, 20265703ULL);
+    const auto req_pre_diff_seed = make_event_req("pre_deal", 128, 0, true, 20265799ULL);
+    double ref_pre_mean0 = 0.0;
+    double ref_pre_mean1 = 0.0;
+    {
+        auto eng_no_nn = make_uaf_engine(nullptr);
+        const auto r_stacked = eng_no_nn->infer_event(req_pre_stacked, db);
+        const auto r_empty = eng_no_nn->infer_event(req_pre_empty, db);
+        ref_pre_mean0 = r_stacked["options"][0]["score_mean"].get<double>();
+        ref_pre_mean1 = r_stacked["options"][1]["score_mean"].get<double>();
+
+        // Bit-for-bit invariant to stale/stacked vs empty training_distribution & turn_colors
+        EXPECT_EQ(ref_pre_mean0, r_empty["options"][0]["score_mean"].get<double>());
+        EXPECT_EQ(ref_pre_mean1, r_empty["options"][1]["score_mean"].get<double>());
+        EXPECT_EQ(r_stacked["options"][0]["score_std"].get<double>(),
+                  r_empty["options"][0]["score_std"].get<double>());
+
+        // Multi-threaded pre_deal re-deal matches single-threaded deterministically
+        auto req_pre_mt = req_pre_stacked;
+        req_pre_mt["search_config"]["num_threads"] = 4;
+        const auto r_mt = eng_no_nn->infer_event(req_pre_mt, db);
+        EXPECT_EQ(ref_pre_mean0, r_mt["options"][0]["score_mean"].get<double>());
+        EXPECT_EQ(ref_pre_mean1, r_mt["options"][1]["score_mean"].get<double>());
+
+        // Different seed produces different eval_seeds[r] re-deals
+        const auto r_diff = eng_no_nn->infer_event(req_pre_diff_seed, db);
+        EXPECT_NE(ref_pre_mean0, r_diff["options"][0]["score_mean"].get<double>());
+
+        // Not-ready evaluator routes cleanly to heuristic pre_deal re-deal
+        auto mock_unready = std::make_shared<EventRoutingMockEval>();
+        mock_unready->ready = false;
+        auto eng_unready = make_uaf_engine(mock_unready);
+        const auto r_unready = eng_unready->infer_event(req_pre_stacked, db);
+        EXPECT_EQ(mock_unready->batch_calls, 0);
+        EXPECT_EQ(r_unready["options"][0]["score_mean"].get<double>(), ref_pre_mean0);
+
+        // Must differ from post_deal using the stacked 5-rainbow board
+        const auto req_post_stacked = make_event_req("post_deal", 128, 0, true, 20265703ULL);
+        const auto req_post_empty = make_event_req("post_deal", 128, 0, false, 20265703ULL);
+        const auto r_post_stacked = eng_no_nn->infer_event(req_post_stacked, db);
+        const auto r_post_empty = eng_no_nn->infer_event(req_post_empty, db);
+        EXPECT_NE(r_post_stacked["options"][0]["score_mean"].get<double>(), ref_pre_mean0);
+        EXPECT_NE(r_post_stacked["options"][0]["score_mean"].get<double>(),
+                  r_post_empty["options"][0]["score_mean"].get<double>());
+    }
+
+    // 4) Event V_after path NaN / Inf fallback protection (+ [uma_onnx] & [uma_mcts] warnings)
+    {
+        auto mock_nan = std::make_shared<EventRoutingMockEval>();
+        mock_nan->after_supported = true;
+        mock_nan->route_via_decode = true;
+        mock_nan->poison_after_nan = true;
+        auto eng_nan = make_uaf_engine(mock_nan);
+        auto req_fb = make_event_req("pre_deal", 128, 0, true, 20265703ULL);
+        std::string cap_nan;
+        nlohmann::json resp_nan;
+        {
+            ScopedCerrCapture cap;
+            resp_nan = eng_nan->infer_event(req_fb, db);
+            cap_nan = cap.str();
+        }
+        EXPECT_TRUE(cap_nan.find("[uma_onnx]") != std::string::npos);
+        EXPECT_TRUE(cap_nan.find("[uma_mcts]") != std::string::npos);
+        EXPECT_EQ(mock_nan->batch_calls, 1);
+        EXPECT_EQ(resp_nan["options"][0]["score_mean"].get<double>(), ref_pre_mean0);
+        EXPECT_EQ(resp_nan["options"][1]["score_mean"].get<double>(), ref_pre_mean1);
+
+        auto mock_inf = std::make_shared<EventRoutingMockEval>();
+        mock_inf->after_supported = true;
+        mock_inf->route_via_decode = true;
+        mock_inf->poison_after_inf_logstd = true;
+        auto eng_inf = make_uaf_engine(mock_inf);
+        std::string cap_inf;
+        nlohmann::json resp_inf;
+        {
+            ScopedCerrCapture cap;
+            resp_inf = eng_inf->infer_event(req_fb, db);
+            cap_inf = cap.str();
+        }
+        EXPECT_TRUE(cap_inf.find("[uma_onnx]") != std::string::npos);
+        EXPECT_TRUE(cap_inf.find("[uma_mcts]") != std::string::npos);
+        EXPECT_EQ(resp_inf["options"][0]["score_mean"].get<double>(), ref_pre_mean0);
+    }
+
+    // 5) post_deal and 0S boundary regressions
+    {
+        auto mock = std::make_shared<EventRoutingMockEval>();
+        mock->after_supported = true;
+        mock->route_via_decode = true;
+        auto eng = make_uaf_engine(mock);
+
+        // 5a) post_deal + non-0S -> stays on heuristic evaluate_event (0 NN calls)
+        const auto r_post_ns = eng->infer_event(make_event_req("post_deal", 128, 0, true, 20265703ULL), db);
+        EXPECT_EQ(mock->batch_calls, 0);
+        EXPECT_NE(r_post_ns["options"][0]["score_mean"].get<double>(), ref_pre_mean0);
+
+        // 5b) omitted event_phase (v2.1 compat) + non-0S -> defaults to post_deal (0 NN calls)
+        mock->reset();
+        const auto r_omit_ns = eng->infer_event(make_event_req("", 128, 0, true, 20265703ULL), db);
+        EXPECT_EQ(mock->batch_calls, 0);
+        EXPECT_EQ(r_omit_ns["options"][0]["score_mean"].get<double>(),
+                  r_post_ns["options"][0]["score_mean"].get<double>());
+
+        // 5c) post_deal + 0S -> NN V_dec (existing 0S semantics preserved)
+        mock->reset();
+        const auto r_post_0s = eng->infer_event(make_event_req("post_deal", 0, 0, true, 20265704ULL), db);
+        EXPECT_EQ(mock->batch_calls, 1);
+        EXPECT_EQ(mock->seen_after_flags, (std::vector<float>{0.0f, 0.0f}));
+        EXPECT_EQ(r_post_0s["best_option_index"].get<int>(), 1);
+        EXPECT_NEAR(r_post_0s["options"][0]["score_mean"].get<double>(), exp_dec_0, 1e-1);
+
+        // 5d) pre_deal + 0S + use_afterstate==0 -> NN V_after
+        mock->reset();
+        const auto r_pre_0s = eng->infer_event(make_event_req("pre_deal", 0, 0, true, 20265704ULL), db);
+        EXPECT_EQ(mock->batch_calls, 1);
+        EXPECT_EQ(mock->seen_after_flags, (std::vector<float>{1.0f, 1.0f}));
+        EXPECT_EQ(r_pre_0s["best_option_index"].get<int>(), 0);
+        EXPECT_NEAR(r_pre_0s["options"][0]["score_mean"].get<double>(), exp_after_0, 1e-1);
     }
 }
 

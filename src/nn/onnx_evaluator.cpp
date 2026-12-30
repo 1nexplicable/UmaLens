@@ -256,9 +256,15 @@ HardwareProbeInfo probe_hardware_info() {
     return info;
 }
 
+#ifdef UMA_ENABLE_ONNXRUNTIME
+Ort::Env& shared_ort_env() {
+    static Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "uma_uaf_eval"};
+    return env;
+}
+#endif
+
 struct OnnxUafEvaluator::Impl {
 #ifdef UMA_ENABLE_ONNXRUNTIME
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "uma_uaf_eval"};
     std::unique_ptr<Ort::Session> session;
     std::string input_name;
     std::array<std::string, 4> output_names;
@@ -267,6 +273,78 @@ struct OnnxUafEvaluator::Impl {
     bool use_dml = false;
     bool use_cuda = false;
     mutable std::mutex run_mutex;
+
+    // Reusable CUDA pinned host buffers + IoBinding for fast DMA H2D/D2H transfers.
+    mutable bool cuda_pinned_ready = false;
+    mutable bool cuda_pinned_failed = false;
+    mutable std::unique_ptr<Ort::MemoryInfo> pinned_mem_info;
+    mutable std::unique_ptr<Ort::Allocator> pinned_alloc;
+    mutable std::unique_ptr<Ort::IoBinding> io_binding;
+    mutable int pinned_capacity = 0;
+    mutable void* pinned_in_buf = nullptr;
+    mutable std::array<void*, 4> pinned_out_bufs{{nullptr, nullptr, nullptr, nullptr}};
+
+    void release_pinned_buffers() noexcept {
+        if (pinned_alloc) {
+            if (pinned_in_buf) {
+                pinned_alloc->Free(pinned_in_buf);
+                pinned_in_buf = nullptr;
+            }
+            for (void*& p : pinned_out_bufs) {
+                if (p) {
+                    pinned_alloc->Free(p);
+                    p = nullptr;
+                }
+            }
+        }
+        pinned_capacity = 0;
+    }
+
+    ~Impl() {
+        io_binding.reset();
+        release_pinned_buffers();
+        pinned_alloc.reset();
+        pinned_mem_info.reset();
+        session.reset();
+    }
+
+    bool ensure_cuda_pinned_buffers(int batch_size, int eval_stride) const {
+        if (!use_cuda || !session || cuda_pinned_failed) return false;
+        try {
+            if (!cuda_pinned_ready) {
+                pinned_mem_info = std::make_unique<Ort::MemoryInfo>(
+                    "CudaPinned", OrtArenaAllocator, 0, OrtMemTypeDefault);
+                pinned_alloc = std::make_unique<Ort::Allocator>(*session, *pinned_mem_info);
+                io_binding = std::make_unique<Ort::IoBinding>(*session);
+                cuda_pinned_ready = true;
+            }
+            if (batch_size > pinned_capacity) {
+                const int new_cap = std::max(batch_size, std::max(64, pinned_capacity * 2));
+                const_cast<Impl*>(this)->release_pinned_buffers();
+                const std::size_t in_bytes =
+                    static_cast<std::size_t>(new_cap) * static_cast<std::size_t>(eval_stride) * sizeof(float);
+                pinned_in_buf = pinned_alloc->Alloc(in_bytes);
+                const std::array<int64_t, 4> dims4 = {kUafPolicySize, 2, 2, 6};
+                const std::array<int64_t, 4> dims3 = {kUafPolicySize, 2, 6, 0};
+                const auto& dims = (output_count == 4) ? dims4 : dims3;
+                for (std::size_t i = 0; i < output_count; ++i) {
+                    const std::size_t out_bytes =
+                        static_cast<std::size_t>(new_cap) * static_cast<std::size_t>(dims[i]) * sizeof(float);
+                    pinned_out_bufs[i] = pinned_alloc->Alloc(out_bytes);
+                }
+                pinned_capacity = new_cap;
+            }
+            return pinned_in_buf != nullptr;
+        } catch (...) {
+            const_cast<Impl*>(this)->release_pinned_buffers();
+            io_binding.reset();
+            pinned_alloc.reset();
+            pinned_mem_info.reset();
+            cuda_pinned_ready = false;
+            cuda_pinned_failed = true;
+            return false;
+        }
+    }
 #endif
 };
 
@@ -296,7 +374,7 @@ OnnxUafEvaluator::OnnxUafEvaluator(
             OrtStatus* cuda_status = Ort::GetApi().CreateCUDAProviderOptions(&cuda_opts);
             if (cuda_status == nullptr && cuda_opts != nullptr) {
                 const char* keys[] = {"device_id", "cudnn_conv_algo_search", "do_copy_in_default_stream"};
-                const char* values[] = {"0", "HEURISTIC", "1"};
+                const char* values[] = {"0", "HEURISTIC", "0"};
                 cuda_status = Ort::GetApi().UpdateCUDAProviderOptions(cuda_opts, keys, values, 3);
                 if (cuda_status == nullptr) {
                     cuda_status = Ort::GetApi().SessionOptionsAppendExecutionProvider_CUDA_V2(opts, cuda_opts);
@@ -337,9 +415,9 @@ OnnxUafEvaluator::OnnxUafEvaluator(
 
 #ifdef _WIN32
         const std::wstring wpath = std::filesystem::path(model_path_).wstring();
-        impl_->session = std::make_unique<Ort::Session>(impl_->env, wpath.c_str(), opts);
+        impl_->session = std::make_unique<Ort::Session>(shared_ort_env(), wpath.c_str(), opts);
 #else
-        impl_->session = std::make_unique<Ort::Session>(impl_->env, model_path_.c_str(), opts);
+        impl_->session = std::make_unique<Ort::Session>(shared_ort_env(), model_path_.c_str(), opts);
 #endif
 
         Ort::AllocatorWithDefaultOptions alloc;
@@ -578,13 +656,71 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
         return false;
     }
     try {
-        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         const std::array<int64_t, 3> shape3d = {batch_size, num_tokens_, kUafTokenDim};
         const std::array<int64_t, 2> shape2d = {batch_size, eval_stride_};
         const int64_t* shape_ptr = impl_->input_is_3d ? shape3d.data() : shape2d.data();
         const std::size_t shape_len = impl_->input_is_3d ? shape3d.size() : shape2d.size();
-
         const std::size_t elem_count = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(eval_stride_);
+
+        // Fast path for CUDA EP: Pinned host memory + Ort::IoBinding (DMA H2D/D2H, zero output allocs).
+        if (impl_->use_cuda) {
+            std::lock_guard<std::mutex> lk(impl_->run_mutex);
+            if (impl_->ensure_cuda_pinned_buffers(batch_size, eval_stride_)) {
+                float* pinned_in = static_cast<float*>(impl_->pinned_in_buf);
+                std::copy_n(tokens_batch, elem_count, pinned_in);
+
+                Ort::Value in_tensor = Ort::Value::CreateTensor<float>(
+                    *impl_->pinned_mem_info,
+                    pinned_in,
+                    elem_count,
+                    shape_ptr,
+                    shape_len);
+
+                impl_->io_binding->ClearBoundInputs();
+                impl_->io_binding->ClearBoundOutputs();
+                impl_->io_binding->BindInput(impl_->input_name.c_str(), in_tensor);
+
+                const std::array<int64_t, 4> dims4 = {kUafPolicySize, 2, 2, 6};
+                const std::array<int64_t, 4> dims3 = {kUafPolicySize, 2, 6, 0};
+                const auto& dims = (impl_->output_count == 4) ? dims4 : dims3;
+
+                std::array<Ort::Value, 4> out_tensors{
+                    Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr}};
+                for (std::size_t i = 0; i < impl_->output_count; ++i) {
+                    const std::array<int64_t, 2> oshape = {batch_size, dims[i]};
+                    const std::size_t oelems = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(dims[i]);
+                    out_tensors[i] = Ort::Value::CreateTensor<float>(
+                        *impl_->pinned_mem_info,
+                        static_cast<float*>(impl_->pinned_out_bufs[i]),
+                        oelems,
+                        oshape.data(),
+                        oshape.size());
+                    impl_->io_binding->BindOutput(impl_->output_names[i].c_str(), out_tensors[i]);
+                }
+
+                impl_->session->Run(Ort::RunOptions{nullptr}, *impl_->io_binding);
+                impl_->io_binding->SynchronizeOutputs();
+
+                if (impl_->output_count == 4) {
+                    decode_uaf_eval_outputs(
+                        static_cast<const float*>(impl_->pinned_out_bufs[0]),
+                        static_cast<const float*>(impl_->pinned_out_bufs[1]),
+                        static_cast<const float*>(impl_->pinned_out_bufs[2]),
+                        static_cast<const float*>(impl_->pinned_out_bufs[3]),
+                        batch_size, out_batch, aux_mode_, tokens_batch, eval_stride_, true);
+                } else {
+                    decode_uaf_eval_outputs(
+                        static_cast<const float*>(impl_->pinned_out_bufs[0]),
+                        static_cast<const float*>(impl_->pinned_out_bufs[1]),
+                        nullptr,
+                        static_cast<const float*>(impl_->pinned_out_bufs[2]),
+                        batch_size, out_batch, aux_mode_, tokens_batch, eval_stride_, false);
+                }
+                return true;
+            }
+        }
+
+        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         Ort::Value in_tensor = Ort::Value::CreateTensor<float>(
             mem,
             const_cast<float*>(tokens_batch),
@@ -661,30 +797,28 @@ bool OnnxUafEvaluator::evaluate_batch(const float* tokens_batch, int batch_size,
 }
 
 struct AsyncBatchedUafEvaluator::Impl {
-    struct BatchItem {
-        const float* tokens = nullptr;
+    struct ActiveSlice {
+        AsyncEvalTicket* ticket = nullptr;
+        int offset = 0;
         int count = 0;
-        UafEvalOutput* out = nullptr;
-        bool done = false;
-        bool ok = false;
     };
 
-    std::shared_ptr<const IUafEvaluator> inner;
+    std::vector<std::shared_ptr<const IUafEvaluator>> inners;
     int eval_stride = kUafInputFloats;
     BatchedEvalConfig cfg;
     mutable std::mutex mu;
     mutable std::condition_variable cv_worker;
     mutable std::condition_variable cv_done;
-    std::deque<BatchItem*> queue;
+    std::deque<AsyncEvalTicket*> queue;
     bool stop = false;
-    std::atomic<bool> stop_flag{false};
-    std::atomic<int> queued_items{0};
-    std::thread worker;
+    int queued_items = 0;
+    std::vector<std::thread> workers;
     uint64_t total_items = 0;
     uint64_t total_batches = 0;
 
-    void worker_loop() {
-        std::vector<BatchItem*> active;
+    void worker_loop(std::size_t worker_idx) {
+        const IUafEvaluator* eval = inners[worker_idx].get();
+        std::vector<ActiveSlice> active;
         std::vector<float> packed_tokens;
         std::vector<UafEvalOutput> packed_out;
 
@@ -699,32 +833,36 @@ struct AsyncBatchedUafEvaluator::Impl {
                     return;
                 }
 
-                if (cfg.max_wait_us > 0 && queued_items.load(std::memory_order_acquire) < cfg.max_batch_size) {
+                if (cfg.max_wait_us > 0 && queued_items < cfg.max_batch_size && !stop) {
                     const auto deadline =
                         std::chrono::steady_clock::now() + std::chrono::microseconds(cfg.max_wait_us);
-                    lk.unlock();
-                    while (!stop_flag.load(std::memory_order_acquire) &&
-                           queued_items.load(std::memory_order_acquire) < cfg.max_batch_size &&
-                           std::chrono::steady_clock::now() < deadline) {
-                        std::this_thread::yield();
-                    }
-                    lk.lock();
+                    cv_worker.wait_until(lk, deadline, [&] {
+                        return stop || queued_items >= cfg.max_batch_size;
+                    });
                 }
 
-                while (!queue.empty()) {
-                    BatchItem* front = queue.front();
-                    if (!active.empty() && batch_items + front->count > cfg.max_batch_size) {
-                        break;
+                while (!queue.empty() && batch_items < cfg.max_batch_size) {
+                    AsyncEvalTicket* front = queue.front();
+                    const int remaining = front->count - front->dispatched;
+                    if (remaining <= 0) {
+                        queue.pop_front();
+                        continue;
                     }
-                    queue.pop_front();
-                    active.push_back(front);
-                    batch_items += front->count;
-                    if (batch_items >= cfg.max_batch_size) {
-                        break;
+                    const int space = cfg.max_batch_size - batch_items;
+                    const int take = std::min(remaining, space);
+                    active.push_back(ActiveSlice{front, front->dispatched, take});
+                    front->dispatched += take;
+                    batch_items += take;
+                    if (front->dispatched >= front->count) {
+                        queue.pop_front();
                     }
                 }
                 if (batch_items > 0) {
-                    queued_items.fetch_sub(batch_items, std::memory_order_release);
+                    queued_items -= batch_items;
+                }
+                // Wake another idle worker immediately if substantial work remains in queue.
+                if (!queue.empty() && inners.size() > 1) {
+                    cv_worker.notify_one();
                 }
             }
 
@@ -739,35 +877,46 @@ struct AsyncBatchedUafEvaluator::Impl {
                 packed_out.resize(static_cast<std::size_t>(batch_items));
 
                 int offset = 0;
-                for (const BatchItem* item : active) {
-                    const std::size_t elems = static_cast<std::size_t>(item->count) * stride;
+                for (const ActiveSlice& sl : active) {
+                    const std::size_t elems = static_cast<std::size_t>(sl.count) * stride;
                     std::copy_n(
-                        item->tokens,
+                        sl.ticket->tokens + static_cast<std::size_t>(sl.offset) * stride,
                         elems,
                         packed_tokens.data() + static_cast<std::size_t>(offset) * stride);
-                    offset += item->count;
+                    offset += sl.count;
                 }
 
-                ok = inner->evaluate_batch(packed_tokens.data(), batch_items, packed_out.data());
+                ok = eval->evaluate_batch(packed_tokens.data(), batch_items, packed_out.data());
             } catch (...) {
                 ok = false;
             }
 
+            bool any_completed = false;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 int out_off = 0;
-                for (BatchItem* item : active) {
+                for (const ActiveSlice& sl : active) {
                     if (ok) {
-                        std::copy_n(packed_out.data() + out_off, static_cast<std::size_t>(item->count), item->out);
+                        std::copy_n(
+                            packed_out.data() + out_off,
+                            static_cast<std::size_t>(sl.count),
+                            sl.ticket->out + sl.offset);
+                    } else {
+                        sl.ticket->ok = false;
                     }
-                    out_off += item->count;
-                    item->ok = ok;
-                    item->done = true;
+                    out_off += sl.count;
+                    sl.ticket->completed += sl.count;
+                    if (sl.ticket->completed >= sl.ticket->count) {
+                        sl.ticket->done = true;
+                        any_completed = true;
+                    }
                 }
                 total_items += static_cast<uint64_t>(batch_items);
                 total_batches += 1ULL;
             }
-            cv_done.notify_all();
+            if (any_completed) {
+                cv_done.notify_all();
+            }
         }
     }
 };
@@ -775,20 +924,41 @@ struct AsyncBatchedUafEvaluator::Impl {
 AsyncBatchedUafEvaluator::AsyncBatchedUafEvaluator(
     std::shared_ptr<const IUafEvaluator> inner,
     BatchedEvalConfig config)
+    : AsyncBatchedUafEvaluator(
+          inner ? std::vector<std::shared_ptr<const IUafEvaluator>>{std::move(inner)}
+                : std::vector<std::shared_ptr<const IUafEvaluator>>{},
+          config) {}
+
+AsyncBatchedUafEvaluator::AsyncBatchedUafEvaluator(
+    std::vector<std::shared_ptr<const IUafEvaluator>> inners,
+    BatchedEvalConfig config)
     : impl_(std::make_unique<Impl>()) {
-    impl_->inner = std::move(inner);
     impl_->cfg.max_batch_size = std::max(1, config.max_batch_size);
     impl_->cfg.max_wait_us = std::max(0, config.max_wait_us);
 
-    if (impl_->inner && impl_->inner->is_ready()) {
-        impl_->eval_stride = std::max(kUafTokenDim, impl_->inner->eval_stride());
+    for (auto& ev : inners) {
+        if (ev && ev->is_ready()) {
+            impl_->inners.push_back(std::move(ev));
+        }
+    }
+
+    if (!impl_->inners.empty()) {
+        impl_->eval_stride = std::max(kUafTokenDim, impl_->inners.front()->eval_stride());
         ready_ = true;
-        backend_name_ = std::string(impl_->inner->backend_name()) + " [batched]";
-        impl_->worker = std::thread(&Impl::worker_loop, impl_.get());
+        backend_name_ = std::string(impl_->inners.front()->backend_name()) +
+                        (impl_->inners.size() > 1
+                             ? (" [batched x" + std::to_string(impl_->inners.size()) + "]")
+                             : " [batched]");
+        impl_->workers.reserve(impl_->inners.size());
+        for (std::size_t i = 0; i < impl_->inners.size(); ++i) {
+            impl_->workers.emplace_back(&Impl::worker_loop, impl_.get(), i);
+        }
     } else {
-        impl_->eval_stride = impl_->inner ? impl_->inner->eval_stride() : kUafInputFloats;
+        impl_->eval_stride = kUafInputFloats;
         ready_ = false;
-        backend_name_ = impl_->inner ? std::string(impl_->inner->backend_name()) : "none (pure_mcts)";
+        backend_name_ = (!inners.empty() && inners.front())
+            ? std::string(inners.front()->backend_name())
+            : "none (pure_mcts)";
     }
 }
 
@@ -797,55 +967,73 @@ AsyncBatchedUafEvaluator::~AsyncBatchedUafEvaluator() {
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->stop = true;
-        impl_->stop_flag.store(true, std::memory_order_release);
     }
     impl_->cv_worker.notify_all();
-    if (impl_->worker.joinable()) {
-        impl_->worker.join();
+    for (auto& w : impl_->workers) {
+        if (w.joinable()) {
+            w.join();
+        }
     }
+}
+
+bool AsyncBatchedUafEvaluator::submit_batch(AsyncEvalTicket& ticket) const {
+    if (!ready_ || !impl_ || !ticket.tokens || !ticket.out || ticket.count <= 0) {
+        ticket.ok = false;
+        ticket.done = true;
+        return false;
+    }
+    ticket.dispatched = 0;
+    ticket.completed = 0;
+    ticket.ok = true;
+    ticket.done = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->stop) {
+            ticket.ok = false;
+            ticket.done = true;
+            return false;
+        }
+        const bool was_empty = impl_->queue.empty();
+        impl_->queue.push_back(&ticket);
+        impl_->queued_items += ticket.count;
+        if (was_empty || impl_->queued_items >= impl_->cfg.max_batch_size) {
+            impl_->cv_worker.notify_one();
+        }
+    }
+    return true;
+}
+
+bool AsyncBatchedUafEvaluator::wait_batch(AsyncEvalTicket& ticket) const {
+    if (!impl_) return false;
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    impl_->cv_done.wait(lk, [&] { return ticket.done || impl_->stop; });
+    return ticket.done && ticket.ok;
 }
 
 bool AsyncBatchedUafEvaluator::evaluate_batch(
     const float* tokens_batch,
     int batch_size,
     UafEvalOutput* out_batch) const {
-    if (!ready_ || !impl_ || !tokens_batch || !out_batch || batch_size <= 0) {
+    AsyncEvalTicket ticket;
+    ticket.tokens = tokens_batch;
+    ticket.count = batch_size;
+    ticket.out = out_batch;
+    if (!submit_batch(ticket)) {
         return false;
     }
-
-    const std::size_t stride = static_cast<std::size_t>(impl_->eval_stride);
-    int offset = 0;
-    while (offset < batch_size) {
-        const int chunk = std::min(impl_->cfg.max_batch_size, batch_size - offset);
-        Impl::BatchItem item;
-        item.tokens = tokens_batch + static_cast<std::size_t>(offset) * stride;
-        item.count = chunk;
-        item.out = out_batch + offset;
-
-        {
-            std::unique_lock<std::mutex> lk(impl_->mu);
-            if (impl_->stop) return false;
-            impl_->queue.push_back(&item);
-            impl_->queued_items.fetch_add(chunk, std::memory_order_release);
-            impl_->cv_worker.notify_one();
-            impl_->cv_done.wait(lk, [&] { return item.done; });
-            if (!item.ok) return false;
-        }
-        offset += chunk;
-    }
-    return true;
+    return wait_batch(ticket);
 }
 
 int AsyncBatchedUafEvaluator::num_tokens() const noexcept {
-    return (impl_ && impl_->inner) ? impl_->inner->num_tokens() : kUafNumTokens;
+    return (impl_ && !impl_->inners.empty()) ? impl_->inners.front()->num_tokens() : kUafNumTokens;
 }
 
 bool AsyncBatchedUafEvaluator::supports_afterstate() const noexcept {
-    return (impl_ && impl_->inner) ? impl_->inner->supports_afterstate() : false;
+    return (impl_ && !impl_->inners.empty()) ? impl_->inners.front()->supports_afterstate() : false;
 }
 
 UafAuxMode AsyncBatchedUafEvaluator::aux_mode() const noexcept {
-    return (impl_ && impl_->inner) ? impl_->inner->aux_mode() : UafAuxMode::Absolute;
+    return (impl_ && !impl_->inners.empty()) ? impl_->inners.front()->aux_mode() : UafAuxMode::Absolute;
 }
 
 BatchedEvalStats AsyncBatchedUafEvaluator::stats() const {

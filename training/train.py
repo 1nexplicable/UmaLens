@@ -6,7 +6,7 @@ import argparse
 import math
 import os
 import time
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Tuple
 
 try:
     from training.dataset import (
@@ -420,13 +420,413 @@ def run_epoch(
     return metrics
 
 
-def _make_adamw(model: torch.nn.Module, lr: float, weight_decay: float, device: torch.device) -> torch.optim.AdamW:
+def _make_adamw(
+    model: torch.nn.Module,
+    lr: float | torch.Tensor,
+    weight_decay: float,
+    device: torch.device,
+    *,
+    capturable: bool = False,
+) -> torch.optim.AdamW:
     if device.type == "cuda":
         try:
-            return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay, fused=True)
+            return torch.optim.AdamW(
+                model.parameters(),
+                lr=lr,
+                weight_decay=weight_decay,
+                fused=True,
+                capturable=capturable,
+            )
         except Exception:
-            pass
+            if capturable:
+                return torch.optim.AdamW(
+                    model.parameters(),
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    capturable=True,
+                )
     return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+
+def _compute_step_losses(
+    model: torch.nn.Module,
+    tokens: torch.Tensor,
+    legal_mask: torch.Tensor,
+    policy_target: torch.Tensor,
+    value_target: torch.Tensor,
+    final_stats: torch.Tensor | None,
+    final_pt: torch.Tensor | None,
+    root_q_target: torch.Tensor | None,
+    has_root_q: torch.Tensor | None,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    use_amp: bool,
+    is_train: bool,
+    ref_model: torch.nn.Module | None,
+    awr_beta: float,
+    kl_coef: float,
+    value_loss_weight: float,
+    root_q_alpha: float,
+    value_huber_beta: float,
+    resolved_aux: str,
+    npc_missing_prob: float,
+    force_npc_mask: bool,
+    aug_generator: torch.Generator | None,
+    use_afterstate: bool,
+    w_after: float,
+    eff_after_beta: float,
+    precomputed_aux: torch.Tensor | None = None,
+) -> Tuple[torch.Tensor, ...]:
+    if (is_train and npc_missing_prob > 0.0) or force_npc_mask:
+        tokens_dec = apply_npc_missingness_aug(
+            tokens,
+            npc_missing_prob if is_train else 0.0,
+            generator=aug_generator,
+            force_mask=force_npc_mask,
+        )
+    else:
+        tokens_dec = tokens
+
+    bsz = int(tokens_dec.shape[0])
+    if use_afterstate:
+        tokens_after = apply_afterstate_mask(tokens_dec)
+        tokens_2b = torch.cat([tokens_dec, tokens_after], dim=0)
+    else:
+        tokens_2b = tokens_dec
+
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        if use_afterstate:
+            outs_2b = model(tokens_2b)
+            if len(outs_2b) != 4:
+                raise ValueError(
+                    f"has_afterstate=True requires a 4-output model, got {len(outs_2b)} outputs."
+                )
+            p_logits_2b, v_dec_2b, v_after_2b, a_out_2b = outs_2b
+            p_logits = p_logits_2b[:bsz]
+            v_out = v_dec_2b[:bsz]
+            v_after_out = v_after_2b[bsz:]
+            a_out_dec = a_out_2b[:bsz]
+            a_out_after = a_out_2b[bsz:]
+        else:
+            outs = model(tokens_dec)
+            if len(outs) != 3:
+                raise ValueError(
+                    f"has_afterstate=False requires a 3-output model, got {len(outs)} outputs."
+                )
+            p_logits, v_out, a_out = outs
+            v_after_out = None
+            a_out_dec = a_out
+            a_out_after = None
+
+        if ref_model is not None:
+            with torch.no_grad():
+                ref_outs = ref_model(tokens_dec)
+                ref_p_logits, ref_v_out = ref_outs[0], ref_outs[1]
+
+    if final_stats is not None and final_pt is not None:
+        aux_target = compute_aux_target(tokens_dec, final_stats, final_pt, resolved_aux)
+    elif resolved_aux == "absolute" and precomputed_aux is not None:
+        aux_target = precomputed_aux.to(device, non_blocking=True).float()
+    else:
+        raise ValueError(
+            "Batch missing raw final_stats/final_pt required to compute aux_target in residual mode."
+        )
+
+    if ref_model is not None:
+        adv = (value_target.float() - ref_v_out[:, 0].float()).clamp(-2.0, 2.0)
+        w = torch.exp(float(awr_beta) * adv).clamp(0.25, 4.0)
+        w = w / w.mean().clamp_min(1e-6)
+
+        masked_logits = p_logits.float().masked_fill(~legal_mask, float("-inf"))
+        log_probs = F.log_softmax(masked_logits, dim=-1)
+        per_ce = -torch.where(legal_mask, policy_target.float() * log_probs, 0.0).sum(dim=-1)
+        l_pol = (w * per_ce).mean()
+
+        ref_masked = ref_p_logits.float().masked_fill(~legal_mask, float("-inf"))
+        ref_probs = F.softmax(ref_masked, dim=-1)
+        ref_log_probs = F.log_softmax(ref_masked, dim=-1)
+        l_kl = torch.where(legal_mask, ref_probs * (ref_log_probs - log_probs), 0.0).sum(dim=-1).mean()
+    else:
+        l_pol = masked_policy_loss(p_logits.float(), legal_mask, policy_target.float())
+        l_kl = torch.zeros((), device=device, dtype=torch.float32)
+
+    rq_f = root_q_target.float() if root_q_target is not None else None
+    l_val_dec = gaussian_value_loss(
+        v_out.float(),
+        value_target.float(),
+        root_q_target=rq_f,
+        has_root_q=has_root_q,
+        root_q_alpha=root_q_alpha,
+        huber_beta=value_huber_beta,
+    )
+    val_dec_mae = (v_out[:, 0].float() - value_target.float()).abs().mean()
+    if use_afterstate:
+        assert v_after_out is not None and a_out_after is not None
+        l_val_after = gaussian_value_loss(
+            v_after_out.float(),
+            value_target.float(),
+            root_q_target=rq_f,
+            has_root_q=has_root_q,
+            root_q_alpha=root_q_alpha,
+            huber_beta=eff_after_beta,
+        )
+        l_val = (1.0 - w_after) * l_val_dec + w_after * l_val_after
+        val_after_mae = (v_after_out[:, 0].float() - value_target.float()).abs().mean()
+        after_minus_dec = (v_after_out[:, 0].float() - v_out[:, 0].float()).mean()
+        l_aux = 0.5 * (
+            F.smooth_l1_loss(a_out_dec.float(), aux_target.float(), beta=0.1)
+            + F.smooth_l1_loss(a_out_after.float(), aux_target.float(), beta=0.1)
+        )
+    else:
+        l_val_after = torch.zeros((), device=device, dtype=torch.float32)
+        l_val = l_val_dec
+        val_after_mae = torch.zeros((), device=device, dtype=torch.float32)
+        after_minus_dec = torch.zeros((), device=device, dtype=torch.float32)
+        l_aux = F.smooth_l1_loss(a_out_dec.float(), aux_target.float(), beta=0.1)
+
+    loss = (
+        l_pol
+        + (float(kl_coef) * l_kl if ref_model is not None else 0.0)
+        + float(value_loss_weight) * l_val
+        + 0.5 * l_aux
+    )
+    return loss, l_pol, l_kl, l_val, l_val_dec, l_val_after, val_dec_mae, val_after_mae, after_minus_dec, l_aux
+
+
+class CudaGraphTrainRunner:
+    """Captures the full GPU-resident training step (gather + aug + fwd + loss + bwd + clip + AdamW) in a CUDA Graph."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        train_loader: UafTensorBatcher,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        *,
+        amp_dtype: torch.dtype | None,
+        ref_model: torch.nn.Module | None,
+        awr_beta: float,
+        kl_coef: float,
+        value_loss_weight: float,
+        root_q_alpha: float,
+        value_huber_beta: float,
+        aux_mode: str,
+        npc_missing_prob: float,
+        aug_generator: torch.Generator | None,
+        has_afterstate: bool,
+        afterstate_value_weight: float,
+        afterstate_huber_beta: float,
+    ) -> None:
+        self.model = model
+        self.train_loader = train_loader
+        self.optimizer = optimizer
+        self.device = device
+        self.amp_dtype = amp_dtype
+        self.use_amp = device.type == "cuda" and amp_dtype is not None
+        self.ref_model = ref_model
+        self.awr_beta = float(awr_beta)
+        self.kl_coef = float(kl_coef)
+        self.value_loss_weight = float(value_loss_weight)
+        self.root_q_alpha = float(root_q_alpha)
+        self.value_huber_beta = float(value_huber_beta)
+        self.resolved_aux = str(aux_mode).lower()
+        self.npc_missing_prob = float(npc_missing_prob)
+        self.aug_generator = aug_generator
+        self.use_afterstate = bool(has_afterstate)
+        self.w_after = float(afterstate_value_weight)
+        self.eff_after_beta = (
+            float(value_huber_beta) if float(afterstate_huber_beta) < 0.0 else float(afterstate_huber_beta)
+        )
+
+        bs = int(train_loader.batch_size)
+        self.batch_size = bs
+        self.static_idx = torch.arange(bs, dtype=torch.long, device=device)
+
+        self.total_loss = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_pol = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_kl = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_val = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_val_dec = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_val_after = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_val_mae = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_val_after_mae = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_after_minus_dec = torch.zeros((), device=device, dtype=torch.float32)
+        self.total_aux = torch.zeros((), device=device, dtype=torch.float32)
+
+        # Pre-initialize AdamW state tensors and parameter gradients so graph capture
+        # performs zero lazy allocations and warmup performs zero unwanted weight updates.
+        for group in optimizer.param_groups:
+            for p in group["params"]:
+                if not p.requires_grad:
+                    continue
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                st = optimizer.state[p]
+                if len(st) == 0:
+                    st["step"] = torch.zeros((), dtype=torch.float32, device=device)
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = torch.zeros_like(p)
+                    if group.get("amsgrad", False):
+                        st["max_exp_avg_sq"] = torch.zeros_like(p)
+
+        self.model.train(True)
+        # Warm up cuBLAS / cuDNN / SDPA workspaces on a side stream (no optimizer.step).
+        capture_stream = torch.cuda.Stream(device=device)
+        capture_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(capture_stream):
+            for _ in range(2):
+                self.optimizer.zero_grad(set_to_none=False)
+                step_out = self._forward_loss_from_idx(self.static_idx)
+                step_out[0].backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 2.0)
+            self.optimizer.zero_grad(set_to_none=False)
+        torch.cuda.current_stream(device).wait_stream(capture_stream)
+
+        # Capture the complete fixed-shape training step into a single CUDA Graph.
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(capture_stream):
+            with torch.cuda.graph(self.graph, stream=capture_stream):
+                self.optimizer.zero_grad(set_to_none=False)
+                (
+                    loss,
+                    l_pol,
+                    l_kl,
+                    l_val,
+                    l_val_dec,
+                    l_val_after,
+                    val_dec_mae,
+                    val_after_mae,
+                    after_minus_dec,
+                    l_aux,
+                ) = self._forward_loss_from_idx(self.static_idx)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 2.0)
+                self.optimizer.step()
+                self.total_loss.add_(loss.detach())
+                self.total_pol.add_(l_pol.detach())
+                self.total_kl.add_(l_kl.detach())
+                self.total_val.add_(l_val.detach())
+                self.total_val_dec.add_(l_val_dec.detach())
+                self.total_val_after.add_(l_val_after.detach())
+                self.total_val_mae.add_(val_dec_mae.detach())
+                self.total_val_after_mae.add_(val_after_mae.detach())
+                self.total_after_minus_dec.add_(after_minus_dec.detach())
+                self.total_aux.add_(l_aux.detach())
+        torch.cuda.current_stream(device).wait_stream(capture_stream)
+
+    def _forward_loss_from_idx(self, idx: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        tl = self.train_loader
+        return _compute_step_losses(
+            self.model,
+            tl.tokens.index_select(0, idx),
+            tl.legal_mask.index_select(0, idx),
+            tl.policy_target.index_select(0, idx),
+            tl.value_target.index_select(0, idx),
+            tl.final_stats.index_select(0, idx),
+            tl.final_pt.index_select(0, idx),
+            tl.root_q_target.index_select(0, idx),
+            tl.has_root_q.index_select(0, idx),
+            device=self.device,
+            amp_dtype=self.amp_dtype,
+            use_amp=self.use_amp,
+            is_train=True,
+            ref_model=self.ref_model,
+            awr_beta=self.awr_beta,
+            kl_coef=self.kl_coef,
+            value_loss_weight=self.value_loss_weight,
+            root_q_alpha=self.root_q_alpha,
+            value_huber_beta=self.value_huber_beta,
+            resolved_aux=self.resolved_aux,
+            npc_missing_prob=self.npc_missing_prob,
+            force_npc_mask=False,
+            aug_generator=self.aug_generator,
+            use_afterstate=self.use_afterstate,
+            w_after=self.w_after,
+            eff_after_beta=self.eff_after_beta,
+        )
+
+    def run_epoch(self) -> Dict[str, float]:
+        self.model.train(True)
+        self.total_loss.zero_()
+        self.total_pol.zero_()
+        self.total_kl.zero_()
+        self.total_val.zero_()
+        self.total_val_dec.zero_()
+        self.total_val_after.zero_()
+        self.total_val_mae.zero_()
+        self.total_val_after_mae.zero_()
+        self.total_after_minus_dec.zero_()
+        self.total_aux.zero_()
+
+        tl = self.train_loader
+        n = tl.num_samples
+        bs = self.batch_size
+        perm = torch.randperm(n, generator=tl._gen, device=self.device)
+        full_limit = (n // bs) * bs
+        n_batches = 0
+
+        for start in range(0, full_limit, bs):
+            self.static_idx.copy_(perm[start : start + bs])
+            self.graph.replay()
+            n_batches += 1
+
+        if not tl.drop_last and full_limit < n:
+            rem_idx = perm[full_limit:n]
+            self.optimizer.zero_grad(set_to_none=False)
+            (
+                loss,
+                l_pol,
+                l_kl,
+                l_val,
+                l_val_dec,
+                l_val_after,
+                val_dec_mae,
+                val_after_mae,
+                after_minus_dec,
+                l_aux,
+            ) = self._forward_loss_from_idx(rem_idx)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 2.0)
+            self.optimizer.step()
+            self.total_loss.add_(loss.detach())
+            self.total_pol.add_(l_pol.detach())
+            self.total_kl.add_(l_kl.detach())
+            self.total_val.add_(l_val.detach())
+            self.total_val_dec.add_(l_val_dec.detach())
+            self.total_val_after.add_(l_val_after.detach())
+            self.total_val_mae.add_(val_dec_mae.detach())
+            self.total_val_after_mae.add_(val_after_mae.detach())
+            self.total_after_minus_dec.add_(after_minus_dec.detach())
+            self.total_aux.add_(l_aux.detach())
+            n_batches += 1
+
+        denom = max(1, n_batches)
+        metrics: Dict[str, float] = {
+            "loss": float(self.total_loss.item()) / denom,
+            "policy": float(self.total_pol.item()) / denom,
+            "kl": float(self.total_kl.item()) / denom,
+            "value": float(self.total_val.item()) / denom,
+            "val_mae": float(self.total_val_mae.item()) / denom,
+            "aux": float(self.total_aux.item()) / denom,
+        }
+        if self.use_afterstate:
+            metrics["val_dec"] = float(self.total_val_dec.item()) / denom
+            metrics["val_after"] = float(self.total_val_after.item()) / denom
+            metrics["val_dec_mae"] = float(self.total_val_mae.item()) / denom
+            metrics["val_after_mae"] = float(self.total_val_after_mae.item()) / denom
+            metrics["after_minus_dec"] = float(self.total_after_minus_dec.item()) / denom
+        return metrics
+
+
+def _compute_epoch_lr(base_lr: float, epoch_idx: int, total_epochs: int, warmup_epochs: int) -> float:
+    """Exact match for LinearLR(0.1 -> 1.0, warmup) + CosineAnnealingLR(T_max=epochs-warmup)."""
+    if warmup_epochs > 0 and epoch_idx < warmup_epochs:
+        frac = float(epoch_idx) / float(warmup_epochs)
+        return float(base_lr) * (0.1 + 0.9 * frac)
+    t_max = max(1, total_epochs - warmup_epochs)
+    t = max(0, epoch_idx - warmup_epochs)
+    return 0.5 * float(base_lr) * (1.0 + math.cos(math.pi * min(t, t_max) / float(t_max)))
 
 
 def main() -> None:
@@ -476,6 +876,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--preload", choices=("auto", "gpu", "cpu"), default="auto", help="Tensor batching placement")
     ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "off"), default="auto", help="CUDA mixed precision mode")
+    ap.add_argument("--cuda-graph", choices=("auto", "on", "off"), default="auto", help="Capture training step in a CUDA Graph")
     ap.add_argument("--compile", action="store_true", help="Enable torch.compile (requires Triton/inductor support)")
     args = ap.parse_args()
 
@@ -542,11 +943,12 @@ def main() -> None:
         seed=args.seed,
         token_slice=num_tokens,
         aux_mode=resolved_aux_mode,
+        include_aux_target=False,
     )
     val_loader = UafTensorBatcher(
         reader,
         val_idx,
-        batch_size=max(args.batch_size, 2048),
+        batch_size=max(args.batch_size, 4096),
         shuffle=False,
         drop_last=False,
         device=device,
@@ -554,6 +956,7 @@ def main() -> None:
         seed=args.seed + 1,
         token_slice=num_tokens,
         aux_mode=resolved_aux_mode,
+        include_aux_target=False,
     )
     del reader
 
@@ -612,23 +1015,68 @@ def main() -> None:
 
     amp_dtype = resolve_amp_dtype(device, args.amp)
     scaler = torch.amp.GradScaler("cuda") if (device.type == "cuda" and amp_dtype == torch.float16) else None
-    optimizer = _make_adamw(base_model, lr=args.lr, weight_decay=args.weight_decay, device=device)
     warmup_ep = max(0, min(int(args.warmup_epochs), max(0, args.epochs - 1)))
-    if warmup_ep > 0:
-        warm_sched = torch.optim.lr_scheduler.LinearLR(
-            optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_ep
-        )
-        cos_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, args.epochs - warmup_ep)
-        )
-        scheduler: torch.optim.lr_scheduler.LRScheduler = torch.optim.lr_scheduler.SequentialLR(
-            optimizer, schedulers=[warm_sched, cos_sched], milestones=[warmup_ep]
-        )
+
+    want_cuda_graph = (
+        args.cuda_graph != "off"
+        and device.type == "cuda"
+        and train_loader.on_gpu
+        and scaler is None
+        and not args.compile
+        and train_loader.num_samples >= args.batch_size
+    )
+
+    lr_tensor: torch.Tensor | None = None
+    if want_cuda_graph:
+        init_lr = _compute_epoch_lr(args.lr, 0, args.epochs, warmup_ep)
+        lr_tensor = torch.tensor(init_lr, dtype=torch.float32, device=device)
+        optimizer = _make_adamw(base_model, lr=lr_tensor, weight_decay=args.weight_decay, device=device, capturable=True)
+        scheduler = None
     else:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
+        optimizer = _make_adamw(base_model, lr=args.lr, weight_decay=args.weight_decay, device=device)
+        if warmup_ep > 0:
+            warm_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_ep
+            )
+            cos_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(1, args.epochs - warmup_ep)
+            )
+            scheduler = torch.optim.lr_scheduler.SequentialLR(
+                optimizer, schedulers=[warm_sched, cos_sched], milestones=[warmup_ep]
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 
     aug_gen = torch.Generator(device=device)
     aug_gen.manual_seed(int(args.seed) + 10007)
+
+    graph_runner: CudaGraphTrainRunner | None = None
+    if want_cuda_graph:
+        try:
+            graph_runner = CudaGraphTrainRunner(
+                model,
+                train_loader,
+                optimizer,
+                device,
+                amp_dtype=amp_dtype,
+                ref_model=ref_model,
+                awr_beta=args.awr_beta,
+                kl_coef=args.kl_coef,
+                value_loss_weight=args.value_loss_weight,
+                root_q_alpha=args.root_q_alpha,
+                value_huber_beta=args.value_huber_beta,
+                aux_mode=resolved_aux_mode,
+                npc_missing_prob=resolved_npc_prob,
+                aug_generator=aug_gen,
+                has_afterstate=use_afterstate,
+                afterstate_value_weight=w_after,
+                afterstate_huber_beta=args.afterstate_huber_beta,
+            )
+        except Exception as exc:
+            if args.cuda_graph == "on":
+                raise
+            print(f"Warning: CUDA Graph capture failed ({exc}); falling back to eager training.")
+            graph_runner = None
 
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
     residency = "gpu-vram" if train_loader.on_gpu else "cpu-pinned"
@@ -638,7 +1086,7 @@ def main() -> None:
     print(
         f"Model UafStandardNet(tokens={num_tokens}, aux={resolved_aux_mode}, after={after_label}, vh={args.value_hidden}) "
         f"params={count_parameters(base_model):,}, mode={mode_str}, device={device}, amp={amp_label}, "
-        f"shard_v={shard_version}, npc_miss_p={resolved_npc_prob:.2f}, "
+        f"cuda_graph={graph_runner is not None}, shard_v={shard_version}, npc_miss_p={resolved_npc_prob:.2f}, "
         f"data={residency} ({(train_loader.total_bytes + val_loader.total_bytes) / (1024**2):.1f} MB, "
         f"loaded in {load_s:.2f}s), has_root_q={has_root_q_pct:.1f}%, train={train_loader.num_samples}, "
         f"val={val_loader.num_samples}, bs={args.batch_size}, lr={args.lr}, warmup={warmup_ep}, "
@@ -651,27 +1099,32 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         ep_t0 = time.perf_counter()
-        tr = run_epoch(
-            model,
-            train_loader,
-            optimizer,
-            device,
-            scaler,
-            amp_dtype=amp_dtype,
-            ref_model=ref_model,
-            awr_beta=args.awr_beta,
-            kl_coef=args.kl_coef,
-            value_loss_weight=args.value_loss_weight,
-            root_q_alpha=args.root_q_alpha,
-            value_huber_beta=args.value_huber_beta,
-            aux_mode=resolved_aux_mode,
-            npc_missing_prob=resolved_npc_prob,
-            force_npc_mask=False,
-            aug_generator=aug_gen,
-            has_afterstate=use_afterstate,
-            afterstate_value_weight=w_after,
-            afterstate_huber_beta=args.afterstate_huber_beta,
-        )
+        if lr_tensor is not None:
+            lr_tensor.fill_(_compute_epoch_lr(args.lr, epoch - 1, args.epochs, warmup_ep))
+        if graph_runner is not None:
+            tr = graph_runner.run_epoch()
+        else:
+            tr = run_epoch(
+                model,
+                train_loader,
+                optimizer,
+                device,
+                scaler,
+                amp_dtype=amp_dtype,
+                ref_model=ref_model,
+                awr_beta=args.awr_beta,
+                kl_coef=args.kl_coef,
+                value_loss_weight=args.value_loss_weight,
+                root_q_alpha=args.root_q_alpha,
+                value_huber_beta=args.value_huber_beta,
+                aux_mode=resolved_aux_mode,
+                npc_missing_prob=resolved_npc_prob,
+                force_npc_mask=False,
+                aug_generator=aug_gen,
+                has_afterstate=use_afterstate,
+                afterstate_value_weight=w_after,
+                afterstate_huber_beta=args.afterstate_huber_beta,
+            )
         va_full = run_epoch(
             model,
             val_loader,
@@ -714,7 +1167,8 @@ def main() -> None:
                 afterstate_value_weight=w_after,
                 afterstate_huber_beta=args.afterstate_huber_beta,
             )
-        scheduler.step()
+        if scheduler is not None:
+            scheduler.step()
         ep_dt = time.perf_counter() - ep_t0
         sps = train_loader.num_samples / max(1e-6, ep_dt)
         tr_kl_s = f", kl={tr['kl']:.4f}" if ref_model is not None else ""

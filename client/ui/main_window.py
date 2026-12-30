@@ -267,8 +267,8 @@ def build_search_config(profile: str, risk_lambda: float, zero_search: bool) -> 
         }
     return {
         "performance_profile": prof,
-        "time_budget_ms": 380 if prof == "balanced" else 250,
-        "max_simulations": 2048,
+        "time_budget_ms": 600,
+        "max_simulations": 3072,
         "risk_lambda": round(float(risk_lambda), 2),
     }
 

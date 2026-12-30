@@ -1508,15 +1508,23 @@ int cmd_selfplay(
             } else {
                 const int eff_batch = (eval_batch_size_arg > 0)
                     ? eval_batch_size_arg
-                    : (is_cuda ? 1024 : 64);
-                const int eff_wait_us = is_cuda ? 350 : 300;
+                    : (is_cuda ? 2048 : 64);
+                const int eff_wait_us = is_cuda ? 250 : 300;
                 if (concurrent_games_arg > 0) {
                     cfg.concurrent_games_per_thread = concurrent_games_arg;
                 } else if (is_cuda) {
-                    cfg.concurrent_games_per_thread = 24;
+                    cfg.concurrent_games_per_thread = 32;
+                }
+                std::vector<std::shared_ptr<const IUafEvaluator>> cuda_evals;
+                cuda_evals.push_back(raw_eval);
+                if (is_cuda) {
+                    auto raw_eval_2 = std::make_shared<OnnxUafEvaluator>(model_path, pref, 1);
+                    if (raw_eval_2->is_ready()) {
+                        cuda_evals.push_back(std::move(raw_eval_2));
+                    }
                 }
                 batched = std::make_shared<AsyncBatchedUafEvaluator>(
-                    raw_eval, BatchedEvalConfig{eff_batch, eff_wait_us});
+                    std::move(cuda_evals), BatchedEvalConfig{eff_batch, eff_wait_us});
                 eval_ptr = batched.get();
                 std::cout << "Selfplay NN backend: " << batched->backend_name()
                           << " (max_batch=" << eff_batch

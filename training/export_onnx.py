@@ -373,35 +373,52 @@ def verify_onnx_in_ort(
             dec_mask = (x[:, 12, 0].numpy() < 0.5) if use_afterstate else np.ones((b,), dtype=bool)
             diffs = []
             for name, a, o in zip(out_names, pt_out, ort_out):
-                check_kl_inline = (name == "policy_logits" and policy_kl_limit is not None and bool(dec_mask.all()))
-                metrics = check_output_parity(
-                    name,
-                    a,
-                    o,
-                    max_diff_limit=max_diff_limit,
-                    mean_diff_limit=mean_diff_limit,
-                    head_max_diff_limits=head_max_diff_limits,
-                    policy_rel_max_limit=policy_rel_max_limit,
-                    policy_mean_diff_limit=policy_mean_diff_limit,
-                    policy_kl_limit=policy_kl_limit if check_kl_inline else None,
-                    context=f"{tag} [{provider_label}] B={b} {case_name}",
+                skip_after_policy = (
+                    name == "policy_logits"
+                    and use_afterstate
+                    and (policy_kl_limit is not None or policy_mean_diff_limit is not None)
+                    and not bool(dec_mask.all())
                 )
-                if name == "policy_logits" and policy_kl_limit is not None and not check_kl_inline and bool(dec_mask.any()):
-                    # Enforce policy KL/top-1 strictly on dec (is_afterstate=0) rows inside mixed batches.
-                    dec_metrics = check_output_parity(
+                if skip_after_policy:
+                    # Always enforce float32 dtype and finiteness across every row, including afterstate.
+                    all_metrics = check_output_parity(
                         name,
-                        a[dec_mask],
-                        o[dec_mask],
+                        a,
+                        o,
+                        context=f"{tag} [{provider_label}] B={b} {case_name}",
+                    )
+                    if bool(dec_mask.any()):
+                        # Enforce policy numerical/KL/top-1 thresholds strictly on trained dec rows.
+                        dec_metrics = check_output_parity(
+                            name,
+                            a[dec_mask],
+                            o[dec_mask],
+                            max_diff_limit=max_diff_limit,
+                            mean_diff_limit=mean_diff_limit,
+                            head_max_diff_limits=head_max_diff_limits,
+                            policy_rel_max_limit=policy_rel_max_limit,
+                            policy_mean_diff_limit=policy_mean_diff_limit,
+                            policy_kl_limit=policy_kl_limit,
+                            context=f"{tag} [{provider_label}] B={b} {case_name}[dec]",
+                        )
+                        metrics = dec_metrics
+                    else:
+                        metrics = all_metrics
+                        diffs.append(f"{name}(max={metrics['max_d']:.2e},mean={metrics['mean_d']:.2e},skipped-after)")
+                        continue
+                else:
+                    metrics = check_output_parity(
+                        name,
+                        a,
+                        o,
                         max_diff_limit=max_diff_limit,
                         mean_diff_limit=mean_diff_limit,
                         head_max_diff_limits=head_max_diff_limits,
                         policy_rel_max_limit=policy_rel_max_limit,
                         policy_mean_diff_limit=policy_mean_diff_limit,
-                        policy_kl_limit=policy_kl_limit,
-                        context=f"{tag} [{provider_label}] B={b} {case_name}[dec]",
+                        policy_kl_limit=policy_kl_limit if (name == "policy_logits" and policy_kl_limit is not None and bool(dec_mask.all())) else None,
+                        context=f"{tag} [{provider_label}] B={b} {case_name}",
                     )
-                    metrics["max_kl"] = dec_metrics["max_kl"]
-                    metrics["top1_agree"] = dec_metrics["top1_agree"]
                 extra = ""
                 if "max_kl" in metrics:
                     extra = (
